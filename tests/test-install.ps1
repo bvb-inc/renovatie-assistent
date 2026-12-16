@@ -1,0 +1,59 @@
+# Tests install.ps1 and undo.ps1 (TRY-03, TRY-12, LRN-02) on a temp profile with a local catalogue.
+# Claude Code runs with its own config folder (CLAUDE_CONFIG_DIR), so the real user setup is never touched;
+# the test proves that with fingerprints of the real files before and after.
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$root = Join-Path $env:TEMP ('ra-s3-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+$config = Join-Path $root 'config'; $desk = Join-Path $root 'desk'; $werkmap = Join-Path $root 'home\Werkmap'
+New-Item -ItemType Directory -Force -Path $config, $desk | Out-Null
+$real = @('settings.json', 'CLAUDE.md', 'plugins\installed_plugins.json') | ForEach-Object { Join-Path $env:USERPROFILE ".claude\$_" }
+function Get-Prints { $real | ForEach-Object { if (Test-Path $_) { (Get-FileHash -LiteralPath $_).Hash } else { 'none' } } }
+$before = Get-Prints
+$env:CLAUDE_CONFIG_DIR = $config
+function Invoke-Script([string]$path, [string[]]$arguments) {
+    $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $path @arguments 2>&1 | Out-String
+    return @{ code = $LASTEXITCODE; out = $out }
+}
+$fail = 0
+function Test-That([string]$name, [bool]$ok) {
+    if ($ok) { "ok    $name" } else { $script:fail++; "FAIL  $name" }
+}
+$installArgs = @('-Werkmap', $werkmap, '-Catalogus', $repo, '-Bureaublad', $desk, '-IcoonNaam', 'Proef')
+try {
+    $r = Invoke-Script (Join-Path $repo 'install.ps1') $installArgs
+    Test-That 'install ends with Klaar' ($r.code -eq 0 -and $r.out -match 'Klaar')
+    $settingsPath = Join-Path $werkmap '.claude\settings.json'
+    $s = [IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json
+    Test-That 'package on for the work folder' ($s.enabledPlugins.'assistent-basis@renovatie-assistent' -eq $true)
+    Test-That 'update switch on' ($s.extraKnownMarketplaces.'renovatie-assistent'.autoUpdate -eq $true)
+    Test-That 'own memory off' ($s.autoMemoryEnabled -eq $false)
+    Test-That 'no user settings written' (-not (Test-Path (Join-Path $config 'settings.json')))
+    Test-That 'no global CLAUDE.md written' (-not (Test-Path (Join-Path $config 'CLAUDE.md')))
+    Test-That 'CLAUDE.md made' (Test-Path (Join-Path $werkmap 'CLAUDE.md'))
+    Test-That 'delete folder made' (Test-Path (Join-Path $werkmap '_te_verwijderen'))
+    $icon = Join-Path $desk 'Proef.url'
+    Test-That 'icon opens the work folder' ((Test-Path $icon) -and ((Get-Content -Raw $icon) -match 'claude://code/new\?folder='))
+
+    $memory = Join-Path $werkmap 'CLAUDE.md'
+    Add-Content -LiteralPath $memory -Value '- 16-12-2026: test-afspraak' -Encoding UTF8
+    $memoryPrint = (Get-FileHash -LiteralPath $memory).Hash
+    $r = Invoke-Script (Join-Path $repo 'install.ps1') $installArgs
+    Test-That 'second run repairs' ($r.code -eq 0 -and $r.out -match 'Klaar')
+    Test-That 'second run keeps CLAUDE.md' ((Get-FileHash -LiteralPath $memory).Hash -eq $memoryPrint)
+
+    $undo = Join-Path $repo 'plugins\assistent-basis\scripts\undo.ps1'
+    $r = Invoke-Script $undo @('-Werkmap', $werkmap, '-Bureaublad', $desk, '-IcoonNaam', 'Proef')
+    Test-That 'undo ends with the two lists' ($r.code -eq 0 -and $r.out -match 'Bewaard')
+    Test-That 'undo removes the settings folder' (-not (Test-Path (Join-Path $werkmap '.claude')))
+    Test-That 'undo removes the icon' (-not (Test-Path $icon))
+    Test-That 'undo keeps CLAUDE.md' ((Get-FileHash -LiteralPath $memory).Hash -eq $memoryPrint)
+    $installed = [IO.File]::ReadAllText((Join-Path $config 'plugins\installed_plugins.json'))
+    Test-That 'package no longer installed' (-not ($installed -match 'assistent-basis'))
+    $r = Invoke-Script $undo @('-Werkmap', $werkmap, '-Bureaublad', $desk, '-IcoonNaam', 'Proef')
+    Test-That 'undo outside a work folder stops' ($r.code -eq 1 -and $r.out -match 'Geen werkmap')
+} finally {
+    Remove-Item Env:CLAUDE_CONFIG_DIR
+    Test-That 'real user setup unchanged' ((Compare-Object $before (Get-Prints)) -eq $null)
+    Remove-Item -Recurse -Force -LiteralPath $root
+}
+"$fail failed"
+if ($fail) { exit 1 }

@@ -1,0 +1,12 @@
+{
+  "name": "renovatie-assistent",
+  "owner": { "name": "renovatie-assistent" },
+  "description": "Werkregels en bewaking voor een renovatie-assistent in Claude.",
+  "plugins": [
+    {
+      "name": "assistent-basis",
+      "source": "./plugins/assistent-basis",
+      "description": "Werkregels, bewaking en een proefrit."
+    }
+  ]
+}
