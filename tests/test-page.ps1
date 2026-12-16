@@ -25,5 +25,7 @@ if ($pin.Success -and $print.Success) {
 }
 Test-That 'nothing loaded from outside' (-not ($html -match '(?i)(src|href)\s*=\s*"(https?:)?//'))
 Test-That 'no outside requests allowed' ($html -match "default-src 'none'")
+Test-That 'never opens Claude by itself (no script)' (-not ($html -match '(?i)<script'))
+Test-That 'tells the user when Enter is safe' ($html -match 'Druk alleen op Enter als het verzoek begint met')
 "$fail failed"
 if ($fail) { exit 1 }
