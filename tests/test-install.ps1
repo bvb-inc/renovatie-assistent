@@ -40,15 +40,25 @@ try {
     Test-That 'second run repairs' ($r.code -eq 0 -and $r.out -match 'Klaar')
     Test-That 'second run keeps CLAUDE.md' ((Get-FileHash -LiteralPath $memory).Hash -eq $memoryPrint)
 
+    # Undo as in the app right after an install: claude is not on the PATH yet, only in the user's .local\bin
+    # (the official install folder), and undo is not told the icon name (found 16 Dec on the test user).
     $undo = Join-Path $repo 'plugins\assistent-basis\scripts\undo.ps1'
-    $r = Invoke-Script $undo @('-Werkmap', $werkmap, '-Bureaublad', $desk, '-IcoonNaam', 'Proef')
+    $realClaude = (Get-Command claude).Source
+    $home2 = Join-Path $root 'home'; $bin = Join-Path $home2 '.local\bin'
+    New-Item -ItemType Directory -Force -Path $bin | Out-Null
+    New-Item -ItemType HardLink -Path (Join-Path $bin 'claude.exe') -Target $realClaude | Out-Null
+    $savedPath = $env:Path; $savedProfile = $env:USERPROFILE
+    $env:Path = (($env:Path -split ';') | Where-Object { $_ -and ($_.TrimEnd('\') -ne (Split-Path -Parent $realClaude)) }) -join ';'
+    $env:USERPROFILE = $home2
+    try { $r = Invoke-Script $undo @('-Werkmap', $werkmap, '-Bureaublad', $desk) }
+    finally { $env:Path = $savedPath; $env:USERPROFILE = $savedProfile }
     Test-That 'undo ends with the two lists' ($r.code -eq 0 -and $r.out -match 'Bewaard')
     Test-That 'undo removes the settings folder' (-not (Test-Path (Join-Path $werkmap '.claude')))
     Test-That 'undo removes the icon' (-not (Test-Path $icon))
     Test-That 'undo keeps CLAUDE.md' ((Get-FileHash -LiteralPath $memory).Hash -eq $memoryPrint)
     $installed = [IO.File]::ReadAllText((Join-Path $config 'plugins\installed_plugins.json'))
     Test-That 'package no longer installed' (-not ($installed -match 'assistent-basis'))
-    $r = Invoke-Script $undo @('-Werkmap', $werkmap, '-Bureaublad', $desk, '-IcoonNaam', 'Proef')
+    $r = Invoke-Script $undo @('-Werkmap', $werkmap, '-Bureaublad', $desk)
     Test-That 'undo outside a work folder stops' ($r.code -eq 1 -and $r.out -match 'Geen werkmap')
 } finally {
     Remove-Item Env:CLAUDE_CONFIG_DIR
