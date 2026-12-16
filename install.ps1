@@ -10,8 +10,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $plugin = 'assistent-basis@renovatie-assistent'
 function Stop-Install([string]$message) { Write-Output $message; exit 1 }
+# Text on stderr must not stop the script (Windows PowerShell 5.1 throws on it under 'Stop'); the exit code decides.
 function Invoke-Claude([string[]]$arguments) {
-    $out = & claude @arguments 2>&1 | Out-String
+    $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $out = & claude @arguments 2>&1 | Out-String } finally { $ErrorActionPreference = $saved }
     if ($LASTEXITCODE -ne 0) { Stop-Install ("Installatie mislukt bij 'claude " + ($arguments -join ' ') + "': " + $out.Trim()) }
 }
 function Write-Utf8([string]$path, [string]$text) {
@@ -29,7 +31,10 @@ if ($Catalogus -match '^[\w.-]+/[\w.-]+$') {
 # 2. The claude command (INS-03): the official install line when it is missing
 if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
     Write-Output 'De claude-opdracht ontbreekt. Ik installeer ze.'
-    Invoke-RestMethod 'https://claude.ai/install.ps1' | Invoke-Expression
+    # In its own process: the official script sets strict mode and may call exit, which must not end this script.
+    $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { & powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://claude.ai/install.ps1 | iex" 2>&1 | Out-Null }
+    finally { $ErrorActionPreference = $saved }
     $env:Path = $env:Path + ';' + (Join-Path $env:USERPROFILE '.local\bin')
     if (-not (Get-Command claude -ErrorAction SilentlyContinue)) { Stop-Install 'De claude-opdracht kon niet geinstalleerd worden.' }
 }

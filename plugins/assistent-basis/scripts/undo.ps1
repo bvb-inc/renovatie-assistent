@@ -21,12 +21,16 @@ if (-not $claude) {
 }
 if (-not $claude) { Stop-Undo 'De claude-opdracht is niet gevonden. Sluit de Claude-app, open hem opnieuw en probeer nog eens.' }
 
+# Text on stderr must not stop the script (Windows PowerShell 5.1 throws on it under 'Stop'); the exit code decides.
+function Invoke-Claude([string[]]$arguments) {
+    $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $out = & $claude @arguments 2>&1 | Out-String } finally { $ErrorActionPreference = $saved }
+    if ($LASTEXITCODE -ne 0) { Stop-Undo ('Verwijderen mislukt: ' + $out.Trim()) }
+}
 Push-Location -LiteralPath $Werkmap
 try {
-    $out = & $claude plugin uninstall $plugin --scope project 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) { Stop-Undo ('Verwijderen mislukt: ' + $out.Trim()) }
-    $out = & $claude plugin marketplace remove renovatie-assistent --scope project 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) { Stop-Undo ('Verwijderen mislukt: ' + $out.Trim()) }
+    Invoke-Claude @('plugin', 'uninstall', $plugin, '--scope', 'project')
+    Invoke-Claude @('plugin', 'marketplace', 'remove', 'renovatie-assistent', '--scope', 'project')
 } finally { Pop-Location }
 
 # Our settings lines go; a settings file with nothing left goes too, so .claude\ is as before the install.
@@ -47,12 +51,17 @@ if (@($settings.PSObject.Properties).Count -eq 0) {
 } else {
     [IO.File]::WriteAllText($settingsPath, ($settings | ConvertTo-Json -Depth 20), (New-Object Text.UTF8Encoding $false))
 }
-# Every desktop shortcut that opens this work folder goes, whatever name the install gave it.
-$target = 'folder=' + [Uri]::EscapeDataString($Werkmap)
-Get-ChildItem -LiteralPath $Bureaublad -Filter '*.url' -File -ErrorAction SilentlyContinue |
-    Where-Object { [IO.File]::ReadAllText($_.FullName).IndexOf($target, [StringComparison]::OrdinalIgnoreCase) -ge 0 } |
-    ForEach-Object { Remove-Item -LiteralPath $_.FullName }
+# Every desktop shortcut whose URL line opens exactly this work folder goes, whatever its name.
+# A shortcut that cannot be read is left alone, so it can never stop the undo halfway.
+$urlLine = '(?im)^URL=claude://code/new\?folder=' + [regex]::Escape([Uri]::EscapeDataString($Werkmap)) + '\s*$'
+$removed = 0
+foreach ($file in @(Get-ChildItem -LiteralPath $Bureaublad -Filter '*.url' -File -ErrorAction SilentlyContinue)) {
+    try {
+        if ([IO.File]::ReadAllText($file.FullName) -match $urlLine) { Remove-Item -LiteralPath $file.FullName; $removed++ }
+    } catch { continue }
+}
 
-Write-Output 'Verwijderd: de assistent, zijn catalogus, zijn instellingen en het icoon.'
+if ($removed -gt 0) { Write-Output 'Verwijderd: de assistent, zijn catalogus, zijn instellingen en het icoon.' }
+else { Write-Output 'Verwijderd: de assistent, zijn catalogus en zijn instellingen. Er stond geen icoon op het bureaublad.' }
 Write-Output 'Bewaard: CLAUDE.md met je afspraken, en al je mappen en bestanden.'
 exit 0

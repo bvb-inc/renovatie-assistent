@@ -47,12 +47,22 @@ try {
     $home2 = Join-Path $root 'home'; $bin = Join-Path $home2 '.local\bin'
     New-Item -ItemType Directory -Force -Path $bin | Out-Null
     New-Item -ItemType HardLink -Path (Join-Path $bin 'claude.exe') -Target $realClaude | Out-Null
+    # Review 17 Dec: shortcuts to a look-alike folder or a subfolder are not ours; an unreadable shortcut must not stop undo.
+    $look = Join-Path $desk 'Oud.url'; $sub = Join-Path $desk 'Klant.url'; $locked = Join-Path $desk 'Vast.url'
+    [IO.File]::WriteAllText($look, "[InternetShortcut]`r`nURL=claude://code/new?folder=" + [Uri]::EscapeDataString($werkmap + ' oud') + "`r`n")
+    [IO.File]::WriteAllText($sub, "[InternetShortcut]`r`nURL=claude://code/new?folder=" + [Uri]::EscapeDataString($werkmap + '\KlantB') + "`r`n")
+    [IO.File]::WriteAllText($locked, "[InternetShortcut]`r`nURL=https://example.com/`r`n")
+    $lock = [IO.File]::Open($locked, 'Open', 'Read', 'None')
     $savedPath = $env:Path; $savedProfile = $env:USERPROFILE
     $env:Path = (($env:Path -split ';') | Where-Object { $_ -and ($_.TrimEnd('\') -ne (Split-Path -Parent $realClaude)) }) -join ';'
     $env:USERPROFILE = $home2
     try { $r = Invoke-Script $undo @('-Werkmap', $werkmap, '-Bureaublad', $desk) }
-    finally { $env:Path = $savedPath; $env:USERPROFILE = $savedProfile }
+    finally { $env:Path = $savedPath; $env:USERPROFILE = $savedProfile; $lock.Close() }
     Test-That 'undo ends with the two lists' ($r.code -eq 0 -and $r.out -match 'Bewaard')
+    Test-That 'undo says it removed the icon' ($r.out -match 'icoon')
+    Test-That 'undo keeps a look-alike shortcut' (Test-Path $look)
+    Test-That 'undo keeps a subfolder shortcut' (Test-Path $sub)
+    Test-That 'undo keeps a locked shortcut' (Test-Path $locked)
     Test-That 'undo removes the settings folder' (-not (Test-Path (Join-Path $werkmap '.claude')))
     Test-That 'undo removes the icon' (-not (Test-Path $icon))
     Test-That 'undo keeps CLAUDE.md' ((Get-FileHash -LiteralPath $memory).Hash -eq $memoryPrint)
