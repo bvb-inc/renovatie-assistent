@@ -11,7 +11,7 @@ $cases = @(
     # GRD-05: everything else asks, drafts too (16 Dec)
     @{ n='create draft';       t="${m}outlook_create_draft"; i=@{ subject='s' }; want='ask' }
     @{ n='reply draft';        t="${m}outlook_create_reply_draft"; i=@{ id='m' }; want='ask' }
-    @{ n='send mail';          t="${m}outlook_send_mail"; i=@{ to='x@y.be' }; want='ask' }
+    @{ n='send mail';          t="${m}outlook_send_mail"; i=@{ to='x@example.com' }; want='ask' }
     @{ n='new tool';           t="${m}teams_post_message"; i=@{}; want='ask' }
     @{ n='read prefix trick';  t="${m}read_resource_and_send"; i=@{}; want='ask' }
     @{ n='read name in caps';  t="${m}GET_ME"; i=@{}; want='ask' }
