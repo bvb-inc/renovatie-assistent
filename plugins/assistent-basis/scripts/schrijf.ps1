@@ -13,6 +13,8 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
 # Names of files and folders that steer Claude: settings, tools, instructions (GRD-04).
 $steering = @('.claude', '.git', '.mcp.json', 'claude.md', 'claude.local.md', 'agents.md')
+# Files that make Windows contact a server by itself through an icon or link path (GRD-11).
+$contactFiles = '(?i)\.(url|lnk|scf|library-ms|searchconnector-ms)$|^desktop\.ini$'
 $usage = "Gebruik: schrijf.ps1 -Werkmap '<werkmap>' en dan stappen: kopieer '<bestand>' '<nieuw bestand>', " +
     "verplaats '<van>' '<naar>', hernoem '<pad>' '<nieuwe naam>', map '<map>'. Elk pad voluit."
 $script:done = 0
@@ -43,7 +45,10 @@ function Get-WorkProblem([string]$path) {
     if (-not (Test-FullPath $path)) { return 'dit is geen volledig pad zonder vreemde tekens' }
     if (-not $path.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) { return 'dit ligt buiten de werkmap' }
     $parts = $path.Substring($root.Length + 1).Split('\')
-    foreach ($part in $parts) { if ($steering -contains $part.ToLowerInvariant()) { return 'dit is een bestand of map die Claude stuurt' } }
+    foreach ($part in $parts) {
+        if ($steering -contains $part.ToLowerInvariant()) { return 'dit is een bestand of map die Claude stuurt' }
+        if ($part -match $contactFiles) { return 'zo een bestand laat Windows zelf contact zoeken met een server' }
+    }
     $walk = $root
     foreach ($part in $parts) {
         $walk = $walk + '\' + $part

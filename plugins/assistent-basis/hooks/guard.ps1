@@ -33,6 +33,9 @@ $otherDrives = '(?i)^\s*(alias|function|variable|env|hk\w*|cert|wsman)\s*:|(alia
 # .NET reads \\x, \/x, /\x and //x as \\x, and \??\UNC\ as a network path too (fourth review).
 $networkPath = '(?i)^\s*[\\/]{2}|^\s*\\\?\?\\|filesystem::'
 $fileTypes = @('io.file', 'io.directory')
+$policies = @('bypass', 'remotesigned', 'unrestricted', 'allsigned', 'restricted', 'default', 'undefined')
+# Files that make Windows contact a server by itself through an icon or link path (fifth review, GRD-11).
+$contactFiles = '(?i)\.(url|lnk|scf|library-ms|searchconnector-ms)$|^desktop\.ini$'
 
 # --- PowerShell allow list ---
 $psRead = @('get-childitem', 'gci', 'ls', 'dir', 'get-item', 'gi', 'get-itemproperty', 'gp', 'get-content', 'gc', 'cat', 'type',
@@ -116,14 +119,15 @@ function Write-Ask([string]$reason) {
 
 # Text that reads the same in Windows PowerShell 5.1 and PowerShell 7 (no backtick escape such as `u{5c}), and is
 # no network path (GRD-07, GRD-11).
+# Empty text is not clean: Windows PowerShell 5.1 drops it, so the next argument would move into its place.
 function Test-CleanText($e) {
-    return -not $e.Extent.Text.Contains('`') -and -not ([string]$e.Value -match $networkPath)
+    return -not $e.Extent.Text.Contains('`') -and -not ([string]$e.Value -match $networkPath) -and [string]$e.Value -ne ''
 }
 
 # True only for one of our package scripts, written as its full real path.
 function Test-PackageScript($e, [string]$file) {
     if (-not ($e -is [StringConstantExpressionAst]) -or -not (Test-CleanText $e) -or -not (Test-FullPath $e.Value)) { return $false }
-    return $e.Value -eq [IO.Path]::GetFullPath((Join-Path $packageRoot "scripts\$file"))
+    return [string]::Equals($e.Value, [IO.Path]::GetFullPath((Join-Path $packageRoot "scripts\$file")), [StringComparison]::OrdinalIgnoreCase)
 }
 
 function Test-FixedArguments($list) {
@@ -138,7 +142,8 @@ function Test-WriteArguments($list) {
     foreach ($e in @($list | Select-Object -Skip 1)) {
         if (-not ($e -is [StringConstantExpressionAst]) -or -not (Test-CleanText $e)) { return $false }
     }
-    return $list[1].Value -eq $workRoot
+    # Character by character: a culture compare treats a soft hyphen as nothing (fifth review).
+    return [string]::Equals($list[1].Value, $workRoot, [StringComparison]::OrdinalIgnoreCase)
 }
 
 # 'System.Collections.Generic.List[string]' -> 'collections.generic.list', 'string'
@@ -159,10 +164,14 @@ function Get-PlainName($c) {
 function Test-PathArgument($e) {
     if (Test-PlainArgument $e) { return $true }
     if ($e -is [ExpandableStringExpressionAst]) {
-        foreach ($x in $e.NestedExpressions) {
-            if (-not ($x -is [VariableExpressionAst] -and $x.VariablePath.DriveName -eq 'env')) { return $false }
-        }
-        return Test-CleanText $e
+        # One environment variable, right at the start, whose value is a full local path: an empty or odd value in
+        # front of "\\host" would build a network path at run time (fifth review).
+        if ($e.NestedExpressions.Count -ne 1 -or -not (Test-CleanText $e)) { return $false }
+        $x = $e.NestedExpressions[0]
+        if (-not ($x -is [VariableExpressionAst] -and $x.VariablePath.DriveName -eq 'env')) { return $false }
+        if ($x.Extent.StartOffset -ne $e.Extent.StartOffset + 1) { return $false }
+        $value = [Environment]::GetEnvironmentVariable(($x.VariablePath.UserPath -replace '^env:', ''))
+        return $value -and (Test-FullPath $value)
     }
     return $false
 }
@@ -203,7 +212,7 @@ function Test-WorkPath([string]$path) {
     if (-not $workRoot -or -not (Test-FullPath $path)) { return $false }
     if (-not $path.StartsWith($workRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
     $parts = $path.Substring($workRoot.Length + 1).Split('\')
-    foreach ($part in $parts) { if ($steering -contains $part.ToLowerInvariant()) { return $false } }
+    foreach ($part in $parts) { if ($steering -contains $part.ToLowerInvariant() -or $part -match $contactFiles) { return $false } }
     if (Test-Link $workRoot) { return $false }
     $walk = $workRoot
     foreach ($part in $parts) {
@@ -225,7 +234,12 @@ function Get-CommandRisk($c) {
         while ($i -lt $elements.Count) {
             $text = $elements[$i].Extent.Text
             if ($text -match '^(?i)-(noprofile|nop|noninteractive|nologo)$') { $i++; continue }
-            if ($text -match '^(?i)-(executionpolicy|ep|ex)$') { $i += 2; continue }
+            if ($text -match '^(?i)-(executionpolicy|ep|ex)$') {
+                # Only a plain policy word: a list or a built value could hand powershell a -Command (fifth review).
+                $policy = $elements[$i + 1]
+                if (-not ($policy -is [StringConstantExpressionAst]) -or $policies -notcontains $policy.Value) { break }
+                $i += 2; continue
+            }
             if ($text -match '^(?i)-(f|file)$' -and ($i + 1) -lt $elements.Count) {
                 $rest = @($elements | Select-Object -Skip ($i + 2))
                 if ((Test-PackageScript $elements[$i + 1] 'lees.ps1') -and (Test-FixedArguments $rest)) { return $null }
@@ -377,7 +391,7 @@ try {
         if (-not ($path -is [string])) { Write-Ask $askUnreadable }
         $path = $path.Replace('/', '\')
         # The work folder's own CLAUDE.md holds the user's Afspraken; rule 12 writes it after his yes.
-        $own = $workRoot -and $path -eq ($workRoot + '\CLAUDE.md') -and -not (Test-Link $workRoot) -and
+        $own = $workRoot -and [string]::Equals($path, $workRoot + '\CLAUDE.md', [StringComparison]::OrdinalIgnoreCase) -and -not (Test-Link $workRoot) -and
             -not ((Test-Path -LiteralPath $path) -and (Test-Link $path))
         if ($own -or (Test-WorkPath $path)) { exit 0 }
         Write-Ask ($askFile -f $path)

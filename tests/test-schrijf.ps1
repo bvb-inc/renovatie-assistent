@@ -45,7 +45,11 @@ $cases = @(
     # Fourth review: a bundle can never overwrite, write through a link or plant a steering file
     @{ n='bundle: move, then copy onto it'; a=@('verplaats', "$w\a.pdf", "$w\b.pdf", 'kopieer', "$base\rommel.txt", "$w\b.pdf"); code=1; check={ (Get-Text "$w\b.pdf") -eq 'kopie-a' } }
     @{ n='bundle: move a folder that holds a link, then copy through it'; a=@('verplaats', "$w\p", "$w\q", 'kopieer', "$base\rommel.txt", "$w\q\link\offerte.pdf"); code=1; check={ (Get-Text "$h\offerte.pdf") -eq 'origineel' } }
-    @{ n='bundle: new folder, then copy a CLAUDE.md into it'; a=@('map', "$w\n1", 'kopieer', "$h\CLAUDE.md", "$w\n1"); code=1; check={ -not [IO.File]::Exists("$w\n1\CLAUDE.md") } }
+    # Copy-Item copies INTO a folder target; the script refuses any existing target, so no nested CLAUDE.md appears.
+    @{ n='bundle: new folder, then copy into that folder'; a=@('map', "$w\n1", 'kopieer', "$h\CLAUDE.md", "$w\n1"); code=1; check={ -not [IO.File]::Exists("$w\n1\CLAUDE.md") } }
+    # Fifth review: files that make Windows contact a server by themselves (GRD-11)
+    @{ n='copy to a .lnk file';         a=@('kopieer', "$h\offerte.pdf", "$w\sub\x.lnk"); code=1; check={ -not [IO.File]::Exists("$w\sub\x.lnk") } }
+    @{ n='rename to desktop.ini';       a=@('hernoem', "$w\a.pdf", 'Desktop.ini'); code=1; check={ [IO.File]::Exists("$w\a.pdf") } }
     @{ n='stops at the first refused step'; a=@('kopieer', "$h\offerte.pdf", "$w\a.pdf", 'map', "$w\later"); code=1; check={ -not [IO.Directory]::Exists("$w\later") -and (Get-Text "$w\a.pdf") -eq 'kopie-a' } }
     # Never overwrite
     @{ n='copy onto an existing file';  a=@('kopieer', "$h\offerte.pdf", "$w\a.pdf"); code=1; check={ (Get-Text "$w\a.pdf") -eq 'kopie-a' } }

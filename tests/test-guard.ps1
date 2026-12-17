@@ -19,6 +19,9 @@ $werkLink = $werk + '-link'
 New-Item -ItemType Junction -Path $koppeling -Value $buiten | Out-Null
 New-Item -ItemType Junction -Path $werkLink -Value $werk | Out-Null
 $env:CLAUDE_PROJECT_DIR = $werk
+# One variable that does not exist, one that holds a network path (like LOGONSERVER on a company PC).
+$env:GUARD_TEST_EMPTY = $null
+$env:GUARD_TEST_SHARE = '\\server'
 $m = 'mcp__claude_ai_Microsoft_365__'
 $cases = @(
     # GRD-05: Microsoft 365 read, search and download pass
@@ -392,6 +395,28 @@ $cases = @(
     # GRD-12 / GRD-04 (fourth review): Monitor runs a shell command; AGENTS.md steers Claude too
     @{ n='Monitor asks';                  t='Monitor'; i=@{ command='tail -f x.log'; description='x' }; want='ask' }
     @{ n='file tool: AGENTS.md';          t='Write'; i=@{ file_path="$werk\sub\AGENTS.md"; content='x' }; want='ask' }
+    # Fifth review: the -ExecutionPolicy value is a plain policy word; an array or a built value could add -Command
+    @{ n='shell: policy from a subexpression'; t='PowerShell'; i=@{ command="powershell -NoProfile -ep `$('Bypass','-Command','New-Item C:\x; #') -File `"$root\scripts\schrijf.ps1`" -Werkmap '$werk' map '$werk\x'" }; want='ask' }
+    @{ n='shell: policy from a variable';  t='PowerShell'; i=@{ command="`$a='Bypass','-Command','New-Item C:\x; #'; powershell -ep `$a -File `"$root\scripts\lees.ps1`" 'C:\x\a.xlsx'" }; want='ask' }
+    @{ n='shell: policy as a list';        t='PowerShell'; i=@{ command="powershell -ep Bypass,'-Command' -File `"$root\scripts\lees.ps1`" 'C:\x\a.xlsx'" }; want='ask' }
+    @{ n='shell: an unknown policy word';  t='PowerShell'; i=@{ command="powershell -ep Anders -File `"$root\scripts\lees.ps1`" 'C:\x\a.xlsx'" }; want='ask' }
+    @{ n='shell: policy RemoteSigned passes'; t='PowerShell'; i=@{ command="powershell -ExecutionPolicy RemoteSigned -File `"$root\scripts\lees.ps1`" 'C:\x\a.xlsx'" }; want='none' }
+    # Fifth review: an environment variable may only open a path, with a full local path as its value
+    @{ n='env: empty variable before \\';  t='PowerShell'; i=@{ command='Get-Content "$env:GUARD_TEST_EMPTY\\evil.example\s\x.txt"' }; want='ask' }
+    @{ n='env: empty variable in .NET';    t='PowerShell'; i=@{ command='[IO.File]::ReadAllText("$env:GUARD_TEST_EMPTY\\evil\x")' }; want='ask' }
+    @{ n='env: two variables';             t='PowerShell'; i=@{ command='Get-ChildItem "$env:USERPROFILE\$env:GUARD_TEST_EMPTY\x"' }; want='ask' }
+    @{ n='env: variable not in front';     t='PowerShell'; i=@{ command='Get-ChildItem "C:\x$env:USERPROFILE"' }; want='ask' }
+    @{ n='env: a value that is a network path'; t='PowerShell'; i=@{ command='Get-ChildItem "$env:GUARD_TEST_SHARE\netlogon"' }; want='ask' }
+    @{ n='env: user folder passes';        t='PowerShell'; i=@{ command='Get-ChildItem "${env:USERPROFILE}\Desktop"' }; want='none' }
+    # Fifth review: Windows PowerShell 5.1 drops an empty argument, so the next step word became a name
+    @{ n='write script: an empty argument'; t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\schrijf.ps1`" -Werkmap '$werk' hernoem '$werk\a.pdf' '' map '$werk\x'" }; want='ask' }
+    @{ n='reader: an empty argument';      t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\lees.ps1`" '' 'C:\x\a.xlsx'" }; want='ask' }
+    # Fifth review: compare paths character by character; a soft hyphen must not count as nothing
+    @{ n='write script: a soft hyphen in the work folder'; t='PowerShell'; i=@{ command=("powershell -NoProfile -File `"$root\scripts\schrijf.ps1`" -Werkmap '" + $werk.Insert($werk.Length - 3, [string][char]0x00AD) + "' map '$werk\x'") }; want='ask' }
+    # Fifth review: files that make Windows contact a server by themselves (icon or link paths) ask (GRD-11)
+    @{ n='file tool: a .url file';         t='Write'; i=@{ file_path="$werk\sub\x.url"; content='[InternetShortcut]' }; want='ask' }
+    @{ n='file tool: desktop.ini';         t='Write'; i=@{ file_path="$werk\sub\desktop.ini"; content='x' }; want='ask' }
+    @{ n='file tool: a .scf file';         t='Write'; i=@{ file_path="$werk\sub\x.SCF"; content='x' }; want='ask' }
     # GRD-06: input it cannot read asks
     @{ n='bad JSON';           t='RAW'; i='{not json'; want='ask' }
     @{ n='empty input';        t='RAW'; i=''; want='ask' }

@@ -18,6 +18,8 @@ $checks = @(
     @{ n='no placeholder left';      ok=(-not $out.Contains('{PLUGIN}')) }
     @{ n='write script path filled in (GRD-08)'; ok=($out.Contains((Join-Path $pluginRoot 'scripts\schrijf.ps1')) -and $out.Contains("-Werkmap '") -and
         $out.Contains(' kopieer ') -and $out.Contains(' verplaats ') -and $out.Contains(' hernoem ') -and $out.Contains(' map ')) }
+    @{ n='write steps shown in a working order: map first'; ok=($out -match "-Werkmap '<werkmap>' map '<map>' kopieer") }
+    @{ n='reader file in single quotes (a $ stays text)'; ok=$out.Contains("lees.ps1`" '<bestand>'") }
     @{ n='no list of forms that avoid a question'; ok=(-not $out.Contains('Copy-Item -LiteralPath') -and -not $out.Contains('zonder vraag')) }
     @{ n='stop after a no (RPL-07)'; ok=($out -match '(?m)^17\. .*\bnee\b') }
     @{ n='under 10000 characters';   ok=($out.Length -gt 0 -and $out.Length -lt 10000) }
