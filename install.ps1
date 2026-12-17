@@ -62,6 +62,17 @@ $entry | Add-Member -NotePropertyName autoUpdate -NotePropertyValue $true -Force
 $settings | Add-Member -NotePropertyName autoMemoryEnabled -NotePropertyValue $false -Force
 Write-Utf8 $settingsPath ($settings | ConvertTo-Json -Depth 20)
 
+# 5b. Allow all PowerShell (Q1): without it Claude Code asks before every Excel/Word read and dossier read, and our
+# guard is then the only check. In the local file: an allow rule in the project file waits for the folder's trust.
+$localPath = Join-Path $Werkmap '.claude\settings.local.json'
+$local = [pscustomobject]@{}
+if (Test-Path -LiteralPath $localPath) { $local = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json }
+if (-not $local.permissions) { $local | Add-Member -NotePropertyName permissions -NotePropertyValue ([pscustomobject]@{}) -Force }
+$allow = @($local.permissions.allow | Where-Object { $_ })
+if ($allow -notcontains 'PowerShell') { $allow += 'PowerShell' }
+$local.permissions | Add-Member -NotePropertyName allow -NotePropertyValue $allow -Force
+Write-Utf8 $localPath ($local | ConvertTo-Json -Depth 20)
+
 # 6. Desktop icon (INS-08); the app asks to confirm the folder (support article 14729294)
 $icon = Join-Path $Bureaublad ($IcoonNaam + '.url')
 [IO.File]::WriteAllText($icon, "[InternetShortcut]`r`nURL=claude://code/new?folder=" + [Uri]::EscapeDataString($Werkmap) + "`r`n", [Text.Encoding]::ASCII)

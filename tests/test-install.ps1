@@ -26,6 +26,12 @@ try {
     Test-That 'package on for the work folder' ($s.enabledPlugins.'assistent-basis@renovatie-assistent' -eq $true)
     Test-That 'update switch on' ($s.extraKnownMarketplaces.'renovatie-assistent'.autoUpdate -eq $true)
     Test-That 'own memory off' ($s.autoMemoryEnabled -eq $false)
+    # INS-04 (Q1, 17 Dec): one allow rule, all PowerShell, and no other permission. It sits in the local file: an allow
+    # rule in the project file waits for the folder's trust (docs; real session 17 Dec: the reader was refused).
+    $localPath = Join-Path $werkmap '.claude\settings.local.json'
+    $l = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
+    Test-That 'one allow rule: PowerShell, in the local file' ((@($l.permissions.allow) -join ',') -eq 'PowerShell' -and
+        @($l.permissions.PSObject.Properties).Count -eq 1 -and @($l.PSObject.Properties).Count -eq 1 -and -not $s.permissions)
     Test-That 'no user settings written' (-not (Test-Path (Join-Path $config 'settings.json')))
     Test-That 'no global CLAUDE.md written' (-not (Test-Path (Join-Path $config 'CLAUDE.md')))
     Test-That 'CLAUDE.md made' (Test-Path (Join-Path $werkmap 'CLAUDE.md'))
@@ -39,6 +45,8 @@ try {
     $r = Invoke-Script (Join-Path $repo 'install.ps1') $installArgs
     Test-That 'second run repairs' ($r.code -eq 0 -and $r.out -match 'Klaar')
     Test-That 'second run keeps CLAUDE.md' ((Get-FileHash -LiteralPath $memory).Hash -eq $memoryPrint)
+    $l = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
+    Test-That 'second run keeps one allow rule' ((@($l.permissions.allow) -join ',') -eq 'PowerShell')
 
     # Undo as in the app right after an install: claude is not on the PATH yet, only in the user's .local\bin
     # (the official install folder), and undo is not told the icon name (found 16 Dec on the test user).
@@ -70,6 +78,9 @@ try {
     Test-That 'package no longer installed' (-not ($installed -match 'assistent-basis'))
     $r = Invoke-Script $undo @('-Werkmap', $werkmap, '-Bureaublad', $desk)
     Test-That 'undo outside a work folder stops' ($r.code -eq 1 -and $r.out -match 'Geen werkmap')
+} catch {
+    # An error stops the run: it must count as a failure, never as "0 failed".
+    $fail++; "FAIL  error: $_"
 } finally {
     Remove-Item Env:CLAUDE_CONFIG_DIR
     Test-That 'real user setup unchanged' ((Compare-Object $before (Get-Prints)) -eq $null)
@@ -77,3 +88,5 @@ try {
 }
 "$fail failed"
 if ($fail) { exit 1 }
+# The last undo run ends with exit code 1 on purpose; the result of this test is the count above.
+exit 0

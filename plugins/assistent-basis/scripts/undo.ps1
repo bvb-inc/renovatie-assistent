@@ -44,13 +44,24 @@ foreach ($group in @('extraKnownMarketplaces', 'enabledPlugins')) {
         if (@($value.PSObject.Properties).Count -eq 0) { $settings.PSObject.Properties.Remove($group) }
     }
 }
-if (@($settings.PSObject.Properties).Count -eq 0) {
-    Remove-Item -LiteralPath $settingsPath
-    $folder = Split-Path -Parent $settingsPath
-    if (-not (Get-ChildItem -LiteralPath $folder -Force)) { Remove-Item -LiteralPath $folder }
-} else {
-    [IO.File]::WriteAllText($settingsPath, ($settings | ConvertTo-Json -Depth 20), (New-Object Text.UTF8Encoding $false))
+function Save-Settings($object, [string]$path) {
+    if (@($object.PSObject.Properties).Count -eq 0) { Remove-Item -LiteralPath $path }
+    else { [IO.File]::WriteAllText($path, ($object | ConvertTo-Json -Depth 20), (New-Object Text.UTF8Encoding $false)) }
 }
+Save-Settings $settings $settingsPath
+# The install's allow rule for PowerShell goes; rules the user added himself (also "don't ask again") stay.
+$localPath = Join-Path $Werkmap '.claude\settings.local.json'
+if (Test-Path -LiteralPath $localPath) {
+    $local = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
+    if ($local.permissions) {
+        $allow = @($local.permissions.allow | Where-Object { $_ -and $_ -ne 'PowerShell' })
+        if ($allow.Count) { $local.permissions.allow = $allow } else { $local.permissions.PSObject.Properties.Remove('allow') }
+        if (@($local.permissions.PSObject.Properties).Count -eq 0) { $local.PSObject.Properties.Remove('permissions') }
+    }
+    Save-Settings $local $localPath
+}
+$folder = Split-Path -Parent $settingsPath
+if (-not (Get-ChildItem -LiteralPath $folder -Force)) { Remove-Item -LiteralPath $folder }
 # Every desktop shortcut whose URL line opens exactly this work folder goes, whatever its name.
 # A shortcut that cannot be read is left alone, so it can never stop the undo halfway.
 $urlLine = '(?im)^URL=claude://code/new\?folder=' + [regex]::Escape([Uri]::EscapeDataString($Werkmap)) + '\s*$'

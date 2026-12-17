@@ -16,6 +16,9 @@ $checks = @(
     @{ n='undo path filled in';      ok=($out.Contains((Join-Path $pluginRoot 'scripts\undo.ps1'))) }
     @{ n='reader path filled in';    ok=($out.Contains((Join-Path $pluginRoot 'scripts\lees.ps1'))) }
     @{ n='no placeholder left';      ok=(-not $out.Contains('{PLUGIN}')) }
+    @{ n='strict write forms named (GRD-08)'; ok=($out.Contains("Copy-Item -LiteralPath '") -and $out.Contains("Move-Item -LiteralPath '") -and
+        $out.Contains("Rename-Item -LiteralPath '") -and $out.Contains("New-Item -ItemType Directory -Path '")) }
+    @{ n='stop after a no (RPL-07)'; ok=($out -match '(?m)^17\. .*\bnee\b') }
     @{ n='under 10000 characters';   ok=($out.Length -gt 0 -and $out.Length -lt 10000) }
 )
 $fail = 0
