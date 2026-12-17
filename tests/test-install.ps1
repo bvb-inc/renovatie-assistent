@@ -34,7 +34,8 @@ try {
     # rule in the project file waits for the folder's trust (docs; real session 17 Dec: the reader was refused).
     $localPath = Join-Path $werkmap '.claude\settings.local.json'
     $l = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
-    Test-That 'one allow rule added: PowerShell, in the local file' ((@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date),PowerShell' -and
+    # Q4 (17 Dec): Claude's own edit tool inside the work folder too, so notes and Onthouden lines need no question.
+    Test-That 'two allow rules added: PowerShell and Edit(./**), in the local file' ((@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date),PowerShell,Edit(./**)' -and
         (@($l.permissions.deny) -join ',') -eq 'Read(./geheim.txt)' -and @($l.PSObject.Properties).Count -eq 1 -and -not $s.permissions)
     Test-That 'no user settings written' (-not (Test-Path (Join-Path $config 'settings.json')))
     Test-That 'no global CLAUDE.md written' (-not (Test-Path (Join-Path $config 'CLAUDE.md')))
@@ -50,7 +51,7 @@ try {
     Test-That 'second run repairs' ($r.code -eq 0 -and $r.out -match 'Klaar')
     Test-That 'second run keeps CLAUDE.md' ((Get-FileHash -LiteralPath $memory).Hash -eq $memoryPrint)
     $l = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
-    Test-That 'second run adds no second rule' ((@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date),PowerShell')
+    Test-That 'second run adds no rule twice' ((@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date),PowerShell,Edit(./**)')
 
     # Undo as in the app right after an install: claude is not on the PATH yet, only in the user's .local\bin
     # (the official install folder), and undo is not told the icon name (found 16 Dec on the test user).

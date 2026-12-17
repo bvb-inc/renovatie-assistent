@@ -49,12 +49,12 @@ function Save-Settings($object, [string]$path) {
     else { [IO.File]::WriteAllText($path, ($object | ConvertTo-Json -Depth 20), (New-Object Text.UTF8Encoding $false)) }
 }
 Save-Settings $settings $settingsPath
-# The install's allow rule for PowerShell goes; rules the user added himself (also "don't ask again") stay.
+# The install's allow rules go; rules the user added himself (also "don't ask again") stay.
 $localPath = Join-Path $Werkmap '.claude\settings.local.json'
 if (Test-Path -LiteralPath $localPath) {
     $local = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
     if ($local.permissions) {
-        $allow = @($local.permissions.allow | Where-Object { $_ -and $_ -ne 'PowerShell' })
+        $allow = @($local.permissions.allow | Where-Object { $_ -and $_ -cne 'PowerShell' -and $_ -cne 'Edit(./**)' })
         if ($allow.Count) { $local.permissions.allow = $allow } else { $local.permissions.PSObject.Properties.Remove('allow') }
         if (@($local.permissions.PSObject.Properties).Count -eq 0) { $local.PSObject.Properties.Remove('permissions') }
     }
