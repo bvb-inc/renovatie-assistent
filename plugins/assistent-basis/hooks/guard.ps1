@@ -35,7 +35,7 @@ $networkPath = '(?i)^\s*[\\/]{2}|^\s*\\\?\?\\|filesystem::'
 $fileTypes = @('io.file', 'io.directory')
 $policies = @('bypass', 'remotesigned', 'unrestricted', 'allsigned', 'restricted', 'default', 'undefined')
 # Files that make Windows contact a server by itself through an icon or link path (fifth review, GRD-11).
-$contactFiles = '(?i)\.(url|lnk|scf|library-ms|searchconnector-ms)$|^desktop\.ini$'
+$contactFiles = '(?i)\.(url|lnk|scf|library-ms|searchconnector-ms|website)$|^desktop\.ini$'
 
 # --- PowerShell allow list ---
 $psRead = @('get-childitem', 'gci', 'ls', 'dir', 'get-item', 'gi', 'get-itemproperty', 'gp', 'get-content', 'gc', 'cat', 'type',
@@ -119,9 +119,11 @@ function Write-Ask([string]$reason) {
 
 # Text that reads the same in Windows PowerShell 5.1 and PowerShell 7 (no backtick escape such as `u{5c}), and is
 # no network path (GRD-07, GRD-11).
-# Empty text is not clean: Windows PowerShell 5.1 drops it, so the next argument would move into its place.
+# Empty text and a double quote are not clean: Windows PowerShell 5.1 drops an empty argument and splits one at a
+# double quote, so the arguments would shift.
 function Test-CleanText($e) {
-    return -not $e.Extent.Text.Contains('`') -and -not ([string]$e.Value -match $networkPath) -and [string]$e.Value -ne ''
+    $value = [string]$e.Value
+    return -not $e.Extent.Text.Contains('`') -and -not ($value -match $networkPath) -and $value -ne '' -and -not $value.Contains('"')
 }
 
 # True only for one of our package scripts, written as its full real path.
@@ -237,7 +239,8 @@ function Get-CommandRisk($c) {
             if ($text -match '^(?i)-(executionpolicy|ep|ex)$') {
                 # Only a plain policy word: a list or a built value could hand powershell a -Command (fifth review).
                 $policy = $elements[$i + 1]
-                if (-not ($policy -is [StringConstantExpressionAst]) -or $policies -notcontains $policy.Value) { break }
+                if (-not ($policy -is [StringConstantExpressionAst]) -or
+                    -not ($policies | Where-Object { [string]::Equals($_, $policy.Value, [StringComparison]::OrdinalIgnoreCase) })) { break }
                 $i += 2; continue
             }
             if ($text -match '^(?i)-(f|file)$' -and ($i + 1) -lt $elements.Count) {

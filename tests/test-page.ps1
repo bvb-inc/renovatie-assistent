@@ -22,6 +22,10 @@ if ($pin.Success -and $print.Success) {
     $p.StandardOutput.BaseStream.CopyTo($bytes); $p.WaitForExit()
     $hash = -join ([Security.Cryptography.SHA256]::Create().ComputeHash($bytes.ToArray()) | ForEach-Object { $_.ToString('X2') })
     Test-That 'fingerprint matches the pinned install.ps1' ($hash -eq $print.Value)
+    # The page must install the newest install.ps1, or new installs miss what the newest install sets up (17 Dec).
+    $pinned = (& git -C $repo rev-parse ($pin.Groups[1].Value + ':install.ps1')) 2>$null
+    $current = (& git -C $repo rev-parse 'HEAD:install.ps1') 2>$null
+    Test-That 'the pinned install.ps1 is the newest one' ($pinned -and $pinned -eq $current)
 }
 Test-That 'nothing loaded from outside' (-not ($html -match '(?i)(src|href)\s*=\s*"(https?:)?//'))
 Test-That 'no outside requests allowed' ($html -match "default-src 'none'")

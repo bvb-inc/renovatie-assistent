@@ -417,6 +417,15 @@ $cases = @(
     @{ n='file tool: a .url file';         t='Write'; i=@{ file_path="$werk\sub\x.url"; content='[InternetShortcut]' }; want='ask' }
     @{ n='file tool: desktop.ini';         t='Write'; i=@{ file_path="$werk\sub\desktop.ini"; content='x' }; want='ask' }
     @{ n='file tool: a .scf file';         t='Write'; i=@{ file_path="$werk\sub\x.SCF"; content='x' }; want='ask' }
+    # Re-check of the fifth review: tests for the cases its probes confirmed, and three small tightenings
+    @{ n='env: here-string with an empty variable'; t='PowerShell'; i=@{ command="Get-Content @`"`n`$env:GUARD_TEST_EMPTY\\evil\x`n`"@" }; want='ask' }
+    @{ n='file tool: .library-ms';          t='Write'; i=@{ file_path="$werk\sub\x.library-ms"; content='x' }; want='ask' }
+    @{ n='file tool: .searchConnector-ms';  t='Write'; i=@{ file_path="$werk\sub\x.searchConnector-ms"; content='x' }; want='ask' }
+    @{ n='file tool: .website';             t='Write'; i=@{ file_path="$werk\sub\x.website"; content='x' }; want='ask' }
+    @{ n='write script: a soft hyphen in the script path'; t='PowerShell'; i=@{ command=("powershell -NoProfile -File `"" + "$root\scripts\schrijf.ps1".Insert("$root\scripts\".Length + 3, [string][char]0x00AD) + "`" -Werkmap '$werk' map '$werk\x'") }; want='ask' }
+    @{ n='file tool: own CLAUDE.md with a soft hyphen'; t='Write'; i=@{ file_path=("$werk\CLAU" + [char]0x00AD + 'DE.md'); content='x' }; want='ask' }
+    @{ n='write script: a double quote in an argument'; t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\schrijf.ps1`" -Werkmap '$werk' hernoem '$werk\a.pdf' 'x`" `"map'" }; want='ask' }
+    @{ n='shell: a soft hyphen in the policy word'; t='PowerShell'; i=@{ command=("powershell -ep By" + [char]0x00AD + "pass -File `"$root\scripts\lees.ps1`" 'C:\x\a.xlsx'") }; want='ask' }
     # GRD-06: input it cannot read asks
     @{ n='bad JSON';           t='RAW'; i='{not json'; want='ask' }
     @{ n='empty input';        t='RAW'; i=''; want='ask' }

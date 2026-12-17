@@ -14,7 +14,7 @@ $ErrorActionPreference = 'Stop'
 # Names of files and folders that steer Claude: settings, tools, instructions (GRD-04).
 $steering = @('.claude', '.git', '.mcp.json', 'claude.md', 'claude.local.md', 'agents.md')
 # Files that make Windows contact a server by itself through an icon or link path (GRD-11).
-$contactFiles = '(?i)\.(url|lnk|scf|library-ms|searchconnector-ms)$|^desktop\.ini$'
+$contactFiles = '(?i)\.(url|lnk|scf|library-ms|searchconnector-ms|website)$|^desktop\.ini$'
 $usage = "Gebruik: schrijf.ps1 -Werkmap '<werkmap>' en dan stappen: kopieer '<bestand>' '<nieuw bestand>', " +
     "verplaats '<van>' '<naar>', hernoem '<pad>' '<nieuwe naam>', map '<map>'. Elk pad voluit."
 $script:done = 0
