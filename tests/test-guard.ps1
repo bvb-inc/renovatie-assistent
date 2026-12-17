@@ -252,6 +252,29 @@ foreach ($c in $cases) {
     if ($out) { try { $got = ($out | ConvertFrom-Json).hookSpecificOutput.permissionDecision } catch { $got = "bad output: $out" } }
     if ($got -ne $c.want) { $fail++; "FAIL  $($c.n): want $($c.want), got $got" } else { "ok    $($c.n)" }
 }
+# Claude Code starts the hook without a window and talks UTF-8 bytes: an e-umlaut must survive both ways.
+function Get-HookReason([string]$json) {
+    $psi = New-Object Diagnostics.ProcessStartInfo 'powershell', "-NoProfile -ExecutionPolicy Bypass -File `"$Hook`""
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true
+    $psi.StandardOutputEncoding = New-Object Text.UTF8Encoding $false
+    # The input pipe takes the console's input encoding; without this, .NET sends a byte-order mark first. Claude Code sends none.
+    $keep = [Console]::InputEncoding; [Console]::InputEncoding = New-Object Text.UTF8Encoding $false
+    try { $p = [Diagnostics.Process]::Start($psi) } finally { [Console]::InputEncoding = $keep }
+    $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+    $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length); $p.StandardInput.BaseStream.Close()
+    $raw = $p.StandardOutput.ReadToEnd(); $p.WaitForExit()
+    try { ($raw | ConvertFrom-Json).hookSpecificOutput.permissionDecisionReason } catch { $raw }
+}
+$e = [char]0x00EB
+$bytesCases = @(
+    @{ n='message out as UTF-8'; json=(@{ tool_name='PowerShell'; tool_input=@{ command='Copy-Item C:\a C:\b' }; cwd=$werk } | ConvertTo-Json -Compress); want="*kopi$($e)ren*" }
+    @{ n='input in as UTF-8';    json=(@{ tool_name="mcp__proef__kopi$($e)ren"; tool_input=@{} } | ConvertTo-Json -Compress); want="*'mcp__proef__kopi$($e)ren'*" }
+)
+foreach ($c in $bytesCases) {
+    $reason = Get-HookReason $c.json
+    if ($reason -notlike $c.want) { $fail++; "FAIL  $($c.n): $reason" } else { "ok    $($c.n)" }
+}
 Remove-Item -LiteralPath $werk -Recurse -Force
-"$($cases.Count - $fail)/$($cases.Count) passed"
+$total = $cases.Count + $bytesCases.Count
+"$($total - $fail)/$total passed"
 if ($fail) { exit 1 }

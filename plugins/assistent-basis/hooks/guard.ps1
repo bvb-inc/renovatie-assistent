@@ -97,7 +97,9 @@ function Write-Ask([string]$reason) {
         permissionDecision = 'ask'
         permissionDecisionReason = $reason
     } }
-    [Console]::Out.Write(($out | ConvertTo-Json -Depth 5 -Compress))
+    # Claude Code starts the hook without a window, so the console uses an old code page: send only ASCII.
+    $json = $out | ConvertTo-Json -Depth 5 -Compress
+    [Console]::Out.Write([regex]::Replace($json, '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value }))
     exit 0
 }
 
@@ -284,7 +286,8 @@ function Get-BashRisk([string]$command) {
 }
 
 try {
-    $in = [Console]::In.ReadToEnd() | ConvertFrom-Json
+    $stdin = New-Object IO.StreamReader ([Console]::OpenStandardInput()), (New-Object Text.UTF8Encoding $false)
+    $in = $stdin.ReadToEnd() | ConvertFrom-Json
     $tool = $in.tool_name
     if (-not ($tool -is [string]) -or -not $tool) { Write-Ask $askUnreadable }
     if ($tool.StartsWith('mcp__')) {
