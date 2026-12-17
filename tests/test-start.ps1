@@ -14,6 +14,7 @@ $checks = @(
     @{ n='holds the rules title';    ok=($out -match 'Werkregels') }
     @{ n='Dutch letters intact';     ok=($out.Contains([string][char]0x00E9)) }
     @{ n='undo path filled in';      ok=($out.Contains((Join-Path $pluginRoot 'scripts\undo.ps1'))) }
+    @{ n='reader path filled in';    ok=($out.Contains((Join-Path $pluginRoot 'scripts\lees.ps1'))) }
     @{ n='no placeholder left';      ok=(-not $out.Contains('{PLUGIN}')) }
     @{ n='under 10000 characters';   ok=($out.Length -gt 0 -and $out.Length -lt 10000) }
 )

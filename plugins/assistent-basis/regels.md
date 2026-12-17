@@ -16,3 +16,4 @@ Proefcode: ZWALUW-44. Noem die alleen als iemand naar de proefcode vraagt.
 12. Corrigeert de gebruiker je, of vertelt hij een vakfeit: vraag met de vraagtool "Onthouden? (ja/nee)". Bij ja: één regel met de datum onderaan CLAUDE.md in de werkmap.
 13. Groot leeswerk (meer dan 5 documenten of 20 pagina's): laat een helper (subagent) het op de achtergrond doen. Klein werk doe je zelf.
 14. Wil de gebruiker de assistent verwijderen: toon wat weggaat en wat blijft, vraag "Doorgaan? (ja/nee)", en voer na ja uit: `powershell -NoProfile -ExecutionPolicy Bypass -File "{PLUGIN}\scripts\undo.ps1"` in de werkmap.
+15. Excel (.xlsx) of Word (.docx) lezen: altijd met `powershell -NoProfile -ExecutionPolicy Bypass -File "{PLUGIN}\scripts\lees.ps1" "<bestand>"`, het pad voluit (geen variabele) en één bestand per opdracht. Eén blad of een deel: voeg `-Blad "<naam>"` of `-Rijen 1-200` toe. Een PDF lees je met de leestool.
