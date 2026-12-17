@@ -2,7 +2,7 @@
 
 Werkregels en bewaking voor een renovatie-assistent in Claude (Claude Code-plugins).
 
-- `assistent-basis`: werkregels bij de start, bewaking en een proefrit. De bewaking laat alleen PowerShell-opdrachten van een veilige lijst door (lezen, zoeken; verplaatsen, kopiëren en map maken binnen de werkmap) en alleen lees-acties in Outlook. Al het andere vraagt eerst, ook elke Bash-opdracht.
+- `assistent-basis`: werkregels bij de start, bewaking en een proefrit. De bewaking laat alleen PowerShell-opdrachten van een veilige lijst door (lezen, zoeken, Excel en Word lezen) en alleen lees-acties in Outlook. Al het andere vraagt eerst: verwijderen, verplaatsen, kopiëren, andere programma's en elke Bash-opdracht.
 - `install.ps1` zet de catalogus en het pakket klaar voor één werkmap; het verwijderscript zit in het pakket.
 - `docs\index.html`: de installatiepagina. Ze opent de Claude-app met het installatieverzoek, laadt niets van buiten en zet geen cookies.
 - `scripts\lees.ps1` zet een Excel- (.xlsx) of Word-bestand (.docx) om in tekst, zonder Excel, Word of Python. Het leest alleen.

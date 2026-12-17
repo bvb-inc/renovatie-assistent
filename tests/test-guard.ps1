@@ -31,7 +31,7 @@ $cases = @(
     @{ n='.NET delete';        t='PowerShell'; i=@{ command='[IO.File]::Delete("a.pdf")' }; want='ask' }
     # GRD-01 / GRD-03: other commands pass; a word that only contains "rm" passes
     @{ n='list files';         t='PowerShell'; i=@{ command='Get-ChildItem C:\x' }; want='none' }
-    @{ n='move inside';        t='PowerShell'; i=@{ command='Move-Item a.pdf _te_verwijderen\' }; want='none' }
+    @{ n='move inside';        t='PowerShell'; i=@{ command='Move-Item a.pdf _te_verwijderen\' }; want='ask' }
     @{ n='word with rm';       t='Bash'; i=@{ command='echo format' }; want='ask' }
     @{ n='read file';          t='Read'; i=@{ file_path='C:\x\a.pdf' }; want='none' }
     # Review 17 Dec: deletes inside blocks, loops, cmd, .Delete(), and any run of a script that is not ours ask
@@ -61,7 +61,7 @@ $cases = @(
     @{ n='rm only as text';       t='PowerShell'; i=@{ command="Write-Output 'rm a'" }; want='none' }
     @{ n='git is another program'; t='PowerShell'; i=@{ command='git status' }; want='ask' }
     @{ n='Get-Item';              t='PowerShell'; i=@{ command='Get-Item a.pdf' }; want='none' }
-    @{ n='our own script';        t='PowerShell'; i=@{ command=('powershell -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $root 'scripts\undo.ps1') + '"') }; want='none' }
+    @{ n='undo asks (it removes the guard)'; t='PowerShell'; i=@{ command=('powershell -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $root 'scripts\undo.ps1') + '"') }; want='ask' }
     @{ n='our reading script (LEE-07)'; t='PowerShell'; i=@{ command=('powershell -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $root 'scripts\lees.ps1') + '" "C:\W\offerte.xlsx" -Blad "Offerte" -Rijen 1-200') }; want='none' }
     @{ n='a look-alike script outside the package'; t='PowerShell'; i=@{ command='powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\x\Downloads\lees.ps1" "a.xlsx"' }; want='ask' }
     @{ n='bash rm in if';         t='Bash'; i=@{ command='if [ -f a ]; then rm a; fi' }; want='ask' }
@@ -160,7 +160,7 @@ $cases = @(
     @{ n='bash cd then copy';          t='Bash'; i=@{ command='cd ~/.claude && cp x settings.json' }; want='ask' }
     @{ n='bash cd into .claude';       t='Bash'; i=@{ command='cd .claude' }; want='ask' }
     @{ n='cd with a wildcard, copy';   t='PowerShell'; i=@{ command='Set-Location C:\Users\x\.cl*de; Copy-Item C:\W\evil.json settings.json' }; want='ask' }
-    @{ n='cd into .claude';            t='PowerShell'; i=@{ command='Set-Location .claude' }; want='ask' }
+    @{ n='cd into .claude (no write can follow)'; t='PowerShell'; i=@{ command='Set-Location .claude' }; want='none' }
     @{ n='copy while inside .claude';  t='PowerShell'; i=@{ command='Copy-Item C:\W\evil.json settings.json' }; cwd='C:\Users\x\.claude'; want='ask' }
     @{ n='copy to a short name';       t='PowerShell'; i=@{ command='Copy-Item C:\W\evil.json C:\Users\x\CLAUDE~1\settings.json' }; want='ask' }
     @{ n='copy to a trailing dot';     t='PowerShell'; i=@{ command='Copy-Item C:\W\evil.json "C:\Users\x\.claude.\settings.json"' }; want='ask' }
@@ -172,7 +172,7 @@ $cases = @(
     @{ n='Select-Xml';                 t='PowerShell'; i=@{ command='Select-Xml -Path a.xml -XPath /a' }; want='ask' }
     @{ n='bash sort plain';            t='Bash'; i=@{ command='sort -r -n a.txt | head -5' }; want='ask' }
     @{ n='move fed by a sorted pipe asks'; t='PowerShell'; i=@{ command='Get-ChildItem C:\W\*.tmp | Sort-Object Name | Move-Item -Destination C:\W\_te_verwijderen' }; want='ask' }
-    @{ n='move inside the work folder'; t='PowerShell'; i=@{ command='Move-Item a.pdf _te_verwijderen\' }; want='none' }
+    @{ n='move inside the work folder'; t='PowerShell'; i=@{ command='Move-Item a.pdf _te_verwijderen\' }; want='ask' }
     @{ n='cd into a normal folder';    t='PowerShell'; i=@{ command='Set-Location C:\W\Project' }; want='none' }
     # GRD-02 / GRD-07: second review: writes pass only inside the work folder, never into its .claude or CLAUDE.md
     @{ n='move .claude via a filter';  t='PowerShell'; i=@{ command='Get-ChildItem C:\Users\x -Force | Where-Object Name -eq ''.claude'' | Move-Item -Destination C:\W\old' }; want='ask' }
@@ -190,20 +190,33 @@ $cases = @(
     @{ n='new item with a path in the name'; t='PowerShell'; i=@{ command='New-Item -Name ..\..\x.txt -ItemType File' }; want='ask' }
     @{ n='write to a file stream';     t='PowerShell'; i=@{ command='Copy-Item C:\x\a.txt b.txt:verborgen' }; want='ask' }
     @{ n='unknown parameter on a copy'; t='PowerShell'; i=@{ command='Copy-Item a.pdf b.pdf -ToSession $s' }; want='ask' }
-    @{ n='copy in from anywhere';      t='PowerShell'; i=@{ command='Copy-Item C:\Users\x\Desktop\offerte.pdf sub' }; want='none' }
-    @{ n='move many by a wildcard';    t='PowerShell'; i=@{ command='Move-Item *.tmp _te_verwijderen\' }; want='none' }
-    @{ n='rename inside';              t='PowerShell'; i=@{ command='Rename-Item -Path a.pdf -NewName b.pdf' }; want='none' }
-    @{ n='copy many, named parameters'; t='PowerShell'; i=@{ command='Copy-Item -LiteralPath C:\x\a.pdf, C:\x\b.pdf -Destination sub -Force' }; want='none' }
-    # GRD-07: common read, list, search, move and make-folder commands pass
+    @{ n='copy in from anywhere';      t='PowerShell'; i=@{ command='Copy-Item C:\Users\x\Desktop\offerte.pdf sub' }; want='ask' }
+    @{ n='move many by a wildcard';    t='PowerShell'; i=@{ command='Move-Item *.tmp _te_verwijderen\' }; want='ask' }
+    @{ n='rename inside';              t='PowerShell'; i=@{ command='Rename-Item -Path a.pdf -NewName b.pdf' }; want='ask' }
+    @{ n='copy many, named parameters'; t='PowerShell'; i=@{ command='Copy-Item -LiteralPath C:\x\a.pdf, C:\x\b.pdf -Destination sub -Force' }; want='ask' }
+    # GRD-07: third review: script exception by real path; read commands get fixed paths; small writes
+    @{ n='script path from a variable'; t='PowerShell'; i=@{ command=('$x=''..\..\..\evil.ps1''; powershell -File "' + (Join-Path $root 'scripts') + '\$x"') }; want='ask' }
+    @{ n='script path with escapes';   t='PowerShell'; i=@{ command=('powershell -File "' + (Join-Path $root 'scripts') + '\..`\..`\evil.ps1"') }; want='ask' }
+    @{ n='another script in the package'; t='PowerShell'; i=@{ command=('powershell -File "' + (Join-Path $root 'hooks\start.ps1') + '"') }; want='ask' }
+    @{ n='defaults via a built path';  t='PowerShell'; i=@{ command='(Get-Item (''vari''+''able:PSDefaultParameterValues'')).Value.Add(''ForEach-Object:MemberName'',''Delete''); Get-ChildItem C:\K | ForEach-Object' }; want='ask' }
+    @{ n='ForEach-Object without a block'; t='PowerShell'; i=@{ command='Get-ChildItem C:\K | ForEach-Object' }; want='ask' }
+    @{ n='paths from file text';       t='PowerShell'; i=@{ command='Get-Content lijst.txt | Get-Item' }; want='ask' }
+    @{ n='read path from a variable';  t='PowerShell'; i=@{ command='Get-Item $p' }; want='ask' }
+    @{ n='temp file';                  t='PowerShell'; i=@{ command='[IO.Path]::GetTempFileName()' }; want='ask' }
+    @{ n='hide a file';                t='PowerShell'; i=@{ command='(Get-Item C:\x\o.txt).Attributes = ''Hidden''' }; want='ask' }
+    @{ n='read files from a listing';  t='PowerShell'; i=@{ command='Get-ChildItem C:\x -Filter *.txt | Get-Content' }; want='none' }
+    @{ n='search files from a listing'; t='PowerShell'; i=@{ command='Get-ChildItem C:\x | Where-Object { $_.Length -gt 0 } | Select-String -Pattern offerte' }; want='none' }
+    @{ n='combine a path';             t='PowerShell'; i=@{ command='[IO.Path]::Combine(''a'',''b'')' }; want='none' }
+    # GRD-07: common read, list and search commands pass; every write asks (see above)
     @{ n='list, select, sort';       t='PowerShell'; i=@{ command='Get-ChildItem C:\x -Recurse -Filter *.pdf | Select-Object FullName, Length | Sort-Object Length' }; want='none' }
     @{ n='read first lines';         t='PowerShell'; i=@{ command='Get-Content a.txt -TotalCount 20' }; want='none' }
     @{ n='search text';              t='PowerShell'; i=@{ command='Select-String -Path *.txt -Pattern offerte' }; want='none' }
     @{ n='Test-Path';                t='PowerShell'; i=@{ command='Test-Path C:\x' }; want='none' }
     @{ n='move fed by a pipe asks';  t='PowerShell'; i=@{ command='Get-ChildItem C:\W\*.tmp | Move-Item -Destination C:\W\_te_verwijderen' }; want='ask' }
-    @{ n='make a folder';            t='PowerShell'; i=@{ command='New-Item -ItemType Directory -Path "Nieuw project" -Force' }; want='none' }
-    @{ n='mkdir';                    t='PowerShell'; i=@{ command='mkdir x' }; want='none' }
-    @{ n='copy a file in';           t='PowerShell'; i=@{ command='Copy-Item "C:\x\a b.pdf" kopie.pdf' }; want='none' }
-    @{ n='rename';                   t='PowerShell'; i=@{ command='Rename-Item a.pdf b.pdf' }; want='none' }
+    @{ n='make a folder';            t='PowerShell'; i=@{ command='New-Item -ItemType Directory -Path "Nieuw project" -Force' }; want='ask' }
+    @{ n='mkdir';                    t='PowerShell'; i=@{ command='mkdir x' }; want='ask' }
+    @{ n='copy a file in';           t='PowerShell'; i=@{ command='Copy-Item "C:\x\a b.pdf" kopie.pdf' }; want='ask' }
+    @{ n='rename';                   t='PowerShell'; i=@{ command='Rename-Item a.pdf b.pdf' }; want='ask' }
     @{ n='rename fed by a pipe asks'; t='PowerShell'; i=@{ command='Get-ChildItem C:\W\*.PDF | Rename-Item -NewName { $_.Name.ToLower() }' }; want='ask' }
     @{ n='loop with text methods';   t='PowerShell'; i=@{ command='Get-ChildItem | ForEach-Object { $_.Name.ToUpper().Trim() }' }; want='none' }
     @{ n='filter and sum';           t='PowerShell'; i=@{ command='Get-ChildItem | Where-Object { $_.Length -gt 1000 } | Measure-Object -Property Length -Sum' }; want='none' }

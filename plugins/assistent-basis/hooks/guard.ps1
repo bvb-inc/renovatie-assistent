@@ -4,9 +4,10 @@ using namespace System.Management.Automation.Language
 # PowerShell commands use an allow list (GRD-07). A command passes only when every part of it is known to read,
 # list, search, move, copy or make a folder. Everything else asks: deletes (GRD-03), other programs and scripts,
 # commands named at run time, methods and types outside the list, writing with >, and paths on non-file drives.
-# Moves, copies, renames and new items pass only inside the work folder, never into its .claude or CLAUDE.md
-# (GRD-02); copying in from anywhere is a read and passes. Bash: every command asks, because a hand-made Bash
-# reader missed quoting tricks in two reviews. Input it cannot read or parse asks (GRD-06).
+# Read commands take only fixed paths (environment variables allowed), so no path is built at run time.
+# Every move, copy, rename or new item asks (GRD-02): Claude Code asks for these in its normal mode anyway, and a
+# copy of PowerShell's path rules showed new gaps in three reviews. Bash: every command asks, for the same reason.
+# Of our own scripts only the Excel/Word reader passes; undo asks. Input it cannot read or parse asks (GRD-06).
 # Windows PowerShell 5.1; ASCII only.
 $ErrorActionPreference = 'Stop'
 $readTools = @(
@@ -16,15 +17,9 @@ $readTools = @(
 $askDelete = 'Bewaking: Claude wil iets verwijderen. Mag dat?'
 $askOther = 'Bewaking: Claude wil iets doen dat niet op de lijst van veilige acties staat. Dat kan bestanden wijzigen of wissen. Mag dat?'
 $askUnreadable = 'Bewaking: deze actie is niet te lezen. Mag ze toch door?'
+$askWrite = "Bewaking: Claude wil een bestand of map verplaatsen, kopi$([char]0x00EB)ren, hernoemen of maken. Mag dat?"
 $packageRoot = Split-Path -Parent $PSScriptRoot
-$script:cwd = (Get-Location).Path
-$script:werkmap = $null
 
-# Names that are never written, also inside the work folder: Claude settings and memory, start-up files, tool
-# settings that can run programs (.git, .vscode, .ssh), and shortcuts.
-$writeTargets = '(?i)(^|[\\/])(\.claude|\.bashrc|\.bash_profile|\.bash_login|\.profile|\.zshrc|\.config|\.git|\.gitconfig|\.ssh|\.vscode)([\\/]|$)' +
-    '|profile\.ps1$|[\\/]start menu[\\/]programs[\\/]startup([\\/]|$)|[\\/](windowspowershell|powershell)([\\/]|$)' +
-    '|(^|[\\/])claude\.md$|\.(url|lnk)$'
 # Drives that hold commands, variables or settings instead of files.
 $otherDrives = '(?i)^\s*(alias|function|variable|env|hk\w*|cert|wsman)\s*:|(alias|function|variable|environment|registry|certificate|wsman)::'
 
@@ -42,21 +37,13 @@ $psNavigate = @('set-location', 'cd', 'chdir', 'sl', 'push-location', 'pushd', '
 $psWrite = @('move-item', 'mi', 'move', 'mv', 'copy-item', 'cpi', 'copy', 'cp', 'rename-item', 'rni', 'ren',
     'new-item', 'ni', 'mkdir', 'md')
 $psForEach = @('foreach-object', 'foreach', '%')
-# Parameters of the write commands: which value is a source, a target or a new name. Anything else asks.
-$commonValues = @('erroraction', 'ea', 'warningaction', 'wa', 'informationaction', 'infa', 'errorvariable', 'ev',
-    'warningvariable', 'wv', 'informationvariable', 'iv', 'outvariable', 'ov', 'outbuffer', 'ob', 'pipelinevariable', 'pv')
-$commonSwitches = @('verbose', 'vb', 'debug', 'db', 'whatif', 'wi', 'confirm', 'cf')
-$writeParams = @{
-    'copy'   = @{ source = @('path', 'literalpath', 'lp', 'pspath'); target = @('destination'); name = @()
-                  pattern = @('filter', 'include', 'exclude'); switch = @('recurse', 'force', 'container', 'passthru')
-                  position = @('source', 'target') }
-    'move'   = @{ source = @('path', 'literalpath', 'lp', 'pspath'); target = @('destination'); name = @()
-                  pattern = @('filter', 'include', 'exclude'); switch = @('force', 'passthru'); position = @('source', 'target') }
-    'rename' = @{ source = @('path', 'literalpath', 'lp', 'pspath'); target = @(); name = @('newname')
-                  pattern = @(); switch = @('force', 'passthru'); position = @('source', 'name') }
-    'new'    = @{ source = @(); target = @('path'); name = @('name'); pattern = @('itemtype', 'type', 'value')
-                  switch = @('force'); position = @('target') }
-}
+# Read commands that open a path: every value must be fixed text, so no path to a variable, function or
+# alias store can be built at run time. From a pipe they take only files listed by Get-ChildItem or Get-Item.
+$psPathReaders = @('get-childitem', 'gci', 'ls', 'dir', 'get-item', 'gi', 'get-itemproperty', 'gp', 'get-content', 'gc',
+    'cat', 'type', 'select-string', 'sls', 'test-path', 'resolve-path', 'rvpa', 'convert-path', 'cvpa', 'get-filehash',
+    'format-hex', 'fhx', 'import-csv', 'ipcsv')
+$psItemSources = @('get-childitem', 'gci', 'ls', 'dir', 'get-item', 'gi')
+$psPassThrough = @('where-object', 'where', '?', 'sort-object', 'sort')
 $deleteCommands = @('remove-item', 'ri', 'rm', 'rmdir', 'rd', 'del', 'erase', 'clear-content', 'clc', 'remove-itemproperty', 'rp',
     'clear-recyclebin', 'format-volume', 'clear-disk', 'remove-partition', 'initialize-disk')
 $shells = @('powershell', 'powershell.exe', 'pwsh', 'pwsh.exe')
@@ -71,7 +58,9 @@ $instanceMethods = @('tostring', 'tolower', 'toupper', 'tolowerinvariant', 'toup
 $parseMethods = @('parse', 'tryparse')
 $newOnly = @('new')
 $staticMethods = @{
-    'math' = @('*'); 'io.path' = @('*')
+    'math' = @('*')
+    'io.path' = @('combine', 'getfilename', 'getfilenamewithoutextension', 'getextension', 'getdirectoryname', 'getfullpath',
+        'ispathrooted', 'hasextension', 'changeextension', 'getpathroot', 'getinvalidfilenamechars', 'getinvalidpathchars')
     'string' = @('join', 'format', 'isnullorempty', 'isnullorwhitespace', 'concat', 'compare', 'equals')
     'regex' = @('match', 'matches', 'ismatch', 'replace', 'split', 'escape', 'unescape')
     'text.regularexpressions.regex' = @('match', 'matches', 'ismatch', 'replace', 'split', 'escape', 'unescape')
@@ -98,6 +87,9 @@ $safeTypes = @($staticMethods.Keys) + @('bool', 'boolean', 'object', 'ordered', 
     'psobject', 'hashtable', 'void', 'ref', 'switch', 'text.regularexpressions.regexoptions', 'io.searchoption',
     'stringcomparison', 'globalization.numberstyles')
 $riskyVariables = @('executioncontext', 'psdefaultparametervalues', 'psmoduleautoloadingpreference')
+# Setting these on a file object changes the file itself.
+$fileProperties = @('attributes', 'isreadonly', 'lastwritetime', 'lastwritetimeutc', 'creationtime', 'creationtimeutc',
+    'lastaccesstime', 'lastaccesstimeutc')
 
 function Write-Ask([string]$reason) {
     $out = @{ hookSpecificOutput = @{
@@ -109,121 +101,11 @@ function Write-Ask([string]$reason) {
     exit 0
 }
 
-function Test-PackageScript([string]$path) {
-    try { $full = [IO.Path]::GetFullPath($path.Trim('"', "'")) } catch { return $false }
-    return $full.StartsWith($packageRoot + '\', [StringComparison]::OrdinalIgnoreCase)
-}
-
-# Windows drops trailing dots and spaces in each part of a path.
-function Get-TrimmedPath([string]$full) {
-    return (($full -split '\\') | ForEach-Object { $_.TrimEnd('.', ' ') }) -join '\'
-}
-
-# Full paths for one path as written, from the current folder; wildcards are filled in from the disk.
-# $null when the path cannot be checked: a short 8.3 name (CLAUDE~1), a file stream (a.txt:x), or bad text.
-function Resolve-Paths([string]$path) {
-    $p = $path.Trim()
-    if (-not $p -or $p -match '~\d' -or $p.Substring([math]::Min(2, $p.Length)).Contains(':')) { return $null }
-    if (-not [IO.Path]::IsPathRooted($p)) { $p = $script:cwd.TrimEnd('\') + '\' + $p }
-    try {
-        if ($p.IndexOfAny([char[]]'*?[') -ge 0) {
-            return ,@(Resolve-Path -Path $p -ErrorAction SilentlyContinue | ForEach-Object { Get-TrimmedPath $_.ProviderPath })
-        }
-        return ,@(Get-TrimmedPath ([IO.Path]::GetFullPath($p)))
-    } catch { return $null }
-}
-
-# True when a full path lies inside the work folder and is not one of the protected names there.
-function Test-InWerkmap([string]$full) {
-    if (-not $script:werkmap) { return $false }
-    $root = (Get-TrimmedPath $script:werkmap).TrimEnd('\')
-    if (-not $full.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
-    return -not ($full.Substring($root.Length) -match $writeTargets)
-}
-
-# True when a folder holds a protected name or a link (a junction can point anywhere), or is too big to check.
-function Test-HoldsProtected([string]$dir) {
-    if (-not [IO.Directory]::Exists($dir)) { return $false }
-    $items = @(Get-ChildItem -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue | Select-Object -First 2001)
-    if ($items.Count -gt 2000) { return $true }
-    foreach ($item in $items) {
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $true }
-        if ($item.FullName.Substring($dir.Length) -match $writeTargets) { return $true }
-    }
-    return $false
-}
-
-# Checks one move, copy, rename or new item. Every value must be plain text; the command may not take items from a
-# pipe. Sources of a move or rename, and every target, must lie inside the work folder; a copied folder may not
-# hold protected names; a new item is a file or a folder, never a link.
-function Get-WriteRisk($c, [string]$name, $elements) {
-    if ($c.Parent -is [PipelineAst] -and $c.Parent.PipelineElements.IndexOf($c) -gt 0) { return $askOther }
-    $kind = switch -regex ($name) {
-        '^(copy-item|cpi|copy|cp)$' { 'copy' }
-        '^(move-item|mi|move|mv)$' { 'move' }
-        '^(rename-item|rni|ren)$' { 'rename' }
-        default { 'new' }
-    }
-    $spec = $writeParams[$kind]
-    $values = @{ source = @(); target = @(); name = @(); pattern = @() }
-    $position = 0; $pending = $null
-    foreach ($e in $elements) {
-        if (-not (Test-PlainArgument $e)) { return $askOther }
-        if ($e -is [CommandParameterAst]) {
-            $p = $e.ParameterName.ToLowerInvariant()
-            $role = $null
-            foreach ($r in @('source', 'target', 'name', 'pattern')) { foreach ($full in $spec[$r]) { if ($full.StartsWith($p)) { $role = $r } } }
-            if (-not $role) { foreach ($full in $commonValues) { if ($full -eq $p) { $role = 'pattern' } } }
-            if (-not $role) {
-                $isSwitch = $false
-                foreach ($full in ($spec['switch'] + $commonSwitches)) { if ($full.StartsWith($p)) { $isSwitch = $true } }
-                if ($isSwitch) { continue }
-                return $askOther
-            }
-            if ($e.Argument) { $values[$role] += @($e.Argument.FindAll({ param($x) $x -is [ConstantExpressionAst] }, $true) | ForEach-Object { [string]$_.Value }) }
-            else { $pending = $role }
-            continue
-        }
-        $texts = @($e.FindAll({ param($x) $x -is [ConstantExpressionAst] }, $true) | ForEach-Object { [string]$_.Value })
-        if ($pending) { $values[$pending] += $texts; $pending = $null; continue }
-        if ($position -ge $spec['position'].Count) { return $askOther }
-        $values[$spec['position'][$position]] += $texts
-        $position++
-    }
-    if ($pending) { return $askOther }
-    if ($kind -eq 'new') {
-        foreach ($v in $values['pattern']) { if ($v -match '^(?i)(junction|symboliclink|hardlink)$') { return $askOther } }
-        if ($values['target'].Count -eq 0) { $values['target'] = @('.') }
-    }
-    if ($kind -eq 'copy' -or $kind -eq 'move') { if ($values['target'].Count -eq 0) { $values['target'] = @('.') } }
-    if ($values['target'] | Where-Object { $_.IndexOfAny([char[]]'*?[') -ge 0 }) { return $askOther }
-    $sources = @()
-    foreach ($s in $values['source']) {
-        $found = Resolve-Paths $s
-        if ($null -eq $found) { return $askOther }
-        foreach ($f in $found) {
-            if ($kind -ne 'copy' -and -not (Test-InWerkmap $f)) { return $askOther }
-            if (Test-HoldsProtected $f) { return $askOther }
-            $sources += $f
-        }
-    }
-    foreach ($n in $values['name']) {
-        if ($n.IndexOfAny([char[]]'\/:*?') -ge 0 -or $n -match $writeTargets) { return $askOther }
-    }
-    foreach ($tgt in $values['target']) {
-        $found = Resolve-Paths $tgt
-        if ($null -eq $found -or $found.Count -ne 1) { return $askOther }
-        $full = $found[0]
-        if (-not (Test-InWerkmap $full)) { return $askOther }
-        foreach ($n in $values['name']) { if (-not (Test-InWerkmap ($full.TrimEnd('\') + '\' + $n))) { return $askOther } }
-        if ([IO.Directory]::Exists($full)) {
-            foreach ($s in $sources) { if (-not (Test-InWerkmap ($full.TrimEnd('\') + '\' + (Split-Path -Leaf $s)))) { return $askOther } }
-        }
-    }
-    if ($kind -eq 'rename') {
-        foreach ($s in $sources) { foreach ($n in $values['name']) { if (-not (Test-InWerkmap ((Split-Path -Parent $s) + '\' + $n))) { return $askOther } } }
-    }
-    return $null
+# True only for our Excel/Word reader, judged by the real value of the path (not its written text).
+function Test-ReaderScript($e) {
+    if (-not ($e -is [StringConstantExpressionAst])) { return $false }
+    try { $full = [IO.Path]::GetFullPath($e.Value) } catch { return $false }
+    return $full -eq [IO.Path]::GetFullPath((Join-Path $packageRoot 'scripts\lees.ps1'))
 }
 
 # 'System.Collections.Generic.List[string]' -> 'collections.generic.list', 'string'
@@ -238,6 +120,18 @@ function Get-PlainName($c) {
     $name = $name.ToLowerInvariant()
     if ($name -match '^microsoft\.powershell\.(management|utility|core)\\(.+)$') { $name = $Matches[2] }
     return $name
+}
+
+# A path argument: plain, or text with only environment variables in it ("$env:USERPROFILE\Desktop").
+function Test-PathArgument($e) {
+    if (Test-PlainArgument $e) { return $true }
+    if ($e -is [ExpandableStringExpressionAst]) {
+        foreach ($x in $e.NestedExpressions) {
+            if (-not ($x -is [VariableExpressionAst] -and $x.VariablePath.DriveName -eq 'env')) { return $false }
+        }
+        return $true
+    }
+    return $false
 }
 
 # A plain argument is fixed text, a number, a switch, or a list of those. It cannot change at run time.
@@ -264,20 +158,20 @@ function Get-CommandRisk($c) {
     if (-not $name) { return $askOther }
     $elements = @($c.CommandElements | Select-Object -Skip 1)
     if ($shells -contains $name) {
-        # Only "powershell [-NoProfile] [-ExecutionPolicy x] -File <script in this package> ..." passes.
-        $rest = @($elements | ForEach-Object { $_.Extent.Text.Trim('"', "'") })
-        $i = 0; $ours = $false
-        while ($i -lt $rest.Count) {
-            if ($rest[$i] -match '^(?i)-(noprofile|nop|noninteractive|nologo)$') { $i++; continue }
-            if ($rest[$i] -match '^(?i)-(executionpolicy|ep|ex|windowstyle|w)$') { $i += 2; continue }
-            if ($rest[$i] -match '^(?i)-(f|file)$' -and ($i + 1) -lt $rest.Count) { $ours = Test-PackageScript $rest[$i + 1] }
+        # Only "powershell [-NoProfile] [-ExecutionPolicy x] -File <our reader> ..." passes, with the path written out.
+        $i = 0
+        while ($i -lt $elements.Count) {
+            $text = $elements[$i].Extent.Text
+            if ($text -match '^(?i)-(noprofile|nop|noninteractive|nologo)$') { $i++; continue }
+            if ($text -match '^(?i)-(executionpolicy|ep|ex)$') { $i += 2; continue }
+            if ($text -match '^(?i)-(f|file)$' -and ($i + 1) -lt $elements.Count -and (Test-ReaderScript $elements[$i + 1])) { return $null }
             break
         }
-        if ($ours) { return $null }
         return $askOther
     }
     if ($psForEach -contains $name) {
         # ForEach-Object runs only written-out blocks; a name ("foreach Delete") would call that method.
+        if (-not ($elements | Where-Object { $_ -is [ScriptBlockExpressionAst] -or $_.Argument -is [ScriptBlockExpressionAst] })) { return $askOther }
         for ($i = 0; $i -lt $elements.Count; $i++) {
             $e = $elements[$i]
             if ($e -is [ScriptBlockExpressionAst]) { continue }
@@ -287,18 +181,26 @@ function Get-CommandRisk($c) {
         }
         return $null
     }
-    if ($psRead -contains $name) { return $null }
-    if ($psNavigate -contains $name) {
-        foreach ($e in $elements) { if (-not (Test-PlainArgument $e)) { return $askOther } }
-        # A folder change into a protected folder asks, so a later relative write is never made from there.
-        foreach ($s in @($elements | ForEach-Object { $_.FindAll({ param($x) $x -is [StringConstantExpressionAst] }, $true) })) {
-            $found = Resolve-Paths $s.Value
-            if ($null -eq $found) { return $askOther }
-            foreach ($f in $found) { if ($f -match $writeTargets) { return $askOther } }
+    if ($psPathReaders -contains $name) {
+        foreach ($e in $elements) { if (-not (Test-PathArgument $e)) { return $askOther } }
+        if ($c.Parent -is [PipelineAst]) {
+            $index = $c.Parent.PipelineElements.IndexOf($c)
+            for ($k = 0; $k -lt $index; $k++) {
+                $up = $c.Parent.PipelineElements[$k]
+                if (-not ($up -is [CommandAst])) { return $askOther }
+                $upName = Get-PlainName $up
+                if ($psPassThrough -contains $upName) { continue }
+                if ($psItemSources -notcontains $upName) { return $askOther }
+            }
         }
         return $null
     }
-    if ($psWrite -contains $name) { return Get-WriteRisk $c $name $elements }
+    if ($psRead -contains $name) { return $null }
+    if ($psNavigate -contains $name) {
+        foreach ($e in $elements) { if (-not (Test-PlainArgument $e)) { return $askOther } }
+        return $null
+    }
+    if ($psWrite -contains $name) { return $askWrite }
     return $askOther
 }
 
@@ -342,6 +244,8 @@ function Get-NodeRisk($n) {
         foreach ($v in $n.Left.FindAll({ param($x) $x -is [VariableExpressionAst] }, $true)) {
             if ($v.VariablePath.IsDriveQualified) { return $askOther }
         }
+        if ($n.Left -is [MemberExpressionAst] -and -not ($n.Left.Member -is [StringConstantExpressionAst] -and
+            $fileProperties -notcontains $n.Left.Member.Value.ToLowerInvariant())) { return $askOther }
         return $null
     }
     if ($n -is [StringConstantExpressionAst] -or $n -is [ExpandableStringExpressionAst]) {
@@ -363,10 +267,6 @@ function Get-PowerShellRisk([string]$command) {
         if ($n -is [InvokeMemberExpressionAst] -and $n.Member -is [StringConstantExpressionAst] -and
             $n.Member.Value -like 'delete*') { return $askDelete }
     }
-    # A folder change and a write in one command: the write's relative paths cannot be checked.
-    $names = @($nodes | Where-Object { $_ -is [CommandAst] } | ForEach-Object { Get-PlainName $_ })
-    if (@($names | Where-Object { $psNavigate -contains $_ }).Count -gt 0 -and
-        @($names | Where-Object { $psWrite -contains $_ }).Count -gt 0) { return $askOther }
     foreach ($n in $nodes) {
         $risk = Get-NodeRisk $n
         if ($risk) { return $risk }
@@ -395,10 +295,6 @@ try {
     }
     if ($tool -eq 'Bash' -or $tool -eq 'PowerShell') {
         $command = $in.tool_input.command
-        if ($in.cwd -is [string] -and $in.cwd -and [IO.Path]::IsPathRooted($in.cwd)) { $script:cwd = $in.cwd }
-        # The work folder is Claude Code's project folder; without it, the current folder.
-        $script:werkmap = $script:cwd
-        if ($env:CLAUDE_PROJECT_DIR -and [IO.Path]::IsPathRooted($env:CLAUDE_PROJECT_DIR)) { $script:werkmap = $env:CLAUDE_PROJECT_DIR }
         if (-not ($command -is [string])) { Write-Ask $askUnreadable }
         if ($tool -eq 'PowerShell') { $risk = Get-PowerShellRisk $command } else { $risk = Get-BashRisk $command }
         if ($risk) { Write-Ask $risk }
