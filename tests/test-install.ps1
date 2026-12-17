@@ -30,12 +30,11 @@ try {
     Test-That 'package on for the work folder' ($s.enabledPlugins.'assistent-basis@renovatie-assistent' -eq $true)
     Test-That 'update switch on' ($s.extraKnownMarketplaces.'renovatie-assistent'.autoUpdate -eq $true)
     Test-That 'own memory off' ($s.autoMemoryEnabled -eq $false)
-    # INS-04 (Q1, 17 Dec): one allow rule, all PowerShell, and no other permission. It sits in the local file: an allow
-    # rule in the project file waits for the folder's trust (docs; real session 17 Dec: the reader was refused).
+    # INS-04 (Q1 and Q4, 17 Dec): two allow rules, all PowerShell and Claude's edit tool in the work folder, and no other
+    # permission. They sit in the local file: an allow rule in the project file waits for the folder's trust.
     $localPath = Join-Path $werkmap '.claude\settings.local.json'
     $l = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
-    # Q4 (17 Dec): Claude's own edit tool inside the work folder too, so notes and Onthouden lines need no question.
-    Test-That 'two allow rules added: PowerShell and Edit(./**), in the local file' ((@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date),PowerShell,Edit(./**)' -and
+    Test-That 'INS-04: two allow rules added, PowerShell and Edit(./**), in the local file' ((@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date),PowerShell,Edit(./**)' -and
         (@($l.permissions.deny) -join ',') -eq 'Read(./geheim.txt)' -and @($l.PSObject.Properties).Count -eq 1 -and -not $s.permissions)
     Test-That 'no user settings written' (-not (Test-Path (Join-Path $config 'settings.json')))
     Test-That 'no global CLAUDE.md written' (-not (Test-Path (Join-Path $config 'CLAUDE.md')))
@@ -86,6 +85,16 @@ try {
     Test-That 'package no longer installed' (-not ($installed -match 'assistent-basis'))
     $r = Invoke-Script $undo @('-Werkmap', $werkmap, '-Bureaublad', $desk)
     Test-That 'undo outside a work folder stops' ($r.code -eq 1 -and $r.out -match 'Geen werkmap')
+
+    # UND-03 (Q4 review): undo removes the allow rules before the package and its guard. When the package step fails,
+    # PowerShell and edits must not stay allowed without the guard.
+    $half = Join-Path $root 'home\Halfweg'
+    New-Item -ItemType Directory -Force -Path (Join-Path $half '.claude') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $half '.claude\settings.json'), '{"enabledPlugins":{"assistent-basis@renovatie-assistent":true}}')
+    [IO.File]::WriteAllText((Join-Path $half '.claude\settings.local.json'), '{"permissions":{"allow":["PowerShell(Get-Date)","PowerShell","Edit(./**)"]}}')
+    $r = Invoke-Script $undo @('-Werkmap', $half, '-Bureaublad', $desk)
+    $l = [IO.File]::ReadAllText((Join-Path $half '.claude\settings.local.json')) | ConvertFrom-Json
+    Test-That 'undo that fails halfway: the allow rules are already gone (UND-03)' ($r.code -eq 1 -and (@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date)')
 } catch {
     # An error stops the run: it must count as a failure, never as "0 failed".
     $fail++; "FAIL  error: $_"

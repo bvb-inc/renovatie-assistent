@@ -323,7 +323,12 @@ $cases = @(
     @{ n='link: work folder is a link';  t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werkLink\sub\o.pdf'" }; env=$werkLink; want='ask' }
     # GRD-09 / GRD-02 / GRD-04: Claude's own file tools: inside the work folder pass, the rest asks
     @{ n='file tool: write inside';      t='Write'; i=@{ file_path="$werk\sub\notitie.md"; content='x' }; want='none' }
-    @{ n='file tool: edit own CLAUDE.md'; t='Edit'; i=@{ file_path="$werk\CLAUDE.md"; old_string='a'; new_string='b' }; want='none' }
+    # Q4 review: with Edit(./**) allowed, the guard is the only check; a hidden order must never add an Afspraak unasked.
+    @{ n='file tool: edit own CLAUDE.md asks'; t='Edit'; i=@{ file_path="$werk\CLAUDE.md"; old_string='a'; new_string='b' }; want='ask' }
+    @{ n='file tool: own claude.md in lower case asks'; t='Write'; i=@{ file_path="$werk\claude.md"; content='x' }; want='ask' }
+    @{ n='file tool: edit an existing copy passes'; t='Edit'; i=@{ file_path="$werk\a.pdf"; old_string='a'; new_string='b' }; want='none' }
+    @{ n='file tool: write over an existing file asks'; t='Write'; i=@{ file_path="$werk\a.pdf"; content='x' }; want='ask' }
+    @{ n='file tool: the database file asks';  t='Edit'; i=@{ file_path="$werk\assistent.db"; old_string='a'; new_string='b' }; want='ask' }
     @{ n='file tool: forward slashes inside'; t='Edit'; i=@{ file_path=(($werk -replace '\\', '/') + '/sub/x.md'); old_string='a'; new_string='b' }; want='none' }
     @{ n='file tool: notebook inside';   t='NotebookEdit'; i=@{ notebook_path="$werk\sub\n.ipynb"; new_source='x' }; want='none' }
     @{ n='file tool: edit an original';  t='Edit'; i=@{ file_path="$buiten\offerte.pdf"; old_string='a'; new_string='b' }; want='ask' }

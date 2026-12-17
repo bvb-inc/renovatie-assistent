@@ -50,6 +50,7 @@ $cases = @(
     # Fifth review: files that make Windows contact a server by themselves (GRD-11)
     @{ n='copy to a .lnk file';         a=@('kopieer', "$h\offerte.pdf", "$w\sub\x.lnk"); code=1; check={ -not [IO.File]::Exists("$w\sub\x.lnk") } }
     @{ n='rename to desktop.ini';       a=@('hernoem', "$w\a.pdf", 'Desktop.ini'); code=1; check={ [IO.File]::Exists("$w\a.pdf") } }
+    @{ n='copy to the database name';      a=@('kopieer', "$h\offerte.pdf", "$w\sub\assistent.db"); code=1; check={ -not [IO.File]::Exists("$w\sub\assistent.db") } }
     @{ n='copy to a .website file';     a=@('kopieer', "$h\offerte.pdf", "$w\sub\x.WEBSITE"); code=1; check={ -not [IO.File]::Exists("$w\sub\x.WEBSITE") } }
     @{ n='stops at the first refused step'; a=@('kopieer', "$h\offerte.pdf", "$w\a.pdf", 'map', "$w\later"); code=1; check={ -not [IO.Directory]::Exists("$w\later") -and (Get-Text "$w\a.pdf") -eq 'kopie-a' } }
     # Never overwrite

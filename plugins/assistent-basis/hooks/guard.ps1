@@ -1,6 +1,7 @@
 using namespace System.Management.Automation.Language
 # Guard (PreToolUse on Bash, PowerShell, Claude's file and web tools, and every MCP tool). It never denies: the user
-# decides at the prompt. The install allows all PowerShell (Q1), so for PowerShell this guard is the only check.
+# decides at the prompt. The install allows all PowerShell (Q1) and Claude's edit tools in the work folder (Q4), so for
+# both this guard is the only check: the work folder's CLAUDE.md and a Write over an existing file always ask.
 # MCP: Microsoft 365 read, search and download go on; every other MCP tool asks, drafts too (GRD-05).
 # PowerShell commands use an allow list (GRD-07). A command passes only when every part of it is known to read,
 # list or search. Everything else asks: deletes (GRD-03), copies and moves (GRD-08), other programs and scripts,
@@ -21,11 +22,13 @@ $askOther = 'Bewaking: Claude wil iets doen dat niet op de lijst van veilige act
 $askUnreadable = 'Bewaking: deze actie is niet te lezen. Mag ze toch door?'
 $askWrite = "Bewaking: Claude wil een bestand of map verplaatsen, kopi$([char]0x00EB)ren, hernoemen of maken. Mag dat?"
 $askFile = 'Bewaking: Claude wil een bestand maken of wijzigen buiten de werkmap, of een bestand dat Claude zelf stuurt: {0}. Mag dat?'
+$askMemory = 'Bewaking: Claude wil een afspraak in CLAUDE.md zetten of wijzigen. Die geldt voor elk volgend gesprek. Mag dat?'
+$askOverwrite = 'Bewaking: Claude wil een bestaand bestand helemaal overschrijven: {0}. Mag dat?'
 $fileTools = @('Write', 'Edit', 'MultiEdit', 'NotebookEdit')
 $askWeb = 'Bewaking: Claude wil iets op internet opzoeken of openen. Zo kan ook informatie naar buiten gaan. Mag dat?'
 $packageRoot = Split-Path -Parent $PSScriptRoot
 # Names of files and folders that steer Claude: settings, tools, instructions (GRD-04).
-$steering = @('.claude', '.git', '.mcp.json', 'claude.md', 'claude.local.md', 'agents.md')
+$steering = @('.claude', '.git', '.mcp.json', 'claude.md', 'claude.local.md', 'agents.md', 'assistent.db')
 
 # Drives that hold commands, variables or settings instead of files.
 $otherDrives = '(?i)^\s*(alias|function|variable|env|hk\w*|cert|wsman)\s*:|(alias|function|variable|environment|registry|certificate|wsman)::'
@@ -393,11 +396,12 @@ try {
         if ($tool -eq 'NotebookEdit') { $path = $in.tool_input.notebook_path }
         if (-not ($path -is [string])) { Write-Ask $askUnreadable }
         $path = $path.Replace('/', '\')
-        # The work folder's own CLAUDE.md holds the user's Afspraken; rule 12 writes it after his yes.
-        $own = $workRoot -and [string]::Equals($path, $workRoot + '\CLAUDE.md', [StringComparison]::OrdinalIgnoreCase) -and -not (Test-Link $workRoot) -and
-            -not ((Test-Path -LiteralPath $path) -and (Test-Link $path))
-        if ($own -or (Test-WorkPath $path)) { exit 0 }
-        Write-Ask ($askFile -f $path)
+        # The work folder's own CLAUDE.md steers every later session: the user confirms each Afspraak (Q4 review).
+        if ($workRoot -and [string]::Equals($path, $workRoot + '\CLAUDE.md', [StringComparison]::OrdinalIgnoreCase)) { Write-Ask $askMemory }
+        if (-not (Test-WorkPath $path)) { Write-Ask ($askFile -f $path) }
+        # Write replaces a whole file; like the write script, it never overwrites without a question.
+        if ($tool -eq 'Write' -and (Test-Path -LiteralPath $path)) { Write-Ask ($askOverwrite -f $path) }
+        exit 0
     }
     if ($tool -eq 'Bash' -or $tool -eq 'PowerShell') {
         $command = $in.tool_input.command
