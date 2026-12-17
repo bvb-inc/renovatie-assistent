@@ -3,14 +3,14 @@ using namespace System.Management.Automation.Language
 # decides at the prompt. The install allows all PowerShell (Q1), so for PowerShell this guard is the only check.
 # MCP: Microsoft 365 read, search and download go on; every other MCP tool asks, drafts too (GRD-05).
 # PowerShell commands use an allow list (GRD-07). A command passes only when every part of it is known to read,
-# list or search, or is a write in the one strict form (GRD-08). Everything else asks: deletes (GRD-03), other
-# programs and scripts, web and mail commands, commands named at run time, methods and types outside the list,
-# writing with >, paths on non-file drives and network paths (GRD-11). Read commands take only fixed paths.
-# Strict form: full command and parameter names, fixed full paths, never an overwrite; a copy comes in from anywhere,
-# a move, rename or new folder stays in the work folder, never through a link (GRD-10) or into a file that steers
-# Claude (GRD-04). Claude's own write and edit tools pass only inside the work folder (GRD-09). The web tools always
-# ask (GRD-12). Bash: every command asks. Of our own scripts only the Excel/Word reader passes; undo asks.
-# Input it cannot read or parse asks (GRD-06). Windows PowerShell 5.1; ASCII only.
+# list or search. Everything else asks: deletes (GRD-03), copies and moves (GRD-08), other programs and scripts,
+# web and mail commands, commands named at run time, methods and types outside the list, writing with >, paths on
+# non-file drives, network paths (GRD-11) and paths with a backtick escape. Read commands take only fixed paths.
+# Two package scripts pass with fixed text only: the Excel/Word reader, and the write script with the project folder
+# as -Werkmap; the write script checks every step itself when it runs (GRD-08). Undo asks.
+# Claude's own write and edit tools pass only inside the work folder, never through a link or into a file that steers
+# Claude (GRD-09, GRD-10, GRD-04). The web tools and Monitor always ask (GRD-12). Bash: every command asks.
+# Input it cannot read or parse asks (GRD-06); a guard that fails blocks the call (hooks.json). PowerShell 5.1; ASCII.
 $ErrorActionPreference = 'Stop'
 $readTools = @(
     'outlook_email_search', 'read_resource', 'sharepoint_search', 'sharepoint_folder_search',
@@ -25,12 +25,14 @@ $fileTools = @('Write', 'Edit', 'MultiEdit', 'NotebookEdit')
 $askWeb = 'Bewaking: Claude wil iets op internet opzoeken of openen. Zo kan ook informatie naar buiten gaan. Mag dat?'
 $packageRoot = Split-Path -Parent $PSScriptRoot
 # Names of files and folders that steer Claude: settings, tools, instructions (GRD-04).
-$steering = @('.claude', '.git', '.mcp.json', 'claude.md', 'claude.local.md')
+$steering = @('.claude', '.git', '.mcp.json', 'claude.md', 'claude.local.md', 'agents.md')
 
 # Drives that hold commands, variables or settings instead of files.
 $otherDrives = '(?i)^\s*(alias|function|variable|env|hk\w*|cert|wsman)\s*:|(alias|function|variable|environment|registry|certificate|wsman)::'
 # Network paths: the path itself can carry data out, and Windows may send the user's login to that server (GRD-11).
-$networkPath = '(?i)^\s*(\\\\|//)|filesystem::'
+# .NET reads \\x, \/x, /\x and //x as \\x, and \??\UNC\ as a network path too (fourth review).
+$networkPath = '(?i)^\s*[\\/]{2}|^\s*\\\?\?\\|filesystem::'
+$fileTypes = @('io.file', 'io.directory')
 
 # --- PowerShell allow list ---
 $psRead = @('get-childitem', 'gci', 'ls', 'dir', 'get-item', 'gi', 'get-itemproperty', 'gp', 'get-content', 'gc', 'cat', 'type',
@@ -50,7 +52,7 @@ $psForEach = @('foreach-object', 'foreach', '%')
 # alias store can be built at run time. From a pipe they take only files listed by Get-ChildItem or Get-Item.
 $psPathReaders = @('get-childitem', 'gci', 'ls', 'dir', 'get-item', 'gi', 'get-itemproperty', 'gp', 'get-content', 'gc',
     'cat', 'type', 'select-string', 'sls', 'test-path', 'resolve-path', 'rvpa', 'convert-path', 'cvpa', 'get-filehash',
-    'format-hex', 'fhx', 'import-csv', 'ipcsv')
+    'format-hex', 'fhx', 'import-csv', 'ipcsv', 'join-path', 'split-path')
 $psItemSources = @('get-childitem', 'gci', 'ls', 'dir', 'get-item', 'gi')
 $psPassThrough = @('where-object', 'where', '?', 'sort-object', 'sort')
 $deleteCommands = @('remove-item', 'ri', 'rm', 'rmdir', 'rd', 'del', 'erase', 'clear-content', 'clc', 'remove-itemproperty', 'rp',
@@ -112,11 +114,31 @@ function Write-Ask([string]$reason) {
     exit 0
 }
 
-# True only for our Excel/Word reader, judged by the real value of the path (not its written text).
-function Test-ReaderScript($e) {
-    if (-not ($e -is [StringConstantExpressionAst])) { return $false }
-    try { $full = [IO.Path]::GetFullPath($e.Value) } catch { return $false }
-    return $full -eq [IO.Path]::GetFullPath((Join-Path $packageRoot 'scripts\lees.ps1'))
+# Text that reads the same in Windows PowerShell 5.1 and PowerShell 7 (no backtick escape such as `u{5c}), and is
+# no network path (GRD-07, GRD-11).
+function Test-CleanText($e) {
+    return -not $e.Extent.Text.Contains('`') -and -not ([string]$e.Value -match $networkPath)
+}
+
+# True only for one of our package scripts, written as its full real path.
+function Test-PackageScript($e, [string]$file) {
+    if (-not ($e -is [StringConstantExpressionAst]) -or -not (Test-CleanText $e) -or -not (Test-FullPath $e.Value)) { return $false }
+    return $e.Value -eq [IO.Path]::GetFullPath((Join-Path $packageRoot "scripts\$file"))
+}
+
+function Test-FixedArguments($list) {
+    foreach ($e in $list) { if (-not (Test-PlainArgument $e)) { return $false } }
+    return $true
+}
+
+# The write script gets the project folder as -Werkmap and only fixed text; it checks each step itself (GRD-08).
+function Test-WriteArguments($list) {
+    if (-not $workRoot -or $list.Count -lt 2) { return $false }
+    if (-not ($list[0] -is [CommandParameterAst]) -or $list[0].ParameterName -ne 'Werkmap' -or $list[0].Argument) { return $false }
+    foreach ($e in @($list | Select-Object -Skip 1)) {
+        if (-not ($e -is [StringConstantExpressionAst]) -or -not (Test-CleanText $e)) { return $false }
+    }
+    return $list[1].Value -eq $workRoot
 }
 
 # 'System.Collections.Generic.List[string]' -> 'collections.generic.list', 'string'
@@ -140,14 +162,14 @@ function Test-PathArgument($e) {
         foreach ($x in $e.NestedExpressions) {
             if (-not ($x -is [VariableExpressionAst] -and $x.VariablePath.DriveName -eq 'env')) { return $false }
         }
-        return $true
+        return Test-CleanText $e
     }
     return $false
 }
 
 # A plain argument is fixed text, a number, a switch, or a list of those. It cannot change at run time.
 function Test-PlainArgument($e) {
-    if ($e -is [ConstantExpressionAst]) { return $true }
+    if ($e -is [ConstantExpressionAst]) { return Test-CleanText $e }
     if ($e -is [ArrayLiteralAst]) {
         foreach ($x in $e.Elements) { if (-not (Test-PlainArgument $x)) { return $false } }
         return $true
@@ -176,9 +198,8 @@ function Test-Link([string]$path) {
     try { return [bool]((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) } catch { return $true }
 }
 
-# A full path inside the work folder, not through a link, not into a file that steers Claude (GRD-04, GRD-10).
-# $exists: $true or $false must match the disk; $null does not care.
-function Test-WorkPath([string]$path, $exists) {
+# A full path inside the work folder, not through a link, not into a file that steers Claude (GRD-04, GRD-09, GRD-10).
+function Test-WorkPath([string]$path) {
     if (-not $workRoot -or -not (Test-FullPath $path)) { return $false }
     if (-not $path.StartsWith($workRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
     $parts = $path.Substring($workRoot.Length + 1).Split('\')
@@ -190,42 +211,7 @@ function Test-WorkPath([string]$path, $exists) {
         if (-not (Test-Path -LiteralPath $walk)) { break }
         if (Test-Link $walk) { return $false }
     }
-    return ($null -eq $exists) -or ((Test-Path -LiteralPath $path) -eq $exists)
-}
-
-# True when a move, copy, rename or new folder has the one strict form of GRD-08.
-function Test-StrictWrite($c) {
-    $pipe = $c.Parent
-    if (-not ($pipe -is [PipelineAst]) -or $pipe.PipelineElements.Count -ne 1 -or $c.Redirections.Count) { return $false }
-    if (-not ($pipe.Parent -is [NamedBlockAst]) -or $pipe.Parent.Parent -ne $rootAst) { return $false }
-    $elements = $c.CommandElements
-    if (-not ($elements[0] -is [StringConstantExpressionAst]) -or ($elements.Count % 2) -ne 1) { return $false }
-    $values = @{}
-    for ($i = 1; $i -lt $elements.Count; $i += 2) {
-        $key = $elements[$i]; $value = $elements[$i + 1]
-        if (-not ($key -is [CommandParameterAst]) -or $key.Argument -or -not ($value -is [StringConstantExpressionAst])) { return $false }
-        $name = $key.ParameterName.ToLowerInvariant()
-        if ($values.ContainsKey($name)) { return $false }
-        $values[$name] = $value.Value
-    }
-    $names = (@($values.Keys) | Sort-Object) -join ','
-    switch ($elements[0].Value.ToLowerInvariant()) {
-        'copy-item' {
-            if ($names -ne 'destination,literalpath' -or -not (Test-FullPath $values.literalpath)) { return $false }
-            return (Test-Path -LiteralPath $values.literalpath -PathType Leaf) -and (Test-WorkPath $values.destination $false)
-        }
-        'move-item' {
-            return $names -eq 'destination,literalpath' -and (Test-WorkPath $values.literalpath $true) -and (Test-WorkPath $values.destination $false)
-        }
-        'rename-item' {
-            if ($names -ne 'literalpath,newname' -or $values.newname.Contains('\') -or -not (Test-WorkPath $values.literalpath $true)) { return $false }
-            return Test-WorkPath ((Split-Path -Parent $values.literalpath) + '\' + $values.newname) $false
-        }
-        'new-item' {
-            return $names -eq 'itemtype,path' -and $values.itemtype -eq 'Directory' -and (Test-WorkPath $values.path $false)
-        }
-    }
-    return $false
+    return $true
 }
 
 function Get-CommandRisk($c) {
@@ -234,13 +220,17 @@ function Get-CommandRisk($c) {
     if (-not $name) { return $askOther }
     $elements = @($c.CommandElements | Select-Object -Skip 1)
     if ($shells -contains $name) {
-        # Only "powershell [-NoProfile] [-ExecutionPolicy x] -File <our reader> ..." passes, with the path written out.
+        # Only "powershell [-NoProfile] [-ExecutionPolicy x] -File <our reader or write script> <fixed text>" passes.
         $i = 0
         while ($i -lt $elements.Count) {
             $text = $elements[$i].Extent.Text
             if ($text -match '^(?i)-(noprofile|nop|noninteractive|nologo)$') { $i++; continue }
             if ($text -match '^(?i)-(executionpolicy|ep|ex)$') { $i += 2; continue }
-            if ($text -match '^(?i)-(f|file)$' -and ($i + 1) -lt $elements.Count -and (Test-ReaderScript $elements[$i + 1])) { return $null }
+            if ($text -match '^(?i)-(f|file)$' -and ($i + 1) -lt $elements.Count) {
+                $rest = @($elements | Select-Object -Skip ($i + 2))
+                if ((Test-PackageScript $elements[$i + 1] 'lees.ps1') -and (Test-FixedArguments $rest)) { return $null }
+                if ((Test-PackageScript $elements[$i + 1] 'schrijf.ps1') -and (Test-WriteArguments $rest)) { return $null }
+            }
             break
         }
         return $askOther
@@ -276,10 +266,8 @@ function Get-CommandRisk($c) {
         foreach ($e in $elements) { if (-not (Test-PlainArgument $e)) { return $askOther } }
         return $null
     }
-    if ($psWrite -contains $name) {
-        if (Test-StrictWrite $c) { return $null }
-        return $askWrite
-    }
+    # Writes go through our write script, which checks each step when it runs (GRD-08).
+    if ($psWrite -contains $name) { return $askWrite }
     return $askOther
 }
 
@@ -295,9 +283,12 @@ function Get-NodeRisk($n) {
         $method = $n.Member.Value.ToLowerInvariant()
         if ($n.Static) {
             if (-not ($n.Expression -is [TypeExpressionAst])) { return $askOther }
-            $allowed = $staticMethods[@(Get-TypeParts $n.Expression.TypeName.FullName)[0]]
-            if ($allowed -and ($allowed -contains '*' -or $allowed -contains $method)) { return $null }
-            return $askOther
+            $type = @(Get-TypeParts $n.Expression.TypeName.FullName)[0]
+            $allowed = $staticMethods[$type]
+            if (-not ($allowed -and ($allowed -contains '*' -or $allowed -contains $method))) { return $askOther }
+            # File and folder methods take only fixed paths, so no network path is built at run time (GRD-11).
+            if ($fileTypes -contains $type) { foreach ($a in $n.Arguments) { if (-not (Test-PathArgument $a)) { return $askOther } } }
+            return $null
         }
         if ($method -eq 'foreach' -or $method -eq 'where') {
             if ($n.Arguments -and $n.Arguments[0] -is [ScriptBlockExpressionAst]) { return $null }
@@ -339,7 +330,6 @@ function Get-PowerShellRisk([string]$command) {
     $ast = [Parser]::ParseInput($command, [ref]$tokens, [ref]$errors)
     if ($errors.Count -gt 0) { return $askUnreadable }
     if ($ast.ScriptRequirements) { return $askOther }
-    $script:rootAst = $ast
     $nodes = @($ast.FindAll({ $true }, $true))
     # A delete anywhere gets the delete message.
     foreach ($n in $nodes) {
@@ -379,6 +369,8 @@ try {
     }
     # Every file read is free, so a hidden order in a document could send data out through the web (GRD-12).
     if ($tool -eq 'WebFetch' -or $tool -eq 'WebSearch') { Write-Ask $askWeb }
+    # Monitor runs a shell command in the background, like Bash (GRD-12).
+    if ($tool -eq 'Monitor') { Write-Ask $askBash }
     if ($fileTools -contains $tool) {
         $path = $in.tool_input.file_path
         if ($tool -eq 'NotebookEdit') { $path = $in.tool_input.notebook_path }
@@ -387,7 +379,7 @@ try {
         # The work folder's own CLAUDE.md holds the user's Afspraken; rule 12 writes it after his yes.
         $own = $workRoot -and $path -eq ($workRoot + '\CLAUDE.md') -and -not (Test-Link $workRoot) -and
             -not ((Test-Path -LiteralPath $path) -and (Test-Link $path))
-        if ($own -or (Test-WorkPath $path $null)) { exit 0 }
+        if ($own -or (Test-WorkPath $path)) { exit 0 }
         Write-Ask ($askFile -f $path)
     }
     if ($tool -eq 'Bash' -or $tool -eq 'PowerShell') {

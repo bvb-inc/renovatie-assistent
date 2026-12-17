@@ -80,9 +80,10 @@ function Get-RowRange {
     if (-not $Rijen) { return @(1, [int]::MaxValue) }
     if ($Rijen -match '^\s*(\d+)\s*(-\s*(\d*))?\s*$') {
         $from = [int]$Matches[1]
-        if (-not $Matches[2]) { return @($from, $from) }
-        if ($Matches[3]) { return @($from, [int]$Matches[3]) }
-        return @($from, [int]::MaxValue)
+        $to = $from
+        if ($Matches[2]) { $to = if ($Matches[3]) { [int]$Matches[3] } else { [int]::MaxValue } }
+        # Row 0 would read the last line first; a range never runs backwards.
+        if ($from -ge 1 -and $to -ge $from) { return @($from, $to) }
     }
     Stop-Lees "Gebruik -Rijen zo: -Rijen 1-200 of -Rijen 201-"
 }

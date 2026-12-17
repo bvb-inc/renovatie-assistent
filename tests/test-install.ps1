@@ -18,6 +18,10 @@ function Test-That([string]$name, [bool]$ok) {
     if ($ok) { "ok    $name" } else { $script:fail++; "FAIL  $name" }
 }
 $installArgs = @('-Werkmap', $werkmap, '-Catalogus', $repo, '-Bureaublad', $desk, '-IcoonNaam', 'Proef')
+# The user's own rules in the local file (as "don't ask again" writes them) must survive install and undo (UND-03).
+New-Item -ItemType Directory -Force -Path (Join-Path $werkmap '.claude') | Out-Null
+$ownRules = '{"permissions":{"allow":["PowerShell(Get-Date)"],"deny":["Read(./geheim.txt)"]}}'
+[IO.File]::WriteAllText((Join-Path $werkmap '.claude\settings.local.json'), $ownRules)
 try {
     $r = Invoke-Script (Join-Path $repo 'install.ps1') $installArgs
     Test-That 'install ends with Klaar' ($r.code -eq 0 -and $r.out -match 'Klaar')
@@ -30,8 +34,8 @@ try {
     # rule in the project file waits for the folder's trust (docs; real session 17 Dec: the reader was refused).
     $localPath = Join-Path $werkmap '.claude\settings.local.json'
     $l = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
-    Test-That 'one allow rule: PowerShell, in the local file' ((@($l.permissions.allow) -join ',') -eq 'PowerShell' -and
-        @($l.permissions.PSObject.Properties).Count -eq 1 -and @($l.PSObject.Properties).Count -eq 1 -and -not $s.permissions)
+    Test-That 'one allow rule added: PowerShell, in the local file' ((@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date),PowerShell' -and
+        (@($l.permissions.deny) -join ',') -eq 'Read(./geheim.txt)' -and @($l.PSObject.Properties).Count -eq 1 -and -not $s.permissions)
     Test-That 'no user settings written' (-not (Test-Path (Join-Path $config 'settings.json')))
     Test-That 'no global CLAUDE.md written' (-not (Test-Path (Join-Path $config 'CLAUDE.md')))
     Test-That 'CLAUDE.md made' (Test-Path (Join-Path $werkmap 'CLAUDE.md'))
@@ -46,7 +50,7 @@ try {
     Test-That 'second run repairs' ($r.code -eq 0 -and $r.out -match 'Klaar')
     Test-That 'second run keeps CLAUDE.md' ((Get-FileHash -LiteralPath $memory).Hash -eq $memoryPrint)
     $l = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
-    Test-That 'second run keeps one allow rule' ((@($l.permissions.allow) -join ',') -eq 'PowerShell')
+    Test-That 'second run adds no second rule' ((@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date),PowerShell')
 
     # Undo as in the app right after an install: claude is not on the PATH yet, only in the user's .local\bin
     # (the official install folder), and undo is not told the icon name (found 16 Dec on the test user).
@@ -71,7 +75,10 @@ try {
     Test-That 'undo keeps a look-alike shortcut' (Test-Path $look)
     Test-That 'undo keeps a subfolder shortcut' (Test-Path $sub)
     Test-That 'undo keeps a locked shortcut' (Test-Path $locked)
-    Test-That 'undo removes the settings folder' (-not (Test-Path (Join-Path $werkmap '.claude')))
+    Test-That 'undo removes the project settings file' (-not (Test-Path (Join-Path $werkmap '.claude\settings.json')))
+    $l = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
+    Test-That 'undo keeps only the user''s own rules' ((@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date)' -and
+        (@($l.permissions.deny) -join ',') -eq 'Read(./geheim.txt)')
     Test-That 'undo removes the icon' (-not (Test-Path $icon))
     Test-That 'undo keeps CLAUDE.md' ((Get-FileHash -LiteralPath $memory).Hash -eq $memoryPrint)
     $installed = [IO.File]::ReadAllText((Join-Path $config 'plugins\installed_plugins.json'))
