@@ -14,6 +14,7 @@ $ErrorActionPreference = 'Stop'
 $inv = [Globalization.CultureInfo]::InvariantCulture
 $script:fileName = ''
 $script:written = 0
+$script:rowsWritten = 0
 
 function Stop-Lees([string]$message) { [Console]::Out.WriteLine($message); exit 1 }
 
@@ -119,7 +120,8 @@ function Read-Styles($zip, [string]$path) {
         $kind = 'getal'
         if ($custom.ContainsKey($id)) {
             $code = $custom[$id]
-            if (Test-DateFormat $code) { if (Test-TimeOnlyFormat $code) { $kind = 'tijd' } else { $kind = 'datum' } }
+            if ($code -match '\[(h+|m+|s+)\]') { $kind = 'duur' }
+            elseif (Test-DateFormat $code) { if (Test-TimeOnlyFormat $code) { $kind = 'tijd' } else { $kind = 'datum' } }
             elseif (Test-PercentFormat $code) { $kind = 'procent' }
         } elseif ($builtinDates -contains $id) {
             if ($builtinTimes -contains $id) { $kind = 'tijd' } else { $kind = 'datum' }
@@ -180,6 +182,14 @@ function Convert-Serial([string]$raw, [bool]$date1904, [string]$kind) {
     if ($kind -eq 'tijd' -and $serial -lt 1) { return $value.ToString('HH:mm:ss', $inv) }
     if ($value.TimeOfDay.Ticks -eq 0) { return $value.ToString('yyyy-MM-dd', $inv) }
     return $value.ToString('yyyy-MM-dd HH:mm:ss', $inv)
+}
+
+# Elapsed time ([h]:mm): total hours, so 1.5 days is 36:00:00.
+function Convert-Duration([string]$raw) {
+    $seconds = [math]::Round([double]::Parse($raw, [Globalization.NumberStyles]::Float, $inv) * 86400)
+    $sign = ''; if ($seconds -lt 0) { $sign = '-'; $seconds = -$seconds }
+    $h = [math]::Floor($seconds / 3600); $m = [math]::Floor(($seconds % 3600) / 60); $sec = $seconds % 60
+    return $sign + $h.ToString($inv) + ':' + $m.ToString('00', $inv) + ':' + $sec.ToString('00', $inv)
 }
 
 function Read-Sheet($zip, [string]$path, $shared, $styles, [bool]$date1904) {
@@ -243,8 +253,14 @@ function Read-Sheet($zip, [string]$path, $shared, $styles, [bool]$date1904) {
             } elseif ($v -and $v.InnerText -ne '') {
                 # An empty <v /> means: never computed (files made by tools, not by Excel).
                 $raw = $v.InnerText
+                # One odd cell never stops the file: it falls back to its stored value.
+                try {
                 switch ($type) {
-                    's' { $kind = 'tekst'; $value = $shared[[int]$raw] }
+                    's' {
+                        $index = -1; [void][int]::TryParse($raw, [ref]$index)
+                        if ($index -ge 0 -and $index -lt $shared.Count) { $kind = 'tekst'; $value = $shared[$index] }
+                        else { $kind = 'fout'; $value = "(onleesbaar: $raw)" }
+                    }
                     'str' { $kind = 'tekst'; $value = Convert-OfficeText $raw }
                     'b' { $kind = 'bool'; if ($raw -eq '1' -or $raw -eq 'true') { $value = 'WAAR' } else { $value = 'ONWAAR' } }
                     'e' { $kind = 'fout'; $value = $raw }
@@ -255,10 +271,12 @@ function Read-Sheet($zip, [string]$path, $shared, $styles, [bool]$date1904) {
                         if ($s -and [int]$s -lt $styles.Count) {
                             $style = $styles[[int]$s]
                             if ($style -eq 'datum' -or $style -eq 'tijd') { $kind = $style; $value = Convert-Serial $raw $date1904 $style }
+                            elseif ($style -eq 'duur') { $kind = 'duur'; $value = Convert-Duration $raw }
                             elseif ($style -eq 'procent') { $kind = 'procent' }
                         }
                     }
                 }
+                } catch { $kind = 'getal'; $value = $raw }
             }
             if ($null -eq $kind -and -not $formula) { continue }
             if ($null -eq $kind) { $kind = 'leeg' }
@@ -273,8 +291,10 @@ function Format-Cell($cell) {
     switch ($cell.soort) {
         'tekst' { $shown = '"' + $cell.waarde.Replace('"', '""') + '"' }
         'procent' {
-            $pct = ([decimal]::Parse($cell.waarde, [Globalization.NumberStyles]::Float, $inv) * 100).ToString('0.##########', $inv)
-            $shown = $cell.waarde + ' (' + $pct + '%)'
+            try {
+                $pct = ([decimal]::Parse($cell.waarde, [Globalization.NumberStyles]::Float, $inv) * 100).ToString('0.##########', $inv)
+                $shown = $cell.waarde + ' (' + $pct + '%)'
+            } catch { $shown = [string]$cell.waarde }
         }
         'leeg' { $shown = '(niet berekend)' }
         default { $shown = [string]$cell.waarde }
@@ -357,13 +377,14 @@ function Read-Excel($zip) {
         $previous = 0
         foreach ($row in $rows) {
             $line = 'Rij ' + $row.nummer + $(if ($row.verborgen) { ' (verborgen)' } else { '' }) + ': ' + (($row.cellen | ForEach-Object { Format-Cell $_ }) -join ' | ')
-            if (-not (Test-Room $line)) {
+            if (-not (Test-Room $line) -and $script:rowsWritten -gt 0) {
                 $next = $row.nummer
                 Write-Line ("AFGEKAPT na rij $previous van blad '$quoted'. Lees verder met: -Blad '$quoted' -Rijen $next-$lastRow")
                 if ($rest.Count) { Write-Line ('Nog niet gelezen bladen: ' + ($rest -join ', ')) }
                 return
             }
             Write-Line $line
+            $script:rowsWritten++
             $previous = $row.nummer
         }
         if ($data.merged.Count -gt 0) { Write-Line ('Samengevoegd: ' + ($data.merged -join ', ')) }
@@ -489,7 +510,7 @@ function Read-Word($zip) {
     $last = [math]::Min($range[1], $all.Count)
     for ($i = $range[0]; $i -le $last; $i++) {
         $line = $all[$i - 1]
-        if (-not (Test-Room $line)) {
+        if (-not (Test-Room $line) -and $i -gt $range[0]) {
             Write-Line ("AFGEKAPT na regel $($i - 1) van $($all.Count). Lees verder met: -Rijen $i-$($all.Count)")
             return
         }

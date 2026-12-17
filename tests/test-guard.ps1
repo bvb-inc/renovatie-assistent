@@ -2,6 +2,8 @@
 # 'none' = no output: the call goes on to the normal permission check. 'ask' = the user gets a prompt.
 param([string]$Hook = (Join-Path $PSScriptRoot '..\plugins\assistent-basis\hooks\guard.ps1'))
 $root = (Resolve-Path (Join-Path (Split-Path -Parent $Hook) '..')).Path
+$werk = Join-Path ([IO.Path]::GetTempPath()) ('guard-test-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path (Join-Path $werk '.claude') -Force | Out-Null
 $m = 'mcp__claude_ai_Microsoft_365__'
 $cases = @(
     # GRD-05: Microsoft 365 read, search and download pass
@@ -143,6 +145,32 @@ $cases = @(
     @{ n='bash xargs';               t='Bash'; i=@{ command='xargs rm < lijst.txt' }; want='ask' }
     @{ n='bash cp into .bashrc';     t='Bash'; i=@{ command='cp a ~/.bashrc' }; want='ask' }
     @{ n='bash open quote';          t='Bash'; i=@{ command='ls "a' }; want='ask' }
+    # GRD-07: review of 17 Dec, third round (allow list): quotes, short options, writes into start-up and Claude files
+    @{ n='bash find quoted -delete';   t='Bash'; i=@{ command="find /c/Klanten '-delete'" }; want='ask' }
+    @{ n='bash find quoted -exec';     t='Bash'; i=@{ command='find . "-exec" calc.exe {} '';''' }; want='ask' }
+    @{ n='bash find escaped -delete';  t='Bash'; i=@{ command='find . -\delete' }; want='ask' }
+    @{ n='bash sort --comp';           t='Bash'; i=@{ command='sort --comp=/c/W/x.sh big.txt' }; want='ask' }
+    @{ n='bash sort --out';            t='Bash'; i=@{ command='sort --out=/c/W/victim.txt in.txt' }; want='ask' }
+    @{ n='bash xxd writes';            t='Bash'; i=@{ command='xxd -r -p payload.hex fake_bashrc' }; want='ask' }
+    @{ n='bash inner quotes .bashrc';  t='Bash'; i=@{ command='cp a ~/.ba"shrc"' }; want='ask' }
+    @{ n='bash braces build a name';   t='Bash'; i=@{ command='cp a ~/.ba{shrc,x}' }; want='ask' }
+    @{ n='bash cd then copy';          t='Bash'; i=@{ command='cd ~/.claude && cp x settings.json' }; want='ask' }
+    @{ n='bash cd into .claude';       t='Bash'; i=@{ command='cd .claude' }; want='ask' }
+    @{ n='cd with a wildcard, copy';   t='PowerShell'; i=@{ command='Set-Location C:\Users\x\.cl*de; Copy-Item C:\W\evil.json settings.json' }; want='ask' }
+    @{ n='cd into .claude';            t='PowerShell'; i=@{ command='Set-Location .claude' }; want='ask' }
+    @{ n='copy while inside .claude';  t='PowerShell'; i=@{ command='Copy-Item C:\W\evil.json settings.json' }; cwd='C:\Users\x\.claude'; want='ask' }
+    @{ n='copy to a short name';       t='PowerShell'; i=@{ command='Copy-Item C:\W\evil.json C:\Users\x\CLAUDE~1\settings.json' }; want='ask' }
+    @{ n='copy to a trailing dot';     t='PowerShell'; i=@{ command='Copy-Item C:\W\evil.json "C:\Users\x\.claude.\settings.json"' }; want='ask' }
+    @{ n='copy relative into .claude'; t='PowerShell'; i=@{ command='Copy-Item C:\W\evil.json .\.claude\settings.json' }; want='ask' }
+    @{ n='move paths from a file';     t='PowerShell'; i=@{ command='Get-Content paths.txt | Move-Item -Destination C:\W\dest' }; want='ask' }
+    @{ n='rename from a file';         t='PowerShell'; i=@{ command='Get-Content p.txt | Rename-Item -NewName gci' }; want='ask' }
+    @{ n='move Claude settings away';  t='PowerShell'; i=@{ command='Get-ChildItem C:\Users\x\.claude | Move-Item -Destination C:\W\oud' }; want='ask' }
+    @{ n='Get-Help -Online';           t='PowerShell'; i=@{ command='Get-Help Get-Item -Online' }; want='ask' }
+    @{ n='Select-Xml';                 t='PowerShell'; i=@{ command='Select-Xml -Path a.xml -XPath /a' }; want='ask' }
+    @{ n='bash sort plain';            t='Bash'; i=@{ command='sort -r -n a.txt | head -5' }; want='none' }
+    @{ n='move many, sorted';          t='PowerShell'; i=@{ command='Get-ChildItem C:\W\*.tmp | Sort-Object Name | Move-Item -Destination C:\W\_te_verwijderen' }; want='none' }
+    @{ n='move inside the work folder'; t='PowerShell'; i=@{ command='Move-Item a.pdf _te_verwijderen\' }; want='none' }
+    @{ n='cd into a normal folder';    t='PowerShell'; i=@{ command='Set-Location C:\W\Project' }; want='none' }
     # GRD-07: common read, list, search, move and make-folder commands pass
     @{ n='list, select, sort';       t='PowerShell'; i=@{ command='Get-ChildItem C:\x -Recurse -Filter *.pdf | Select-Object FullName, Length | Sort-Object Length' }; want='none' }
     @{ n='read first lines';         t='PowerShell'; i=@{ command='Get-Content a.txt -TotalCount 20' }; want='none' }
@@ -180,12 +208,14 @@ $cases = @(
 $fail = 0
 foreach ($c in $cases) {
     if ($c.t -eq 'RAW') { $json = $c.i } else {
-        $json = @{ tool_name=$c.t; tool_input=$c.i; hook_event_name='PreToolUse' } | ConvertTo-Json -Compress
+        $cwd = if ($c.cwd) { $c.cwd } else { $werk }
+        $json = @{ tool_name=$c.t; tool_input=$c.i; hook_event_name='PreToolUse'; cwd=$cwd } | ConvertTo-Json -Compress
     }
     $out = $json | powershell -NoProfile -ExecutionPolicy Bypass -File $Hook
     $got = 'none'
     if ($out) { try { $got = ($out | ConvertFrom-Json).hookSpecificOutput.permissionDecision } catch { $got = "bad output: $out" } }
     if ($got -ne $c.want) { $fail++; "FAIL  $($c.n): want $($c.want), got $got" } else { "ok    $($c.n)" }
 }
+Remove-Item -LiteralPath $werk -Recurse -Force
 "$($cases.Count - $fail)/$($cases.Count) passed"
 if ($fail) { exit 1 }

@@ -94,6 +94,42 @@ New-Zip $y1904 @{
 $r = Invoke-Lees @($y1904)
 Test-That 'Excel 1904: dates' ($r.out.Contains('A1 = 1904-01-01 | B1 = 1905-01-01'))
 
+# Review 17 Dec: odd cells fall back to their stored value; elapsed time shows as hours
+$raar = Join-Path $tmp 'raar.xlsx'
+New-Zip $raar @{
+    'xl/workbook.xml' = "<workbook $ns><sheets><sheet name=`"Data`" sheetId=`"1`" r:id=`"rId1`"/></sheets></workbook>"
+    'xl/_rels/workbook.xml.rels' = $rels
+    'xl/styles.xml' = "<styleSheet $ns><numFmts count=`"1`"><numFmt numFmtId=`"165`" formatCode=`"[h]:mm`"/></numFmts>" +
+        '<cellXfs count="4"><xf numFmtId="0"/><xf numFmtId="9"/><xf numFmtId="165"/><xf numFmtId="14"/></cellXfs></styleSheet>'
+    'xl/worksheets/sheet1.xml' = "<worksheet $ns><sheetData><row r=`"1`"><c r=`"A1`" t=`"s`"><v>99</v></c><c r=`"B1`" s=`"1`"><v>1E+30</v></c>" +
+        '<c r="C1" s="2"><v>1.5</v></c><c r="D1" s="3"><v>1E+10</v></c><c r="E1"><v>5</v></c></row></sheetData></worksheet>'
+}
+$r = Invoke-Lees @($raar)
+Test-That 'odd cells: file still read' ($r.code -eq 0 -and $r.out.Contains('E1 = 5'))
+Test-That 'odd cells: missing shared text marked' ($r.out.Contains('A1 = (onleesbaar: 99)'))
+Test-That 'odd cells: huge percent shown as stored' ($r.out.Contains('B1 = 1E+30'))
+Test-That 'odd cells: elapsed time in hours' ($r.out.Contains('C1 = 36:00:00'))
+Test-That 'odd cells: date out of range shown as stored' ($r.out.Contains('D1 = 1E+10'))
+
+# Review 17 Dec: a row or line longer than the limit is still shown, so reading always moves on
+$long = 'x' * 600
+$lang = Join-Path $tmp 'lang.xlsx'
+New-Zip $lang @{
+    'xl/workbook.xml' = "<workbook $ns><sheets><sheet name=`"Data`" sheetId=`"1`" r:id=`"rId1`"/></sheets></workbook>"
+    'xl/_rels/workbook.xml.rels' = $rels
+    'xl/worksheets/sheet1.xml' = "<worksheet $ns><sheetData><row r=`"1`"><c r=`"A1`" t=`"inlineStr`"><is><t>$long</t></is></c></row>" +
+        '<row r="2"><c r="A2"><v>1</v></c></row></sheetData></worksheet>'
+}
+$r = Invoke-Lees @($lang, '-MaxTekens', '300')
+Test-That 'long row: shown, then the next row to read' ($r.out.Contains("A1 = `"$long`"") -and ($r.lines -match "-Rijen 2-2$").Count -eq 1)
+$langDoc = Join-Path $tmp 'lang.docx'
+New-Zip $langDoc @{
+    'word/document.xml' = "<w:document xmlns:w=`"http://schemas.openxmlformats.org/wordprocessingml/2006/main`"><w:body>" +
+        "<w:p><w:r><w:t>$long</w:t></w:r></w:p><w:p><w:r><w:t>kort</w:t></w:r></w:p></w:body></w:document>"
+}
+$r = Invoke-Lees @($langDoc, '-MaxTekens', '300')
+Test-That 'long line: shown, then the next line to read' (($r.lines -contains $long) -and ($r.lines -match "-Rijen 2-2$").Count -eq 1)
+
 # LEE-05: one sheet, a range of rows, and a limit that stops at a row and says how to go on
 $r = Invoke-Lees @($offerte, '-Blad', 'Geheim')
 Test-That 'one sheet only' ($r.out.Contains('Blad 2: Geheim') -and -not $r.out.Contains('Blad 1: Offerte'))
