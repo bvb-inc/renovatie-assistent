@@ -100,9 +100,9 @@ New-Zip $raar @{
     'xl/workbook.xml' = "<workbook $ns><sheets><sheet name=`"Data`" sheetId=`"1`" r:id=`"rId1`"/></sheets></workbook>"
     'xl/_rels/workbook.xml.rels' = $rels
     'xl/styles.xml' = "<styleSheet $ns><numFmts count=`"1`"><numFmt numFmtId=`"165`" formatCode=`"[h]:mm`"/></numFmts>" +
-        '<cellXfs count="4"><xf numFmtId="0"/><xf numFmtId="9"/><xf numFmtId="165"/><xf numFmtId="14"/></cellXfs></styleSheet>'
+        '<cellXfs count="5"><xf numFmtId="0"/><xf numFmtId="9"/><xf numFmtId="165"/><xf numFmtId="14"/><xf numFmtId="46"/></cellXfs></styleSheet>'
     'xl/worksheets/sheet1.xml' = "<worksheet $ns><sheetData><row r=`"1`"><c r=`"A1`" t=`"s`"><v>99</v></c><c r=`"B1`" s=`"1`"><v>1E+30</v></c>" +
-        '<c r="C1" s="2"><v>1.5</v></c><c r="D1" s="3"><v>1E+10</v></c><c r="E1"><v>5</v></c></row></sheetData></worksheet>'
+        '<c r="C1" s="2"><v>1.5</v></c><c r="D1" s="3"><v>1E+10</v></c><c r="E1"><v>5</v></c><c r="F1" s="4"><v>1.5</v></c><c r="G1" s="2"><v>1E+30</v></c></row></sheetData></worksheet>'
 }
 $r = Invoke-Lees @($raar)
 Test-That 'odd cells: file still read' ($r.code -eq 0 -and $r.out.Contains('E1 = 5'))
@@ -110,6 +110,8 @@ Test-That 'odd cells: missing shared text marked' ($r.out.Contains('A1 = (onlees
 Test-That 'odd cells: huge percent shown as stored' ($r.out.Contains('B1 = 1E+30'))
 Test-That 'odd cells: elapsed time in hours' ($r.out.Contains('C1 = 36:00:00'))
 Test-That 'odd cells: date out of range shown as stored' ($r.out.Contains('D1 = 1E+10'))
+Test-That 'built-in elapsed format 46 in hours' ($r.out.Contains('F1 = 36:00:00'))
+Test-That 'huge elapsed time shown as stored' ($r.out.Contains('G1 = 1E+30'))
 
 # Review 17 Dec: a row or line longer than the limit is still shown, so reading always moves on
 $long = 'x' * 600

@@ -123,6 +123,7 @@ function Read-Styles($zip, [string]$path) {
             if ($code -match '\[(h+|m+|s+)\]') { $kind = 'duur' }
             elseif (Test-DateFormat $code) { if (Test-TimeOnlyFormat $code) { $kind = 'tijd' } else { $kind = 'datum' } }
             elseif (Test-PercentFormat $code) { $kind = 'procent' }
+        } elseif ($id -eq 46) { $kind = 'duur'
         } elseif ($builtinDates -contains $id) {
             if ($builtinTimes -contains $id) { $kind = 'tijd' } else { $kind = 'datum' }
         } elseif ($id -eq 9 -or $id -eq 10) { $kind = 'procent' }
@@ -187,6 +188,7 @@ function Convert-Serial([string]$raw, [bool]$date1904, [string]$kind) {
 # Elapsed time ([h]:mm): total hours, so 1.5 days is 36:00:00.
 function Convert-Duration([string]$raw) {
     $seconds = [math]::Round([double]::Parse($raw, [Globalization.NumberStyles]::Float, $inv) * 86400)
+    if ([math]::Abs($seconds) -gt 3.6e12) { throw 'te groot voor een tijdsduur' }
     $sign = ''; if ($seconds -lt 0) { $sign = '-'; $seconds = -$seconds }
     $h = [math]::Floor($seconds / 3600); $m = [math]::Floor(($seconds % 3600) / 60); $sec = $seconds % 60
     return $sign + $h.ToString($inv) + ':' + $m.ToString('00', $inv) + ':' + $sec.ToString('00', $inv)
