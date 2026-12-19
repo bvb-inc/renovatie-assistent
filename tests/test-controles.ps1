@@ -42,6 +42,8 @@ function Save-Lezing([string]$json, [string[]]$extra = @()) {
     [IO.File]::WriteAllText($path, $json, (New-Object Text.UTF8Encoding $false))
     return Invoke-Werkmap 'opslaan' (@('-Bestand', $path) + $extra)
 }
+# A JSON list as a PowerShell list (Windows PowerShell 5.1 hands a JSON array on as one object).
+function ConvertFrom-JsonList([string]$json) { $o = $json | ConvertFrom-Json; return @($o | ForEach-Object { $_ }) }
 function Get-Leesstaat([string]$fp) { return [string]((Invoke-Werkmap 'lezing' @('-Vingerafdruk', $fp)).out | ConvertFrom-Json).leesstaat }
 
 [void](Invoke-Werkmap 'aanmaken')
@@ -119,6 +121,51 @@ $again = Get-Post $fpA '1.2'
 Test-That 'DB-09 a re-read keeps the row of an unchanged line, so its Correctie stays' ($r.code -eq 0 -and $again.id -eq $stop.id -and $again.prijs_cent -eq 4500 -and @($again.correcties).Count -eq 1 -and $again.voorwaarden -eq 'excl. kabel') ((Show $r) + ($again | ConvertTo-Json -Compress -Depth 5))
 $read = (Invoke-Werkmap 'lezing' @('-Vingerafdruk', $fpA)).out | ConvertFrom-Json
 Test-That 'DB-09 the read data keeps the order of the new lezing' ((@($read.posten | ForEach-Object { $_.nummer }) -join ',') -eq '1.2,1.1,2.1,2.2,3.1') ($read | ConvertTo-Json -Compress -Depth 5)
+
+# Link answers: a line of the Samenvattende offerte and a Vorderingsregel both count as Post 1.1 of the trade Offerte.
+$samen = @"
+{ "vingerafdruk": "$fpS",
+  "posten": [ { "pagina": 1, "nummer": "S.1", "tekst": "Afbraak", "prijs_cent": 10000, "btw_bp": 600 } ],
+  "totalen": [ { "pagina": 1, "label": "Totaal", "gedrukt_cent": 10000 } ] }
+"@
+$vord = @"
+{ "vingerafdruk": "$fpV",
+  "vordering": { "project": "TS15-PRO", "nummer": 1, "datum": "2026-03-01",
+    "regels": [ { "pagina": 1, "nummer": "1.1", "tekst": "Afbraak", "aandeel_bp": 5000, "bedrag_cent": 5000, "btw_bp": 600 } ] },
+  "totalen": [ { "pagina": 1, "label": "Te betalen", "gedrukt_cent": 5300 } ] }
+"@
+[void](Save-Lezing $samen); [void](Save-Lezing $vord)
+function Get-Regel { $d = @((Get-Waarden).documenten | Where-Object { $_.vingerafdruk -eq $fpV }); return @($d[0].vordering.regels)[0] }
+$afbraak = Get-Post $fpA '1.1'; $s1 = Get-Post $fpS 'S.1'; $regel = Get-Regel
+$r1 = Invoke-Werkmap 'koppel' @('-Tabel', 'posten', '-Rij', [string]$s1.id, '-Post', [string]$afbraak.id, '-Door', 'gebruiker')
+$r2 = Invoke-Werkmap 'koppel' @('-Tabel', 'vorderingsregels', '-Rij', [string]$regel.id, '-Post', [string]$afbraak.id, '-Door', 'gebruiker')
+Test-That 'DB-10 a line and a Vorderingsregel are linked to one Post' ($r1.code -eq 0 -and $r2.code -eq 0 -and (Get-Post $fpS 'S.1').post_id -eq $afbraak.id -and (Get-Regel).post_id -eq $afbraak.id -and (Get-Regel).gekoppeld_door -eq 'gebruiker') ((Show $r1) + (Show $r2))
+foreach ($l in @($order, $samen, $vord)) { [void](Save-Lezing $l) }
+Test-That 'DB-09 link answers survive a re-read of both sides' ((Get-Post $fpS 'S.1').post_id -eq $afbraak.id -and (Get-Post $fpA '1.1').id -eq $afbraak.id -and (Get-Regel).post_id -eq $afbraak.id -and (Get-Regel).id -eq $regel.id -and (Get-Regel).gekoppeld_door -eq 'gebruiker') ((Get-Regel) | ConvertTo-Json -Compress -Depth 5)
+$r = Invoke-Werkmap 'koppel' @('-Tabel', 'posten', '-Rij', [string]$afbraak.id, '-Post', [string]$s1.id, '-Door', 'gebruiker')
+Test-That 'DB-10 a Post that other lines count as cannot be linked on' ($r.code -eq 1 -and $r.out -match 'Niet gedaan') (Show $r)
+
+# A re-read in which 1.1 and 1.2 read with another text: no line matches, so their decisions become questions.
+$changed = $order.Replace('"tekst": "Afbraak"', '"tekst": "Afbraak keuken"').Replace('"tekst": "Stopcontact"', '"tekst": "Stopcontact dubbel"')
+$oldIds = @((Get-Waarden).documenten | ForEach-Object { $_.posten } | ForEach-Object { $_.id })
+$r = Save-Lezing $changed
+Test-That 'DB-09 the store answer counts the questions' ($r.code -eq 0 -and $r.out -match '\b3 vraag') (Show $r)
+$q = Invoke-Werkmap 'vragen' @('-Project', 'TS15-PRO')
+$list = ConvertFrom-JsonList $q.out
+$cq = @($list | Where-Object { $_.soort -eq 'correctie' })
+$kq = @($list | Where-Object { $_.soort -eq 'koppeling' })
+Test-That 'DB-09 vragen lists one question per decision without its line' ($q.code -eq 0 -and $list.Count -eq 3 -and $cq.Count -eq 1 -and $kq.Count -eq 2) (Show $q)
+Test-That 'DB-09 the Correctie question names the line, both values and the reason' ($cq.Count -eq 1 -and $cq[0].correctie_id -eq $c[0].id -and $cq[0].gegevens.regel.tekst -eq 'Stopcontact' -and $cq[0].gegevens.eigen_waarde -eq 4500 -and $cq[0].gegevens.documentwaarde -eq 5000 -and $cq[0].gegevens.reden -ceq "afgesproken op de werf caf$e" -and $cq[0].vraag) ($cq | ConvertTo-Json -Compress -Depth 6)
+Test-That 'DB-09 each link question names the line and the Post it counted as' ((@($kq | Where-Object { $_.gegevens.post.tekst -eq 'Afbraak' -and $_.gegevens.gekoppeld_door -eq 'gebruiker' })).Count -eq 2 -and (@($kq | ForEach-Object { $_.gegevens.regel.tekst }) -join ',') -eq 'Afbraak,Afbraak') ($kq | ConvertTo-Json -Compress -Depth 6)
+$new12 = Get-Post $fpA '1.2'
+$newIds = @((Get-Post $fpA '1.1').id, $new12.id)
+Test-That 'DB-09 a new line never gets the row id of an earlier line, so no decision lands on it' (@($newIds | Where-Object { $oldIds -contains $_ }).Count -eq 0 -and $new12.prijs_cent -eq 5000 -and @($new12.correcties).Count -eq 0) ("old=$oldIds new=$newIds " + ($new12 | ConvertTo-Json -Compress -Depth 5))
+Test-That 'DB-09 the links are not left on a wrong row' ($null -eq (Get-Post $fpS 'S.1').post_id -and $null -eq (Get-Regel).post_id) ''
+$r = Invoke-Werkmap 'beantwoord' @('-Vraag', [string]$cq[0].id, '-Antwoord', 'hoort bij de nieuwe regel 1.2', '-Rij', [string]$new12.id)
+$back = Get-Post $fpA '1.2'
+Test-That 'DB-09 the answer links the Correctie to the line the user names' ($r.code -eq 0 -and $back.prijs_cent -eq 4500 -and @($back.correcties)[0].id -eq $c[0].id) ((Show $r) + ($back | ConvertTo-Json -Compress -Depth 5))
+$list = ConvertFrom-JsonList (Invoke-Werkmap 'vragen' @('-Project', 'TS15-PRO')).out
+Test-That 'DB-09 an answered question is no longer listed' ($list.Count -eq 2 -and -not ($list | Where-Object { $_.soort -eq 'correctie' })) ($list | ConvertTo-Json -Compress -Depth 6)
 
 if ([IO.Directory]::Exists($base)) { [IO.Directory]::Delete($base, $true) }
 "$fail failed"

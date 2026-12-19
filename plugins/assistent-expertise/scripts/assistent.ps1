@@ -29,7 +29,12 @@ param(
     [string]$Veld,
     [string]$Waarde,
     [string]$Reden,
-    [string]$Fout
+    [string]$Fout,
+    [string]$Post,
+    [string]$Door,
+    [string]$Vraag,
+    [string]$Antwoord,
+    [string]$Keuze
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
@@ -125,6 +130,7 @@ function Invoke-Change([string]$sql) {
         'vorderingen\.project_id, vorderingen\.nummer' = 'dit Project heeft al een Vordering met dit nummer'
         'vordering_met_fase' = 'deze lezing heeft geen Vordering, maar de Vordering van dit Document heeft al een Fase; die blijft. Lees het Document opnieuw met zijn Vordering'
         'vordering_met_factuur' = 'deze lezing heeft geen Vordering, maar er hangt een Factuur aan de Vordering van dit Document; die blijft. Lees het Document opnieuw met zijn Vordering'
+        'correcties\.tabel, correcties\.rij_id, correcties\.veld' = 'die regel heeft al een Correctie op dit veld'
         'FOREIGN KEY' = 'een gekoppelde rij bestaat niet'
     }
     foreach ($k in $known.Keys) { if ($r.err -match $k) { Stop-Assistent "Niet gedaan: $($known[$k]). Er is niets veranderd." } }
@@ -697,6 +703,92 @@ SELECT json_object('project', pr.code, 'documenten', json((SELECT json_group_arr
 FROM projecten pr WHERE pr.id = $projectId;
 "@).Trim()
         [Console]::Out.WriteLine($json)
+    }
+    'koppel' {
+        # DB-10: a link answer: this line counts as that Post (a line of posten that no other line counts as, in the
+        # same Project). One level only: a Post that is itself linked on, or that other lines count as, is refused.
+        if (-not $correctable.ContainsKey($Tabel)) { Stop-Assistent "Niet gedaan: -Tabel '$Tabel' kan niet; kies posten of vorderingsregels." }
+        if (@('Claude', 'gebruiker') -cnotcontains $Door) { Stop-Assistent "Niet gedaan: -Door '$Door' kan niet; kies Claude of gebruiker." }
+        $row = ConvertTo-Whole $Rij 'Rij'
+        $target = ConvertTo-Whole $Post 'Post'
+        $sourceProject = if ($Tabel -eq 'posten') { "(SELECT d.project_id FROM posten s JOIN documenten d ON d.id = s.document_id WHERE s.id = $row)" }
+            else { "(SELECT d.project_id FROM vorderingsregels s JOIN vorderingen v ON v.id = s.vordering_id JOIN documenten d ON d.id = v.document_id WHERE s.id = $row)" }
+        $check = @"
+CASE
+  WHEN NOT EXISTS (SELECT 1 FROM $Tabel WHERE id = $row) THEN '$Tabel heeft geen rij $row'
+  WHEN NOT EXISTS (SELECT 1 FROM posten WHERE id = $target) THEN 'er is geen Post met rij $target'
+  WHEN (SELECT post_id FROM posten WHERE id = $target) IS NOT NULL THEN 'rij $target telt zelf al als een andere Post; koppel aan die Post'
+  WHEN '$Tabel' = 'posten' AND $row = $target THEN 'een regel telt niet als zichzelf'
+  WHEN '$Tabel' = 'posten' AND EXISTS (SELECT 1 FROM posten WHERE post_id = $row) THEN 'andere regels tellen al als rij $row; koppel eerst die'
+  WHEN $sourceProject IS NOT (SELECT d.project_id FROM posten p JOIN documenten d ON d.id = p.document_id WHERE p.id = $target) THEN 'de regel en de Post horen bij een ander Project'
+  ELSE 'ok' END
+"@
+        $out = (Invoke-Change @"
+BEGIN IMMEDIATE;
+SELECT $check;
+UPDATE $Tabel SET post_id = $target, gekoppeld_door = '$Door' WHERE id = $row AND ($check) = 'ok';
+COMMIT;
+"@).Trim()
+        if ($out -ne 'ok') { Stop-Assistent "Niet gedaan: $out. Er is niets veranderd." }
+        [Console]::Out.WriteLine("Gekoppeld: $Tabel rij $row telt als Post $target (door $Door).")
+    }
+    'vragen' {
+        # DB-05, DB-09: the open questions for the user, as a JSON list; the chat asks them in one block.
+        $filter = ''
+        if ($Project) { $filter = "AND d.project_id = $(Get-ProjectId $Project)" }
+        $json = (Invoke-Change @"
+SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', q.id, 'soort', q.soort, 'document', d.vingerafdruk,
+  'kopie', d.kopie_pad, 'correctie_id', q.correctie_id, 'gesteld_op', q.gesteld_op, 'gegevens', json(q.gegevens),
+  'vraag', CASE q.soort
+    WHEN 'correctie' THEN 'Correctie ' || q.correctie_id || ': de gebruiker gaf ' || (q.gegevens ->> '$.veld') || ' ' ||
+      (q.gegevens ->> '$.eigen_waarde') || ' (het Document zei ' || coalesce(q.gegevens ->> '$.documentwaarde', 'niets') || ', ' ||
+      (q.gegevens ->> '$.datum') || '). Die regel (' || coalesce(q.gegevens ->> '$.regel.nummer', '') || ' ' || (q.gegevens ->> '$.regel.tekst') ||
+      ') staat niet meer in de nieuwe lezing. Bij welke regel hoort de Correctie?'
+    WHEN 'koppeling' THEN 'De regel ' || coalesce(q.gegevens ->> '$.regel.nummer', '') || ' ' || (q.gegevens ->> '$.regel.tekst') ||
+      ' telde als Post ' || coalesce(q.gegevens ->> '$.post.nummer', '') || ' ' || (q.gegevens ->> '$.post.tekst') ||
+      '; een van beide staat niet meer in de nieuwe lezing. Als welke Post telt de regel nu?'
+    ELSE 'Correctie ' || q.correctie_id || ': de gebruiker gaf ' || (q.gegevens ->> '$.veld') || ' ' || (q.gegevens ->> '$.eigen_waarde') ||
+      ' (' || (q.gegevens ->> '$.datum') || '); het nieuwe Document zegt ' || coalesce(q.gegevens ->> '$.nieuwe_waarde', 'niets') ||
+      '. Welke waarde geldt?' END) AS x
+  FROM vragen q JOIN documenten d ON d.id = q.document_id WHERE q.antwoord IS NULL $filter ORDER BY q.id);
+"@).Trim()
+        [Console]::Out.WriteLine($json)
+    }
+    'beantwoord' {
+        # The user's answer to one question. -Rij: the row a Correctie belongs to now. -Keuze document: the user takes
+        # the Document's value after all, so his Correctie is ingetrokken. -Keuze eigen: his value stays (DB-05).
+        $question = ConvertTo-Whole $Vraag 'Vraag'
+        if (-not $Antwoord -or -not $Antwoord.Trim()) { Stop-Assistent "Niet gedaan: geef het antwoord van de gebruiker met -Antwoord. $usage" }
+        if ($Keuze -and @('eigen', 'document') -cnotcontains $Keuze) { Stop-Assistent "Niet gedaan: -Keuze '$Keuze' kan niet; kies eigen of document." }
+        $info = (Invoke-Change "SELECT q.soort, coalesce(q.correctie_id, 0), coalesce(c.tabel, ''), coalesce(c.veld, ''), coalesce(q.gegevens ->> '$.nieuwe_rij', 0) FROM vragen q LEFT JOIN correcties c ON c.id = q.correctie_id WHERE q.id = $question AND q.antwoord IS NULL;").Trim()
+        if (-not $info) { Stop-Assistent "Niet gedaan: er is geen open vraag $question." }
+        $soort, $cid, $table, $field, $newRow = $info.Split('|')
+        $today = (Get-Date).ToString('yyyy-MM-dd')
+        $change = ''
+        if ($Rij) {
+            if ($soort -ne 'correctie' -or -not $correctable.ContainsKey($table) -or $correctable[$table] -cnotcontains $field) { Stop-Assistent "Niet gedaan: -Rij past alleen bij een vraag over een Correctie zonder regel." }
+            if ($Keuze) { Stop-Assistent "Niet gedaan: geef -Rij of -Keuze, niet allebei." }
+            $row = ConvertTo-Whole $Rij 'Rij'
+            $exists = (Invoke-Change "SELECT count(*) FROM $table WHERE id = $row;").Trim()
+            if ($exists -ne '1') { Stop-Assistent "Niet gedaan: $table heeft geen rij $row. Er is niets veranderd." }
+            $change = "UPDATE correcties SET rij_id = $row, documentwaarde = (SELECT CAST($field AS TEXT) FROM $table WHERE id = $row) WHERE id = $cid;"
+        } elseif ($Keuze -eq 'document') {
+            if ($cid -eq '0') { Stop-Assistent "Niet gedaan: vraag $question gaat niet over een Correctie." }
+            $change = "UPDATE correcties SET staat = 'ingetrokken' WHERE id = $cid;"
+        } elseif ($Keuze -eq 'eigen') {
+            if ($soort -ne 'andere waarde') { Stop-Assistent "Niet gedaan: -Keuze eigen past alleen bij een vraag over een andere waarde." }
+            # His value stays and now sits on the line of the replacing Document, beside that Document's value.
+            $change = "UPDATE correcties SET rij_id = $newRow, documentwaarde = (SELECT CAST($field AS TEXT) FROM $table WHERE id = $newRow) WHERE id = $cid;"
+        } elseif ($soort -eq 'andere waarde') {
+            Stop-Assistent "Niet gedaan: vraag $question vraagt welke waarde geldt; geef -Keuze eigen of -Keuze document."
+        }
+        [void](Invoke-Change @"
+BEGIN IMMEDIATE;
+$change
+UPDATE vragen SET antwoord = $(ConvertTo-SqlText $Antwoord), beantwoord_op = '$today' WHERE id = $question;
+COMMIT;
+"@)
+        [Console]::Out.WriteLine("Vraag $question beantwoord: $Antwoord")
     }
     'correctie' {
         # DB-04: the user's value for one field of one row; the Document and its read data stay as they are. A second
