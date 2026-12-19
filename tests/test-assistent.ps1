@@ -14,7 +14,14 @@ if (-not [IO.File]::Exists($env:ASSISTENT_SQLITE3)) {
 }
 $sqlite = $env:ASSISTENT_SQLITE3
 $e = [char]0x00E9
-$base = Join-Path ([IO.Path]::GetTempPath()) ('assistent-test-' + [guid]::NewGuid().ToString('N'))
+# The long form of the temp folder: an 8.3 name (with ~) is no full path for the script, so it would refuse it.
+Add-Type -Namespace TestAssistent -Name Paths -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+public static extern uint GetLongPathName(string shortPath, System.Text.StringBuilder longPath, uint size);
+'@
+$longTemp = New-Object Text.StringBuilder 1024
+[void][TestAssistent.Paths]::GetLongPathName([IO.Path]::GetTempPath(), $longTemp, 1024)
+$base = Join-Path $longTemp.ToString() ('assistent-test-' + [guid]::NewGuid().ToString('N'))
 $w = Join-Path $base "werkmap caf$e"
 $db = Join-Path $w 'assistent.db'
 
@@ -202,14 +209,27 @@ $r = Invoke-Werkmap 'fase' @('-Project', 'TS12-PRO', '-Nummer', '1', '-Fase', 'g
 Test-That 'EXP-11 a Vordering can get Fase goedgekeurd' ($r.code -eq 0 -and (Get-Fase $fp2) -eq 'goedgekeurd') "code=$($r.code) out=$($r.out) err=$($r.err)"
 $r = Invoke-Werkmap 'fase' @('-Project', 'TS12-PRO', '-Nummer', '1', '-Fase', 'betaald')
 Test-That 'EXP-11 the fase verb refuses betaald' ($r.code -eq 1 -and (Get-Fase $fp2) -eq 'goedgekeurd') "code=$($r.code) out=$($r.out)"
+$r = Invoke-Werkmap 'fase' @('-Project', 'TS12-PRO', '-Nummer', '1', '-Fase', 'Goedgekeurd')
+Test-That 'EXP-11 a Fase in other capitals gets the Dutch refusal' ($r.code -eq 1 -and $r.out -match 'kies verstuurd' -and (Get-Fase $fp2) -eq 'goedgekeurd') "code=$($r.code) out=$($r.out)"
+$r = Save-Lezing ($herlezing.Replace($fp1, $fp2))
+Test-That 'DB-07 a re-read without its Vordering is refused while the Vordering has a Fase' ($r.code -eq 1 -and $r.out -match 'Fase' -and (Get-Fase $fp2) -eq 'goedgekeurd' -and (Get-Lezing $fp2) -match 'vordering TS12-PRO\|1\|') "code=$($r.code) out=$($r.out)"
 $r = Save-Lezing $vordering
 Test-That 'EXP-11 a re-read keeps the Fase (a Fase is no read data)' ($r.code -eq 0 -and (Get-Fase $fp2) -eq 'goedgekeurd') "code=$($r.code) out=$($r.out) fase=$(Get-Fase $fp2)"
-$psi = New-Object Diagnostics.ProcessStartInfo $sqlite, "-batch `"$db`""
-$psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
-$p = [Diagnostics.Process]::Start($psi)
-$p.StandardInput.WriteLine("UPDATE vorderingen SET fase = 'betaald';"); $p.StandardInput.Close()
-$err = $p.StandardError.ReadToEnd(); [void]$p.StandardOutput.ReadToEnd(); $p.WaitForExit()
+# Straight SQL on the test database: only for what no verb does yet (a Factuur) or must never do (betaald).
+function Invoke-RawSql([string]$sql) {
+    $psi = New-Object Diagnostics.ProcessStartInfo $sqlite, "-batch `"$db`""
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
+    $p = [Diagnostics.Process]::Start($psi)
+    $p.StandardInput.WriteLine("PRAGMA foreign_keys = ON; $sql"); $p.StandardInput.Close()
+    $err = $p.StandardError.ReadToEnd(); [void]$p.StandardOutput.ReadToEnd(); $p.WaitForExit()
+    return $err
+}
+$err = Invoke-RawSql "UPDATE vorderingen SET fase = 'betaald';"
 Test-That 'EXP-11 the database refuses Fase betaald' ($err -match 'CHECK constraint' -and (Get-Fase $fp2) -eq 'goedgekeurd') $err
+# A Factuur that points to the Vordering of fp3 (number 2, no Fase).
+$err = Invoke-RawSql "INSERT INTO facturen (document_id, vordering_id, nummer) SELECT d.id, v.id, 'F-1' FROM documenten d, vorderingen v WHERE d.vingerafdruk = '$fp1' AND v.document_id = (SELECT id FROM documenten WHERE vingerafdruk = '$fp3');"
+$r = Save-Lezing ($herlezing.Replace($fp1, $fp3))
+Test-That 'DB-07 a re-read without its Vordering is refused while a Factuur points to it' (-not $err -and $r.code -eq 1 -and $r.out -match 'Factuur' -and (Get-Lezing $fp3) -match 'vordering TS12-PRO\|2\|') "err=$err code=$($r.code) out=$($r.out)"
 
 # ---- EXP-15: the Project row holds the coordination fee share and what counts
 function Get-Project([string]$code) {
@@ -223,6 +243,8 @@ $r = Invoke-Werkmap 'coordinatiefee' @('-Code', 'TS14-PRO', '-Aandeel', '350', '
 Test-That 'EXP-15 the fee share and what counts are stored on the Project' ($r.code -eq 0 -and (Get-Project 'TS14-PRO') -ceq "TS14-PRO|Badkamer|350|alle Posten van Onderaannemers, zonder werfinrichting caf$e") "code=$($r.code) out=$($r.out) got: $(Get-Project 'TS14-PRO')"
 $r = Invoke-Werkmap 'project' @('-Klant', $k1, '-Naam', 'Zolder', '-Code', 'TS16-PRO', '-Aandeel', '400', '-Telt', 'alles')
 Test-That 'EXP-15 a new Project can get its fee at once' ($r.code -eq 0 -and (Get-Project 'TS16-PRO') -ceq 'TS16-PRO|Zolder|400|alles') "code=$($r.code) out=$($r.out) got: $(Get-Project 'TS16-PRO')"
+$r = Invoke-Werkmap 'coordinatiefee' @('-Code', 'TS16-PRO', '-Aandeel', '0450', '-Telt', 'alles')
+Test-That 'EXP-15 the answer names the stored share' ($r.code -eq 0 -and $r.out -match ': 450 honderdsten' -and (Get-Project 'TS16-PRO') -ceq 'TS16-PRO|Zolder|450|alles') "code=$($r.code) out=$($r.out)"
 $r = Invoke-Werkmap 'coordinatiefee' @('-Code', 'TS14-PRO', '-Aandeel', '3,5', '-Telt', 'alles')
 Test-That 'EXP-15 a share that is not whole hundredths of a percent is refused' ($r.code -eq 1 -and (Get-Project 'TS14-PRO') -match '\|350\|') "code=$($r.code) out=$($r.out)"
 $r = Invoke-Werkmap 'coordinatiefee' @('-Code', 'TS14-PRO', '-Aandeel', '400')

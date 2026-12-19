@@ -51,7 +51,9 @@ function Test-Link([string]$path) {
     try { return [bool]([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) } catch { return $true }
 }
 
-# The pinned sqlite3.exe, or a refusal: a file with another fingerprint never runs.
+# The pinned sqlite3.exe, or a refusal: a file with another fingerprint never runs. The file stays open (others may
+# only read it) from the check until the script ends, so nobody can change, rename or delete it in between; a link
+# is refused, because the link itself could be swapped.
 function Get-Sqlite {
     try { $pin = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\sqlite3.json')) | ConvertFrom-Json }
     catch { Stop-Assistent 'Niet gedaan: sqlite3.json ontbreekt of is stuk. Herstel de installatie.' }
@@ -60,10 +62,11 @@ function Get-Sqlite {
     if (-not (Test-FullPath $exe) -or -not [IO.File]::Exists($exe)) {
         Stop-Assistent "Niet gedaan: sqlite3.exe ontbreekt ('$exe'). Herstel de installatie."
     }
+    if (Test-Link $exe) { Stop-Assistent "Niet gedaan: '$exe' is een koppeling, geen gewoon bestand." }
     try {
         $sha = [Security.Cryptography.SHA256]::Create()
-        $stream = [IO.File]::OpenRead($exe)
-        try { $hash = -join ($sha.ComputeHash($stream) | ForEach-Object { $_.ToString('x2') }) } finally { $stream.Close() }
+        $script:sqliteLock = New-Object IO.FileStream $exe, ([IO.FileMode]::Open), ([IO.FileAccess]::Read), ([IO.FileShare]::Read)
+        $hash = -join ($sha.ComputeHash($script:sqliteLock) | ForEach-Object { $_.ToString('x2') })
     } catch { Stop-Assistent "Niet gedaan: '$exe' kan ik niet lezen." }
     if ($hash -ne $pin.exe_sha256) {
         Stop-Assistent "Niet gedaan: '$exe' is niet de vastgelegde sqlite3.exe $($pin.version) (vingerafdruk klopt niet)."
@@ -110,6 +113,8 @@ function Invoke-Change([string]$sql) {
         'projecten\.klant_id, projecten\.naam' = "deze Klant heeft al een Project '$Naam'"
         'documenten\.vingerafdruk' = 'er is al een Document met deze vingerafdruk'
         'vorderingen\.project_id, vorderingen\.nummer' = 'dit Project heeft al een Vordering met dit nummer'
+        'vordering_met_fase' = 'deze lezing heeft geen Vordering, maar de Vordering van dit Document heeft al een Fase; die blijft. Lees het Document opnieuw met zijn Vordering'
+        'vordering_met_factuur' = 'deze lezing heeft geen Vordering, maar er hangt een Factuur aan de Vordering van dit Document; die blijft. Lees het Document opnieuw met zijn Vordering'
         'FOREIGN KEY' = 'een gekoppelde rij bestaat niet'
     }
     foreach ($k in $known.Keys) { if ($r.err -match $k) { Stop-Assistent "Niet gedaan: $($known[$k]). Er is niets veranderd." } }
@@ -326,6 +331,11 @@ CREATE TABLE IF NOT EXISTS vorderingen (
   fase_sinds TEXT,
   UNIQUE (project_id, nummer)
 ) STRICT;
+-- A Fase and a Factuur are decisions and facts outside the read data: a re-read never removes their Vordering.
+CREATE TRIGGER IF NOT EXISTS vordering_met_fase BEFORE DELETE ON vorderingen
+  WHEN OLD.fase IS NOT NULL BEGIN SELECT RAISE(ABORT, 'vordering_met_fase'); END;
+CREATE TRIGGER IF NOT EXISTS vordering_met_factuur BEFORE DELETE ON vorderingen
+  WHEN EXISTS (SELECT 1 FROM facturen WHERE vordering_id = OLD.id) BEGIN SELECT RAISE(ABORT, 'vordering_met_factuur'); END;
 CREATE TABLE IF NOT EXISTS vorderingsregels (
   id INTEGER PRIMARY KEY,
   vordering_id INTEGER NOT NULL REFERENCES vorderingen (id) ON DELETE CASCADE,
@@ -417,7 +427,7 @@ switch ($Verb) {
         $fee = Get-Fee
         $projectId = Get-ProjectId $Code
         [void](Invoke-Change "UPDATE projecten SET coordinatiefee_bp = $($fee[0]), coordinatiefee_telt = $($fee[1]) WHERE id = $projectId;")
-        [Console]::Out.WriteLine("Coordinatiefee van Project '$Code' opgeslagen: $Aandeel honderdsten van een procent; telt mee: $Telt.")
+        [Console]::Out.WriteLine("Coordinatiefee van Project '$Code' opgeslagen: $($fee[0]) honderdsten van een procent; telt mee: $Telt.")
     }
     'projectgegevens' {
         $projectId = Get-ProjectId $Code
@@ -431,7 +441,7 @@ FROM projecten p JOIN klanten k ON k.id = p.klant_id WHERE p.id = $projectId;
     'fase' {
         # EXP-11: in v1 no Vordering is ever set to betaald; the database refuses it too.
         $allowed = @('verstuurd', 'goedgekeurd', 'gefactureerd')
-        if ($allowed -notcontains $Fase) { Stop-Assistent "Niet gedaan: Fase '$Fase' kan niet; kies verstuurd, goedgekeurd of gefactureerd." }
+        if ($allowed -cnotcontains $Fase) { Stop-Assistent "Niet gedaan: Fase '$Fase' kan niet; kies verstuurd, goedgekeurd of gefactureerd." }
         $projectId = Get-ProjectId $Project
         $number = ConvertTo-Whole $Nummer 'Vordering'
         $today = (Get-Date).ToString('yyyy-MM-dd')
