@@ -40,7 +40,8 @@ param(
     [string]$Juist,
     [string]$Bedrag,
     [string]$Waarom,
-    [string]$Afhandeling
+    [string]$Afhandeling,
+    [string]$Nieuw
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
@@ -340,6 +341,45 @@ INSERT INTO vragen (soort, document_id, gegevens, gesteld_op)
 "@
 }
 
+# DB-05, SQL inside a transaction: Document $newDoc replaces one or more Documenten. Each open Correctie on a line
+# of a replaced Document is compared with the one line of $newDoc with the same number and text: the same value
+# closes it as bevestigd by $newDoc; another value gives one question with both values. No such line: it stays open.
+function Get-ConfirmSql([long]$newDoc, [string]$today) {
+    $sql = New-Object Text.StringBuilder
+    [void]$sql.AppendLine('CREATE TEMP TABLE IF NOT EXISTS tegen (correctie_id INTEGER, tabel TEXT, nieuwe_rij INTEGER, nieuwe_waarde INTEGER);')
+    [void]$sql.AppendLine('DELETE FROM temp.tegen;')
+    foreach ($t in @('posten', 'vorderingsregels')) {
+        $value = 'CASE c.veld ' + (($correctable[$t] | ForEach-Object { "WHEN '$_' THEN x.$_" }) -join ' ') + ' END'
+        if ($t -eq 'posten') {
+            $oldDoc = 'o.document_id'
+            $newRows = "SELECT y.* FROM posten y WHERE y.document_id = $newDoc"
+        } else {
+            $oldDoc = '(SELECT document_id FROM vorderingen WHERE id = o.vordering_id)'
+            $newRows = "SELECT y.* FROM vorderingsregels y JOIN vorderingen w ON w.id = y.vordering_id WHERE w.document_id = $newDoc"
+        }
+        [void]$sql.AppendLine(@"
+INSERT INTO temp.tegen SELECT c.id, '$t', x.id, $value
+  FROM correcties c JOIN $t o ON o.id = c.rij_id JOIN ($newRows) x ON x.nummer IS o.nummer AND x.tekst = o.tekst
+  WHERE c.tabel = '$t' AND c.staat = 'open' AND $oldDoc IN (SELECT id FROM documenten WHERE vervangen_door_id = $newDoc)
+    AND (SELECT count(*) FROM ($newRows) z WHERE z.nummer IS o.nummer AND z.tekst = o.tekst) = 1;
+"@)
+    }
+    [void]$sql.AppendLine(@"
+UPDATE correcties SET staat = 'bevestigd', gesloten_door_id = $newDoc
+  WHERE id IN (SELECT t.correctie_id FROM temp.tegen t JOIN correcties k ON k.id = t.correctie_id WHERE CAST(t.nieuwe_waarde AS TEXT) IS k.eigen_waarde);
+INSERT INTO vragen (soort, document_id, correctie_id, gegevens, gesteld_op)
+  SELECT 'andere waarde', $newDoc, c.id, json_object('tabel', t.tabel, 'veld', c.veld, 'eigen_waarde', CAST(c.eigen_waarde AS INTEGER), 'datum', c.datum,
+    'reden', c.reden, 'documentwaarde', CAST(c.documentwaarde AS INTEGER), 'oud_document', (SELECT vingerafdruk FROM documenten WHERE vervangen_door_id = $newDoc
+    AND id = CASE t.tabel WHEN 'posten' THEN (SELECT document_id FROM posten WHERE id = c.rij_id)
+      ELSE (SELECT v.document_id FROM vorderingsregels r JOIN vorderingen v ON v.id = r.vordering_id WHERE r.id = c.rij_id) END),
+    'nieuwe_waarde', t.nieuwe_waarde, 'nieuwe_rij', t.nieuwe_rij), '$today'
+  FROM temp.tegen t JOIN correcties c ON c.id = t.correctie_id
+  WHERE c.staat = 'open' AND NOT EXISTS (SELECT 1 FROM vragen q WHERE q.soort = 'andere waarde' AND q.correctie_id = c.id AND q.document_id = $newDoc)
+  ORDER BY c.id;
+"@)
+    return $sql.ToString()
+}
+
 # Stores one Document's read data in one transaction, or nothing changes (DB-07, DB-08). A line that the new lezing
 # has again keeps its row; the other earlier lines and the printed totals go, the new ones are stored. Decisions are
 # never removed: what hung on a line that went becomes a question (DB-09).
@@ -434,13 +474,14 @@ DELETE FROM totalen WHERE document_id = $d;
         $state = 'telt niet op'
     }
     [void]$sql.AppendLine("UPDATE documenten SET leesstaat = '$state' WHERE id = $d;")
+    [void]$sql.AppendLine((Get-ConfirmSql $d $today))
     [void]$sql.AppendLine('SELECT count(*) FROM vragen WHERE id > (SELECT m FROM temp.begin_vragen);')
     [void]$sql.AppendLine('COMMIT;')
     $asked = [long](Invoke-Change $sql.ToString()).Trim()
     $what = "de lezing van Document $d (vingerafdruk $($fp.Substring(0, 12))...)"
     $message = if ($state -eq 'gelezen') { "Opgeslagen: $what; telt op." }
         else { "Opgeslagen met het merk telt niet op: $what. " + (($gaps | ForEach-Object { Format-Gap $_ }) -join '; ') + '.' }
-    if ($asked -gt 0) { $message += " $asked vraag/vragen voor de gebruiker: een beslissing hing aan een regel die deze lezing niet meer heeft (zie: vragen)." }
+    if ($asked -gt 0) { $message += " $asked vraag/vragen voor de gebruiker (zie: vragen)." }
     [Console]::Out.WriteLine($message)
 }
 
@@ -709,6 +750,31 @@ SELECT json_object('project', pr.code, 'documenten', json((SELECT json_group_arr
 FROM projecten pr WHERE pr.id = $projectId;
 "@).Trim()
         [Console]::Out.WriteLine($json)
+    }
+    'vervangen' {
+        # DB-05: Document -Nieuw replaces Document -Vingerafdruk (same Project). The open Correcties on the old one
+        # are compared with the new one at once; when the new one is read later, the store verb compares them then.
+        foreach ($v in @($Vingerafdruk, $Nieuw)) { if ($v -notmatch '^[0-9A-Fa-f]{64}\z') { Stop-Assistent "Niet gedaan: '$v' is geen vingerafdruk (SHA-256). $usage" } }
+        $ids = (Invoke-Change ("SELECT o.id || '|' || n.id || '|' || (o.project_id = n.project_id) || '|' || coalesce(o.vervangen_door_id, 0) FROM documenten o, documenten n WHERE o.vingerafdruk = " +
+            (ConvertTo-SqlText $Vingerafdruk.ToLowerInvariant()) + " AND n.vingerafdruk = " + (ConvertTo-SqlText $Nieuw.ToLowerInvariant()) + ";")).Trim()
+        if (-not $ids) { Stop-Assistent "Niet gedaan: een van beide Documenten bestaat niet." }
+        $old, $new, $sameProject, $before = $ids.Split('|')
+        if ($old -eq $new) { Stop-Assistent "Niet gedaan: een Document vervangt zichzelf niet." }
+        if ($sameProject -ne '1') { Stop-Assistent "Niet gedaan: de twee Documenten horen bij een ander Project." }
+        if ($before -ne '0' -and $before -ne $new) { Stop-Assistent "Niet gedaan: dit Document is al vervangen door een ander Document." }
+        $today = (Get-Date).ToString('yyyy-MM-dd')
+        $out = (Invoke-Change @"
+BEGIN IMMEDIATE;
+CREATE TEMP TABLE begin_vragen AS SELECT coalesce(max(id), 0) AS m FROM vragen;
+CREATE TEMP TABLE begin_bevestigd AS SELECT count(*) AS m FROM correcties WHERE staat = 'bevestigd';
+UPDATE documenten SET staat = 'vervangen', vervangen_door_id = $new, vervangen_op = coalesce(vervangen_op, '$today') WHERE id = $old;
+$(Get-ConfirmSql $new $today)
+SELECT (SELECT count(*) FROM correcties WHERE staat = 'bevestigd') - (SELECT m FROM temp.begin_bevestigd) || '|' ||
+  (SELECT count(*) FROM vragen WHERE id > (SELECT m FROM temp.begin_vragen));
+COMMIT;
+"@).Trim()
+        $confirmed, $asked = $out.Split('|')
+        [Console]::Out.WriteLine("Document $old is vervangen door Document $new. $confirmed Correctie(s) bevestigd; $asked vraag/vragen voor de gebruiker (zie: vragen).")
     }
     'fout' {
         # DB-09: a Fout in a Document. The same Fout found again (same Document, page and what it says) updates the

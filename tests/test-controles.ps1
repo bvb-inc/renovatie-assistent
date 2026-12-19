@@ -198,6 +198,36 @@ Test-That 'DB-06 a Fout with an Afhandeling keeps it' ($r.code -eq 0 -and @(Get-
 $r = Invoke-Werkmap 'correctie' @('-Tabel', 'posten', '-Rij', [string]$s1.id, '-Veld', 'prijs_cent', '-Waarde', '1', '-Reden', 'x', '-Fout', [string]$open.id)
 Test-That 'DB-06 a Fout of another Document is refused' ($r.code -eq 1 -and @((Get-Post $fpS 'S.1').correcties).Count -eq 0) (Show $r)
 
+# ---- DB-05: a replacing Document confirms a Correctie or gives one question
+# The newer version: 1.2 now says 45,00 (the user's value), 3.1 says -28,00 (the user said -25,00).
+# Counted: 100,00 + 45,00 + 180,00 (200,00 less 10%) - 28,00 = 297,00; VAT per line 6,00 + 2,70 + 10,80 - 1,68 = 17,82;
+# incl. VAT 314,82.
+$nieuw = @"
+{ "vingerafdruk": "$fpB",
+  "posten": [
+    { "pagina": 1, "nummer": "1.1", "tekst": "Afbraak keuken", "prijs_cent": 10000, "btw_bp": 600 },
+    { "pagina": 1, "nummer": "1.2", "tekst": "Stopcontact dubbel", "prijs_cent": 4500, "btw_bp": 600 },
+    { "pagina": 2, "nummer": "2.1", "tekst": "Tegels caf$e", "prijs_cent": 20000, "btw_bp": 600, "korting_bp": 1000 },
+    { "pagina": 3, "nummer": "3.1", "tekst": "Geen plint", "prijs_cent": 2800, "btw_bp": 600, "soort": "minwerk" } ],
+  "totalen": [ { "pagina": 3, "label": "Te betalen", "gedrukt_cent": 31482 } ] }
+"@
+$r = Save-Lezing $nieuw
+Test-That 'DB-05 the newer version is stored' ($r.code -eq 0) (Show $r)
+$r = Invoke-Werkmap 'vervangen' @('-Vingerafdruk', $fpA, '-Nieuw', $fpB)
+$oldDoc = @((Get-Waarden).documenten | Where-Object { $_.vingerafdruk -eq $fpA })[0]
+Test-That 'DB-05 the old Document is Vervangen by the new one' ($r.code -eq 0 -and $oldDoc.staat -eq 'vervangen' -and $oldDoc.vervangen_door -eq $fpB) ((Show $r) + ($oldDoc | ConvertTo-Json -Compress -Depth 2))
+$c12 = @((Get-Post $fpA '1.2').correcties)[0]
+Test-That 'DB-05 the same value closes the Correctie as bevestigd by the new Document' ($c12.staat -eq 'bevestigd' -and $c12.bevestigd_door -eq $fpB) ($c12 | ConvertTo-Json -Compress)
+$other = @(ConvertFrom-JsonList (Invoke-Werkmap 'vragen' @('-Project', 'TS15-PRO')).out | Where-Object { $_.soort -eq 'andere waarde' })
+Test-That 'DB-05 another value gives one question with both values and their sources' ($other.Count -eq 1 -and $other[0].correctie_id -eq $pc.id -and $other[0].gegevens.eigen_waarde -eq 2500 -and $other[0].gegevens.datum -eq $today -and $other[0].gegevens.nieuwe_waarde -eq 2800 -and $other[0].document -eq $fpB -and $other[0].vraag) ($other | ConvertTo-Json -Compress -Depth 6)
+Test-That 'DB-05 until the answer, the user value still wins' (@((Get-Post $fpA '3.1').correcties)[0].staat -eq 'open' -and (Get-Post $fpA '3.1').prijs_cent -eq 2500) ''
+[void](Invoke-Werkmap 'vervangen' @('-Vingerafdruk', $fpA, '-Nieuw', $fpB)); [void](Save-Lezing $nieuw)
+$other = @(ConvertFrom-JsonList (Invoke-Werkmap 'vragen' @('-Project', 'TS15-PRO')).out | Where-Object { $_.soort -eq 'andere waarde' })
+Test-That 'DB-05 the question is asked once, also after a second run' ($other.Count -eq 1) ($other | ConvertTo-Json -Compress -Depth 6)
+$r = Invoke-Werkmap 'beantwoord' @('-Vraag', [string]$other[0].id, '-Antwoord', 'mijn waarde blijft', '-Keuze', 'eigen')
+$p31 = Get-Post $fpB '3.1'
+Test-That 'DB-05 the answer eigen keeps the user value, now on the line of the new Document' ($r.code -eq 0 -and $p31.prijs_cent -eq 2500 -and @($p31.correcties)[0].id -eq $pc.id -and @($p31.correcties)[0].documentwaarde -eq 2800) ((Show $r) + ($p31 | ConvertTo-Json -Compress -Depth 5))
+
 if ([IO.Directory]::Exists($base)) { [IO.Directory]::Delete($base, $true) }
 "$fail failed"
 if ($fail) { exit 1 }
