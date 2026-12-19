@@ -11,7 +11,8 @@ $settingsPath = Join-Path $Werkmap '.claude\settings.json'
 function Stop-Undo([string]$message) { Write-Output $message; exit 1 }
 if (-not (Test-Path -LiteralPath $settingsPath)) { Stop-Undo 'Geen werkmap van de assistent gevonden.' }
 $settings = [IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json
-if (-not $settings.enabledPlugins.$plugin) { Stop-Undo 'Geen werkmap van de assistent gevonden.' }
+# A switched-off package (false) is still ours: its allow rules must go too (GRD-13).
+if (-not ($settings.enabledPlugins -and $settings.enabledPlugins.PSObject.Properties[$plugin])) { Stop-Undo 'Geen werkmap van de assistent gevonden.' }
 
 function Save-Settings($object, [string]$path) {
     if (@($object.PSObject.Properties).Count -eq 0) { Remove-Item -LiteralPath $path }
@@ -27,8 +28,16 @@ if (Test-Path -LiteralPath $localPath) {
         if ($allow.Count) { $local.permissions.allow = $allow } else { $local.permissions.PSObject.Properties.Remove('allow') }
         if (@($local.permissions.PSObject.Properties).Count -eq 0) { $local.PSObject.Properties.Remove('permissions') }
     }
+    # The reserve guard (GRD-13) goes in the same write: with the allow rules gone, nothing needs it any more.
+    if ($local.hooks) {
+        $pre = @($local.hooks.PreToolUse | Where-Object { $_ -and -not (@($_.hooks) | Where-Object { @($_.args) -like '*\.claude\reservebewaking.ps1' }) })
+        if ($pre.Count) { $local.hooks.PreToolUse = $pre } else { $local.hooks.PSObject.Properties.Remove('PreToolUse') }
+        if (@($local.hooks.PSObject.Properties).Count -eq 0) { $local.PSObject.Properties.Remove('hooks') }
+    }
     Save-Settings $local $localPath
 }
+$reserve = Join-Path $Werkmap '.claude\reservebewaking.ps1'
+if (Test-Path -LiteralPath $reserve) { Remove-Item -LiteralPath $reserve }
 
 # Right after the install the app still has the old PATH: then use the official install folder.
 $claude = (Get-Command claude -ErrorAction SilentlyContinue).Source

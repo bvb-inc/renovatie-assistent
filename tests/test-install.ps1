@@ -20,7 +20,26 @@ function Test-That([string]$name, [bool]$ok) {
 $installArgs = @('-Werkmap', $werkmap, '-Catalogus', $repo, '-Bureaublad', $desk, '-IcoonNaam', 'Proef')
 # The user's own rules in the local file (as "don't ask again" writes them) must survive install and undo (UND-03).
 New-Item -ItemType Directory -Force -Path (Join-Path $werkmap '.claude') | Out-Null
-$ownRules = '{"permissions":{"allow":["PowerShell(Get-Date)"],"deny":["Read(./geheim.txt)"]}}'
+$ownRules = '{"permissions":{"allow":["PowerShell(Get-Date)"],"deny":["Read(./geheim.txt)"]},"hooks":{"PostToolUse":[{"matcher":"Read","hooks":[{"type":"command","command":"eigen.cmd"}]}]}}'
+# The reserve guard (GRD-13): registered in the local file, a copy of the package file in the work folder's .claude.
+$reserveSource = Join-Path $repo 'plugins\assistent-basis\hooks\reservebewaking.ps1'
+$reserveCopy = Join-Path $werkmap '.claude\reservebewaking.ps1'
+function Get-ReserveEntries($local) {
+    return @(@($local.hooks.PreToolUse) | Where-Object { $_ -and (@($_.hooks) | Where-Object { @($_.args) -contains $reserveCopy }) })
+}
+# Starts the hook exactly as the local settings file registers it, with a PowerShell call on stdin.
+function Invoke-Registered($entry) {
+    if (-not $entry) { return 'not registered' }
+    $h = @($entry.hooks)[0]
+    $psi = New-Object Diagnostics.ProcessStartInfo $h.command, ((@($h.args) | ForEach-Object { '"' + $_ + '"' }) -join ' ')
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.EnvironmentVariables['CLAUDE_PROJECT_DIR'] = $werkmap
+    $p = [Diagnostics.Process]::Start($psi)
+    $p.StandardInput.Write('{"hook_event_name":"PreToolUse","tool_name":"PowerShell","tool_input":{"command":"Get-Date"}}'); $p.StandardInput.Close()
+    $out = $p.StandardOutput.ReadToEnd(); $p.WaitForExit()
+    if (-not $out.Trim()) { return 'silent' }
+    return ($out | ConvertFrom-Json).hookSpecificOutput.permissionDecision
+}
 [IO.File]::WriteAllText((Join-Path $werkmap '.claude\settings.local.json'), $ownRules)
 try {
     $r = Invoke-Script (Join-Path $repo 'install.ps1') $installArgs
@@ -35,7 +54,22 @@ try {
     $localPath = Join-Path $werkmap '.claude\settings.local.json'
     $l = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
     Test-That 'INS-04: two allow rules added, PowerShell and Edit(./**), in the local file' ((@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date),PowerShell,Edit(./**)' -and
-        (@($l.permissions.deny) -join ',') -eq 'Read(./geheim.txt)' -and @($l.PSObject.Properties).Count -eq 1 -and -not $s.permissions)
+        (@($l.permissions.deny) -join ',') -eq 'Read(./geheim.txt)' -and @($l.PSObject.Properties).Count -eq 2 -and -not $s.permissions)
+    # GRD-13: the allow rules never stand without a guard. Next to them the install registers the reserve guard, in the
+    # same file, for exactly the tools the rules open, and a guard that fails blocks the call (GRD-06).
+    $reserve = @(Get-ReserveEntries $l)
+    $h = $null; if ($reserve.Count) { $h = @($reserve[0].hooks)[0] }
+    Test-That 'GRD-13: reserve guard registered once, next to the allow rules' ($reserve.Count -eq 1 -and @($reserve[0].hooks).Count -eq 1 -and
+        $reserve[0].matcher -eq 'PowerShell|Edit|Write|MultiEdit|NotebookEdit' -and $h.type -eq 'command' -and $h.command -eq 'powershell' -and
+        (@($h.args) -join ' ') -eq "-NoProfile -ExecutionPolicy Bypass -File $reserveCopy" -and $h.onFailure -eq 'block')
+    Test-That 'GRD-13: reserve guard copied into the work folder' ((Test-Path -LiteralPath $reserveCopy) -and
+        (Get-FileHash -LiteralPath $reserveCopy).Hash -eq (Get-FileHash -LiteralPath $reserveSource).Hash)
+    Test-That 'the user''s own hook stays' ((@($l.hooks.PostToolUse) | ConvertTo-Json -Compress -Depth 5) -match 'eigen\.cmd' -and
+        @($l.hooks.PSObject.Properties).Count -eq 2)
+    Test-That 'GRD-13: package on: the registered reserve guard says nothing' ((Invoke-Registered $reserve[0]) -eq 'silent')
+    Push-Location -LiteralPath $werkmap
+    try { & claude plugin disable 'assistent-basis@renovatie-assistent' --scope project 2>&1 | Out-Null } finally { Pop-Location }
+    Test-That 'GRD-13: package switched off: the registered reserve guard asks' ((Invoke-Registered $reserve[0]) -eq 'ask')
     Test-That 'no user settings written' (-not (Test-Path (Join-Path $config 'settings.json')))
     Test-That 'no global CLAUDE.md written' (-not (Test-Path (Join-Path $config 'CLAUDE.md')))
     Test-That 'CLAUDE.md made' (Test-Path (Join-Path $werkmap 'CLAUDE.md'))
@@ -46,11 +80,19 @@ try {
     $memory = Join-Path $werkmap 'CLAUDE.md'
     Add-Content -LiteralPath $memory -Value '- 16-12-2026: test-afspraak' -Encoding UTF8
     $memoryPrint = (Get-FileHash -LiteralPath $memory).Hash
+    [IO.File]::WriteAllText($reserveCopy, '# changed')
     $r = Invoke-Script (Join-Path $repo 'install.ps1') $installArgs
     Test-That 'second run repairs' ($r.code -eq 0 -and $r.out -match 'Klaar')
     Test-That 'second run keeps CLAUDE.md' ((Get-FileHash -LiteralPath $memory).Hash -eq $memoryPrint)
     $l = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
     Test-That 'second run adds no rule twice' ((@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date),PowerShell,Edit(./**)')
+    $reserve = @(Get-ReserveEntries $l)
+    Test-That 'INS-05: second run registers the reserve guard once, keeps the user''s hook' ($reserve.Count -eq 1 -and
+        @($l.hooks.PreToolUse).Count -eq 1 -and ((@($l.hooks.PostToolUse) | ConvertTo-Json -Compress -Depth 5) -match 'eigen\.cmd'))
+    Test-That 'INS-05: second run repairs the reserve guard copy' ((Get-FileHash -LiteralPath $reserveCopy).Hash -eq (Get-FileHash -LiteralPath $reserveSource).Hash)
+    $s = [IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json
+    Test-That 'INS-05: second run switches the package on again' ($s.enabledPlugins.'assistent-basis@renovatie-assistent' -eq $true -and
+        (Invoke-Registered $reserve[0]) -eq 'silent')
 
     # Undo as in the app right after an install: claude is not on the PATH yet, only in the user's .local\bin
     # (the official install folder), and undo is not told the icon name (found 16 Dec on the test user).
@@ -79,6 +121,9 @@ try {
     $l = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
     Test-That 'undo keeps only the user''s own rules' ((@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date)' -and
         (@($l.permissions.deny) -join ',') -eq 'Read(./geheim.txt)')
+    Test-That 'UND-03: undo removes the reserve guard and its copy, keeps the user''s hook' (@(Get-ReserveEntries $l).Count -eq 0 -and
+        -not $l.hooks.PreToolUse -and ((@($l.hooks.PostToolUse) | ConvertTo-Json -Compress -Depth 5) -match 'eigen\.cmd') -and
+        -not (Test-Path -LiteralPath $reserveCopy))
     Test-That 'undo removes the icon' (-not (Test-Path $icon))
     Test-That 'undo keeps CLAUDE.md' ((Get-FileHash -LiteralPath $memory).Hash -eq $memoryPrint)
     $installed = [IO.File]::ReadAllText((Join-Path $config 'plugins\installed_plugins.json'))
@@ -95,6 +140,14 @@ try {
     $r = Invoke-Script $undo @('-Werkmap', $half, '-Bureaublad', $desk)
     $l = [IO.File]::ReadAllText((Join-Path $half '.claude\settings.local.json')) | ConvertFrom-Json
     Test-That 'undo that fails halfway: the allow rules are already gone (UND-03)' ($r.code -eq 1 -and (@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date)')
+    # GRD-13: a switched-off package is still ours: undo must remove its allow rules, not stop with "Geen werkmap".
+    $off = Join-Path $root 'home\Uit'
+    New-Item -ItemType Directory -Force -Path (Join-Path $off '.claude') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $off '.claude\settings.json'), '{"enabledPlugins":{"assistent-basis@renovatie-assistent":false}}')
+    [IO.File]::WriteAllText((Join-Path $off '.claude\settings.local.json'), '{"permissions":{"allow":["PowerShell","Edit(./**)"]}}')
+    $r = Invoke-Script $undo @('-Werkmap', $off, '-Bureaublad', $desk)
+    Test-That 'undo of a switched-off package removes the allow rules' (-not (Test-Path (Join-Path $off '.claude\settings.local.json')) -and
+        -not ($r.out -match 'Geen werkmap'))
 } catch {
     # An error stops the run: it must count as a failure, never as "0 failed".
     $fail++; "FAIL  error: $_"
