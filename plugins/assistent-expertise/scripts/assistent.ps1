@@ -23,7 +23,13 @@ param(
     [string]$Fase,
     [string]$Aandeel,
     [string]$Telt,
-    [switch]$TeltNietOp
+    [switch]$TeltNietOp,
+    [string]$Tabel,
+    [string]$Rij,
+    [string]$Veld,
+    [string]$Waarde,
+    [string]$Reden,
+    [string]$Fout
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
@@ -261,8 +267,70 @@ function Format-Gap($g) {
     return "$page, '$($g.label)': gedrukt $($g.gedrukt), regels $($g.regels), verschil $($g.verschil)"
 }
 
-# Stores one Document's read data in one transaction: its earlier lines and printed totals go, the new ones are
-# stored, or nothing changes (DB-07, DB-08). Decisions are other tables and are never touched here.
+# The fields the user can correct (DB-04): the amounts, shares and rates that enter a calculation.
+$correctable = @{
+    posten = @('prijs_cent', 'btw_bp', 'korting_bp')
+    vorderingsregels = @('aandeel_bp', 'bedrag_cent', 'btw_bp')
+}
+
+# A field's value with the user's Correctie applied: his value wins (DB-04). $alias is the row's table alias.
+function Get-Effective([string]$table, [string]$alias, [string]$field) {
+    return "coalesce((SELECT CAST(c.eigen_waarde AS INTEGER) FROM correcties c WHERE c.tabel = '$table' AND c.rij_id = $alias.id " +
+        "AND c.veld = '$field' AND c.staat <> 'ingetrokken'), $alias.$field)"
+}
+
+# The Correcties of one row as a JSON array (SQL).
+function Get-CorrectiesJson([string]$table, [string]$alias) {
+    return "json((SELECT json_group_array(json_object('id', c.id, 'veld', c.veld, 'documentwaarde', CAST(c.documentwaarde AS INTEGER), " +
+        "'eigen_waarde', CAST(c.eigen_waarde AS INTEGER), 'datum', c.datum, 'reden', c.reden, 'staat', c.staat, 'bron', 'gebruiker', " +
+        "'fout_id', c.fout_id, 'bevestigd_door', (SELECT vingerafdruk FROM documenten WHERE id = c.gesloten_door_id)) ORDER BY c.id) " +
+        "FROM correcties c WHERE c.tabel = '$table' AND c.rij_id = $alias.id))"
+}
+
+# A line of posten or vorderingsregels as a JSON object (SQL), so a question can name it after the row is gone.
+function Get-LineJson([string]$table, [string]$alias) {
+    if ($table -eq 'posten') {
+        return "json_object('tabel', 'posten', 'id', $alias.id, 'document', (SELECT vingerafdruk FROM documenten WHERE id = $alias.document_id), " +
+            "'pagina', $alias.pagina, 'nummer', $alias.nummer, 'tekst', $alias.tekst, 'bedrag_cent', $alias.prijs_cent)"
+    }
+    return "json_object('tabel', 'vorderingsregels', 'id', $alias.id, 'document', (SELECT d.vingerafdruk FROM vorderingen v JOIN documenten d " +
+        "ON d.id = v.document_id WHERE v.id = $alias.vordering_id), 'pagina', $alias.pagina, 'nummer', $alias.nummer, 'tekst', $alias.tekst, 'bedrag_cent', $alias.bedrag_cent)"
+}
+
+# DB-09, SQL inside the store transaction: pairs the earlier lines of a Document ($old: id, nummer, tekst, bedrag,
+# volgorde) with the new ones (temp.nieuw_<table>) by number + text + amount; equal lines pair in their order. A
+# paired line keeps its row, so every decision on it stays. temp.weg_<table> holds the rows that the new lezing no
+# longer has.
+function Get-PairSql([string]$table, [string]$old) {
+    return @"
+CREATE TEMP TABLE paar_$table AS
+  WITH o AS (SELECT id, nummer, tekst, bedrag, row_number() OVER (PARTITION BY nummer, tekst, bedrag ORDER BY volgorde, id) AS k FROM ($old)),
+       n AS (SELECT volg, nummer, tekst, bedrag, row_number() OVER (PARTITION BY nummer, tekst, bedrag ORDER BY volg) AS k FROM temp.nieuw_$table)
+  SELECT o.id AS id, n.volg AS volg FROM o JOIN n ON o.nummer IS n.nummer AND o.tekst = n.tekst AND o.bedrag IS n.bedrag AND o.k = n.k;
+CREATE TEMP TABLE weg_$table AS SELECT id FROM ($old) WHERE id NOT IN (SELECT id FROM temp.paar_$table);
+"@
+}
+
+# DB-09, SQL inside the store transaction: every decision on a row that goes becomes one question, and keeps its own
+# row: a Correctie waits without a row; a link to a Post is named in the question. Nothing is removed silently.
+function Get-QuestionSql([string]$table, [string]$today, [long]$docId) {
+    $line = Get-LineJson $table 'x'
+    return @"
+INSERT INTO vragen (soort, document_id, correctie_id, gegevens, gesteld_op)
+  SELECT 'correctie', $docId, c.id, json_object('regel', json($line), 'veld', c.veld, 'documentwaarde', CAST(c.documentwaarde AS INTEGER),
+    'eigen_waarde', CAST(c.eigen_waarde AS INTEGER), 'datum', c.datum, 'reden', c.reden), '$today'
+  FROM correcties c JOIN $table x ON x.id = c.rij_id
+  WHERE c.tabel = '$table' AND c.staat <> 'ingetrokken' AND c.rij_id IN (SELECT id FROM temp.weg_$table) ORDER BY c.id;
+UPDATE correcties SET rij_id = NULL WHERE tabel = '$table' AND rij_id IN (SELECT id FROM temp.weg_$table);
+INSERT INTO vragen (soort, document_id, gegevens, gesteld_op)
+  SELECT 'koppeling', $docId, json_object('regel', json($line), 'post', json($(Get-LineJson 'posten' 'p')), 'gekoppeld_door', x.gekoppeld_door), '$today'
+  FROM $table x JOIN posten p ON p.id = x.post_id WHERE x.id IN (SELECT id FROM temp.weg_$table) ORDER BY x.id;
+"@
+}
+
+# Stores one Document's read data in one transaction, or nothing changes (DB-07, DB-08). A line that the new lezing
+# has again keeps its row; the other earlier lines and the printed totals go, the new ones are stored. Decisions are
+# never removed: what hung on a line that went becomes a question (DB-09).
 function Save-Lezing([string]$path) {
     if (-not $path -or -not (Test-FullPath $path) -or -not [IO.File]::Exists($path)) { Stop-Assistent "Niet gedaan: geef met -Bestand het volledige pad van een bestaand lezingbestand. $usage" }
     try { $l = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { Stop-Assistent "Niet gedaan: '$path' is geen geldige JSON." }
@@ -273,10 +341,11 @@ function Save-Lezing([string]$path) {
     if (-not $d) { Stop-Assistent "Niet gedaan: er is geen Document met vingerafdruk $fp. De Archivaris registreert het eerst." }
     $sql = New-Object Text.StringBuilder
     $lines = @(); $totals = @()
+    $today = (Get-Date).ToString('yyyy-MM-dd')
     [void]$sql.AppendLine('BEGIN IMMEDIATE;')
-    [void]$sql.AppendLine("DELETE FROM posten WHERE document_id = $d;")
-    [void]$sql.AppendLine("DELETE FROM totalen WHERE document_id = $d;")
-    [void]$sql.AppendLine("DELETE FROM vorderingsregels WHERE vordering_id IN (SELECT id FROM vorderingen WHERE document_id = $d);")
+    [void]$sql.AppendLine('CREATE TEMP TABLE begin_vragen AS SELECT coalesce(max(id), 0) AS m FROM vragen;')
+    [void]$sql.AppendLine('CREATE TEMP TABLE nieuw_posten (volg INTEGER PRIMARY KEY, pagina INTEGER, nummer TEXT, tekst TEXT NOT NULL, bedrag INTEGER, btw_bp INTEGER, korting_bp INTEGER, voorwaarden TEXT, soort TEXT NOT NULL, meegeteld INTEGER NOT NULL, waarom_niet TEXT);')
+    [void]$sql.AppendLine('CREATE TEMP TABLE nieuw_vorderingsregels (volg INTEGER PRIMARY KEY, pagina INTEGER, nummer TEXT, tekst TEXT NOT NULL, aandeel_bp INTEGER, bedrag INTEGER, btw_bp INTEGER);')
     $i = 0
     foreach ($post in (Get-List $l 'posten')) {
         $i++
@@ -285,14 +354,13 @@ function Save-Lezing([string]$path) {
         if ($f.soort -eq 'NULL') { $f.soort = "'offerte'" }
         if ($f.meegeteld -eq 'NULL') { $f.meegeteld = '1' }
         if ($f.meegeteld -eq '1') { $lines += New-Line $post.pagina $post.prijs_cent $post.btw_bp $post.korting_bp ($post.soort -eq 'minwerk') }
-        [void]$sql.AppendLine("INSERT INTO posten (document_id, pagina, nummer, tekst, prijs_cent, btw_bp, korting_bp, voorwaarden, soort, meegeteld, waarom_niet) VALUES ($d, $($f.pagina), $($f.nummer), $($f.tekst), $($f.prijs_cent), $($f.btw_bp), $($f.korting_bp), $($f.voorwaarden), $($f.soort), $($f.meegeteld), $($f.waarom_niet));")
+        [void]$sql.AppendLine("INSERT INTO temp.nieuw_posten VALUES ($i, $($f.pagina), $($f.nummer), $($f.tekst), $($f.prijs_cent), $($f.btw_bp), $($f.korting_bp), $($f.voorwaarden), $($f.soort), $($f.meegeteld), $($f.waarom_niet));")
     }
     $i = 0
     foreach ($totaal in (Get-List $l 'totalen')) {
         $i++
         $f = Get-Fields $totaal "totaal $i" ([ordered]@{ pagina = 'int'; label = 'text!'; gedrukt_cent = 'int!' })
-        [void]$sql.AppendLine("INSERT INTO totalen (document_id, pagina, label, gedrukt_cent) VALUES ($d, $($f.pagina), $($f.label), $($f.gedrukt_cent));")
-        $totals += [pscustomobject]@{ pagina = $totaal.pagina; label = $totaal.label; gedrukt = $totaal.gedrukt_cent }
+        $totals += [pscustomobject]@{ pagina = $totaal.pagina; label = $totaal.label; gedrukt = $totaal.gedrukt_cent; sql = $f }
     }
     if ($null -ne $l.vordering) {
         $v = Get-Fields $l.vordering 'de vordering' ([ordered]@{ project = 'text!'; nummer = 'int!'; datum = 'date'; regels = 'list' })
@@ -302,13 +370,47 @@ function Save-Lezing([string]$path) {
         $i = 0
         foreach ($regel in (Get-List $l.vordering 'regels')) {
             $i++
-            $f = Get-Fields $regel "vorderingsregel $i" ([ordered]@{ pagina = 'int'; tekst = 'text!'; aandeel_bp = 'int'; bedrag_cent = 'int'; btw_bp = 'int' })
-            [void]$sql.AppendLine("INSERT INTO vorderingsregels (vordering_id, pagina, tekst, aandeel_bp, bedrag_cent, btw_bp) VALUES ((SELECT id FROM vorderingen WHERE document_id = $d), $($f.pagina), $($f.tekst), $($f.aandeel_bp), $($f.bedrag_cent), $($f.btw_bp));")
+            $f = Get-Fields $regel "vorderingsregel $i" ([ordered]@{ pagina = 'int'; nummer = 'text'; tekst = 'text!'; aandeel_bp = 'int'; bedrag_cent = 'int'; btw_bp = 'int' })
+            [void]$sql.AppendLine("INSERT INTO temp.nieuw_vorderingsregels VALUES ($i, $($f.pagina), $($f.nummer), $($f.tekst), $($f.aandeel_bp), $($f.bedrag_cent), $($f.btw_bp));")
             $lines += New-Line $regel.pagina $regel.bedrag_cent $regel.btw_bp $null $false
         }
-    } else {
-        [void]$sql.AppendLine("DELETE FROM vorderingen WHERE document_id = $d;")
     }
+    [void]$sql.AppendLine((Get-PairSql 'posten' "SELECT id, nummer, tekst, prijs_cent AS bedrag, volgorde FROM posten WHERE document_id = $d"))
+    [void]$sql.AppendLine((Get-PairSql 'vorderingsregels' ("SELECT r.id, r.nummer, r.tekst, r.bedrag_cent AS bedrag, r.volgorde FROM vorderingsregels r " +
+        "JOIN vorderingen v ON v.id = r.vordering_id WHERE v.document_id = $d")))
+    [void]$sql.AppendLine((Get-QuestionSql 'posten' $today $d))
+    [void]$sql.AppendLine((Get-QuestionSql 'vorderingsregels' $today $d))
+    # Lines elsewhere that were linked to a Post that goes: one question each, then the link is cleared.
+    $postJson = Get-LineJson 'posten' 'p'
+    foreach ($t in @('posten', 'vorderingsregels')) {
+        [void]$sql.AppendLine(@"
+INSERT INTO vragen (soort, document_id, gegevens, gesteld_op)
+  SELECT 'koppeling', $d, json_object('regel', json($(Get-LineJson $t 'x')), 'post', json($postJson), 'gekoppeld_door', x.gekoppeld_door), '$today'
+  FROM $t x JOIN posten p ON p.id = x.post_id
+  WHERE x.post_id IN (SELECT id FROM temp.weg_posten) AND x.id NOT IN (SELECT id FROM temp.weg_$t) ORDER BY x.id;
+UPDATE $t SET post_id = NULL, gekoppeld_door = NULL WHERE post_id IN (SELECT id FROM temp.weg_posten);
+"@)
+    }
+    [void]$sql.AppendLine(@"
+UPDATE posten SET pagina = n.pagina, btw_bp = n.btw_bp, korting_bp = n.korting_bp, voorwaarden = n.voorwaarden, soort = n.soort,
+  meegeteld = n.meegeteld, waarom_niet = n.waarom_niet, volgorde = n.volg
+  FROM (SELECT pp.id AS rij, np.* FROM temp.paar_posten pp JOIN temp.nieuw_posten np ON np.volg = pp.volg) AS n WHERE posten.id = n.rij;
+DELETE FROM posten WHERE id IN (SELECT id FROM temp.weg_posten);
+INSERT INTO posten (document_id, volgorde, pagina, nummer, tekst, prijs_cent, btw_bp, korting_bp, voorwaarden, soort, meegeteld, waarom_niet)
+  SELECT $d, volg, pagina, nummer, tekst, bedrag, btw_bp, korting_bp, voorwaarden, soort, meegeteld, waarom_niet FROM temp.nieuw_posten
+  WHERE volg NOT IN (SELECT volg FROM temp.paar_posten) ORDER BY volg;
+UPDATE vorderingsregels SET pagina = n.pagina, aandeel_bp = n.aandeel_bp, btw_bp = n.btw_bp, volgorde = n.volg
+  FROM (SELECT pr.id AS rij, nr.* FROM temp.paar_vorderingsregels pr JOIN temp.nieuw_vorderingsregels nr ON nr.volg = pr.volg) AS n WHERE vorderingsregels.id = n.rij;
+DELETE FROM vorderingsregels WHERE id IN (SELECT id FROM temp.weg_vorderingsregels);
+INSERT INTO vorderingsregels (vordering_id, volgorde, pagina, nummer, tekst, aandeel_bp, bedrag_cent, btw_bp)
+  SELECT (SELECT id FROM vorderingen WHERE document_id = $d), volg, pagina, nummer, tekst, aandeel_bp, bedrag, btw_bp FROM temp.nieuw_vorderingsregels
+  WHERE volg NOT IN (SELECT volg FROM temp.paar_vorderingsregels) ORDER BY volg;
+DELETE FROM totalen WHERE document_id = $d;
+"@)
+    foreach ($t in $totals) {
+        [void]$sql.AppendLine("INSERT INTO totalen (document_id, pagina, label, gedrukt_cent) VALUES ($d, $($t.sql.pagina), $($t.sql.label), $($t.sql.gedrukt_cent));")
+    }
+    if ($null -eq $l.vordering) { [void]$sql.AppendLine("DELETE FROM vorderingen WHERE document_id = $d;") }
     # LZR-03: a gap is refused once; the second try (-TeltNietOp) stores the read data with that mark.
     $gaps = @(Get-Gaps $lines $totals)
     $state = 'gelezen'
@@ -320,10 +422,14 @@ function Save-Lezing([string]$path) {
         $state = 'telt niet op'
     }
     [void]$sql.AppendLine("UPDATE documenten SET leesstaat = '$state' WHERE id = $d;")
+    [void]$sql.AppendLine('SELECT count(*) FROM vragen WHERE id > (SELECT m FROM temp.begin_vragen);')
     [void]$sql.AppendLine('COMMIT;')
-    [void](Invoke-Change $sql.ToString())
-    if ($state -eq 'gelezen') { [Console]::Out.WriteLine("Opgeslagen: de lezing van Document $d (vingerafdruk $($fp.Substring(0, 12))...); telt op.") }
-    else { [Console]::Out.WriteLine("Opgeslagen met het merk telt niet op: de lezing van Document $d (vingerafdruk $($fp.Substring(0, 12))...). " + (($gaps | ForEach-Object { Format-Gap $_ }) -join '; ') + '.') }
+    $asked = [long](Invoke-Change $sql.ToString()).Trim()
+    $what = "de lezing van Document $d (vingerafdruk $($fp.Substring(0, 12))...)"
+    $message = if ($state -eq 'gelezen') { "Opgeslagen: $what; telt op." }
+        else { "Opgeslagen met het merk telt niet op: $what. " + (($gaps | ForEach-Object { Format-Gap $_ }) -join '; ') + '.' }
+    if ($asked -gt 0) { $message += " $asked vraag/vragen voor de gebruiker: een beslissing hing aan een regel die deze lezing niet meer heeft (zie: vragen)." }
+    [Console]::Out.WriteLine($message)
 }
 
 $schema = @'
@@ -386,10 +492,14 @@ CREATE TABLE IF NOT EXISTS documenten (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS documenten_origineel ON documenten (origineel_pad);
 CREATE INDEX IF NOT EXISTS documenten_project ON documenten (project_id);
+-- Lines keep their row over a re-read when number, text and amount stay (DB-09); AUTOINCREMENT: a row id is never
+-- given twice, so no decision can land on another line. post_id: the one Post this line counts as (DB-10).
 CREATE TABLE IF NOT EXISTS posten (
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   document_id INTEGER NOT NULL REFERENCES documenten (id),
   post_id INTEGER REFERENCES posten (id) ON DELETE SET NULL,
+  gekoppeld_door TEXT CHECK (gekoppeld_door IN ('Claude', 'gebruiker')),
+  volgorde INTEGER,
   nummer TEXT,
   tekst TEXT NOT NULL,
   prijs_cent INTEGER,
@@ -418,9 +528,11 @@ CREATE TRIGGER IF NOT EXISTS vordering_met_fase BEFORE DELETE ON vorderingen
 CREATE TRIGGER IF NOT EXISTS vordering_met_factuur BEFORE DELETE ON vorderingen
   WHEN EXISTS (SELECT 1 FROM facturen WHERE vordering_id = OLD.id) BEGIN SELECT RAISE(ABORT, 'vordering_met_factuur'); END;
 CREATE TABLE IF NOT EXISTS vorderingsregels (
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   vordering_id INTEGER NOT NULL REFERENCES vorderingen (id) ON DELETE CASCADE,
   post_id INTEGER REFERENCES posten (id) ON DELETE SET NULL,
+  volgorde INTEGER,
+  nummer TEXT,
   tekst TEXT NOT NULL,
   aandeel_bp INTEGER,
   bedrag_cent INTEGER,
@@ -460,20 +572,39 @@ CREATE TABLE IF NOT EXISTS fouten (
   afhandeling TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS fouten_document ON fouten (document_id);
+-- A Correctie is the user's value for one field of one row (DB-04). rij_id is empty only while a re-read left it
+-- without a row; then a question asks where it belongs (DB-09). staat: open; bevestigd by a replacing Document
+-- (gesloten_door_id, DB-05); ingetrokken when the user takes the Document's value after all. Only an ingetrokken
+-- Correctie stops counting.
 CREATE TABLE IF NOT EXISTS correcties (
-  id INTEGER PRIMARY KEY,
-  tabel TEXT NOT NULL,
-  rij_id INTEGER NOT NULL,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tabel TEXT NOT NULL CHECK (tabel IN ('posten', 'vorderingsregels')),
+  rij_id INTEGER,
   veld TEXT NOT NULL,
   documentwaarde TEXT,
   eigen_waarde TEXT NOT NULL,
   datum TEXT NOT NULL,
   reden TEXT,
   fout_id INTEGER REFERENCES fouten (id),
+  staat TEXT NOT NULL DEFAULT 'open' CHECK (staat IN ('open', 'bevestigd', 'ingetrokken')),
   gesloten_door_id INTEGER REFERENCES documenten (id)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS correcties_rij ON correcties (tabel, rij_id);
 CREATE INDEX IF NOT EXISTS correcties_open ON correcties (tabel, rij_id) WHERE gesloten_door_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS correcties_een_per_veld ON correcties (tabel, rij_id, veld) WHERE staat <> 'ingetrokken';
+-- Questions for the user that a script raised (DB-05, DB-09): a decision without its line, or a replacing Document
+-- with another value. gegevens: JSON with both sides. Open while antwoord is empty.
+CREATE TABLE IF NOT EXISTS vragen (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  soort TEXT NOT NULL CHECK (soort IN ('correctie', 'koppeling', 'andere waarde')),
+  document_id INTEGER NOT NULL REFERENCES documenten (id),
+  correctie_id INTEGER REFERENCES correcties (id),
+  gegevens TEXT NOT NULL,
+  gesteld_op TEXT NOT NULL,
+  antwoord TEXT,
+  beantwoord_op TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS vragen_open ON vragen (id) WHERE antwoord IS NULL;
 '@
 
 # ---- the work folder and the database
@@ -541,6 +672,69 @@ FROM projecten p JOIN klanten k ON k.id = p.klant_id WHERE p.id = $projectId;
         [Console]::Out.WriteLine("Document $id geregistreerd bij Project '$Project'.")
     }
     'opslaan' { Save-Lezing $Bestand }
+    'waarden' {
+        # DB-04: the one read of a Project's lines for every calculation and the Excel file: each value with the
+        # user's Correctie applied, his Correcties beside it, and the row ids that the decision verbs take.
+        $projectId = Get-ProjectId $Project
+        $postFields = ($correctable.posten | ForEach-Object { "'$_', " + (Get-Effective 'posten' 'p' $_) }) -join ', '
+        $regelFields = ($correctable.vorderingsregels | ForEach-Object { "'$_', " + (Get-Effective 'vorderingsregels' 'r' $_) }) -join ', '
+        $json = (Invoke-Change @"
+SELECT json_object('project', pr.code, 'documenten', json((SELECT json_group_array(json_object(
+  'id', d.id, 'vingerafdruk', d.vingerafdruk, 'kopie', d.kopie_pad, 'datum', d.datum, 'staat', d.staat, 'leesstaat', d.leesstaat,
+  'vervangen_door', (SELECT vingerafdruk FROM documenten WHERE id = d.vervangen_door_id),
+  'posten', json((SELECT json_group_array(json_object('id', p.id, 'pagina', p.pagina, 'nummer', p.nummer, 'tekst', p.tekst,
+      $postFields, 'voorwaarden', p.voorwaarden, 'soort', p.soort,
+      'meegeteld', json(CASE p.meegeteld WHEN 1 THEN 'true' ELSE 'false' END), 'waarom_niet', p.waarom_niet, 'post_id', p.post_id,
+      'gekoppeld_door', p.gekoppeld_door, 'correcties', $(Get-CorrectiesJson 'posten' 'p')) ORDER BY p.volgorde, p.id) FROM posten p WHERE p.document_id = d.id)),
+  'totalen', json((SELECT json_group_array(json_object('pagina', t.pagina, 'label', t.label, 'gedrukt_cent', t.gedrukt_cent) ORDER BY t.id)
+    FROM totalen t WHERE t.document_id = d.id)),
+  'vordering', json((SELECT json_object('id', v.id, 'project', vp.code, 'nummer', v.nummer, 'datum', v.datum, 'fase', v.fase,
+      'regels', json((SELECT json_group_array(json_object('id', r.id, 'pagina', r.pagina, 'nummer', r.nummer, 'tekst', r.tekst, $regelFields,
+        'post_id', r.post_id, 'gekoppeld_door', r.gekoppeld_door, 'correcties', $(Get-CorrectiesJson 'vorderingsregels' 'r')) ORDER BY r.volgorde, r.id)
+        FROM vorderingsregels r WHERE r.vordering_id = v.id)))
+    FROM vorderingen v JOIN projecten vp ON vp.id = v.project_id WHERE v.document_id = d.id))) ORDER BY d.id)
+  FROM documenten d WHERE d.project_id = pr.id)))
+FROM projecten pr WHERE pr.id = $projectId;
+"@).Trim()
+        [Console]::Out.WriteLine($json)
+    }
+    'correctie' {
+        # DB-04: the user's value for one field of one row; the Document and its read data stay as they are. A second
+        # Correctie on the same field replaces his earlier value. DB-06: -Fout links the Fout it settles; an open
+        # Fout gets the Afhandeling gecorrigeerd. No Fout is ever made here.
+        if (-not $correctable.ContainsKey($Tabel)) { Stop-Assistent "Niet gedaan: -Tabel '$Tabel' kan niet; kies posten of vorderingsregels." }
+        if ($correctable[$Tabel] -cnotcontains $Veld) { Stop-Assistent "Niet gedaan: -Veld '$Veld' kan niet in $Tabel; kies $($correctable[$Tabel] -join ', ')." }
+        $row = ConvertTo-Whole $Rij 'Rij'
+        $value = ConvertTo-Whole $Waarde 'Waarde (bedragen in hele cent, aandelen en tarieven in honderdsten van een procent)'
+        if (-not $Reden -or -not $Reden.Trim()) { Stop-Assistent "Niet gedaan: geef de reden van de gebruiker met -Reden. $usage" }
+        $today = (Get-Date).ToString('yyyy-MM-dd')
+        $same = "tabel = '$Tabel' AND rij_id = $row AND veld = '$Veld' AND staat <> 'ingetrokken'"
+        $set = "eigen_waarde = '$value', datum = '$today', reden = $(ConvertTo-SqlText $Reden)"
+        $link = ''
+        if ($Fout) {
+            $foutId = ConvertTo-Whole $Fout 'Fout'
+            $rowDoc = if ($Tabel -eq 'posten') { "SELECT document_id FROM posten WHERE id = $row" }
+                else { "SELECT v.document_id FROM vorderingsregels r JOIN vorderingen v ON v.id = r.vordering_id WHERE r.id = $row" }
+            $fits = (Invoke-Change "SELECT count(*) FROM fouten WHERE id = $foutId AND document_id = ($rowDoc);").Trim()
+            if ($fits -ne '1') { Stop-Assistent "Niet gedaan: Fout $foutId bestaat niet, of hoort niet bij het Document van $Tabel rij $row. Er is niets veranderd." }
+            $link = "UPDATE correcties SET fout_id = $foutId WHERE $same;`n" +
+                "UPDATE fouten SET afhandeling = 'gecorrigeerd' WHERE id = $foutId AND afhandeling IS NULL AND EXISTS (SELECT 1 FROM correcties WHERE $same);"
+        }
+        $out = (Invoke-Change @"
+BEGIN IMMEDIATE;
+UPDATE correcties SET $set, staat = 'open', gesloten_door_id = NULL, documentwaarde = (SELECT CAST($Veld AS TEXT) FROM $Tabel WHERE id = $row)
+  WHERE $same AND EXISTS (SELECT 1 FROM $Tabel WHERE id = $row);
+INSERT INTO correcties (tabel, rij_id, veld, documentwaarde, eigen_waarde, datum, reden)
+  SELECT '$Tabel', id, '$Veld', CAST($Veld AS TEXT), '$value', '$today', $(ConvertTo-SqlText $Reden) FROM $Tabel
+  WHERE id = $row AND NOT EXISTS (SELECT 1 FROM correcties WHERE $same);
+$link
+SELECT id, coalesce(documentwaarde, 'leeg') FROM correcties WHERE $same;
+COMMIT;
+"@).Trim()
+        if (-not $out) { Stop-Assistent "Niet gedaan: $Tabel heeft geen rij $row. Er is niets veranderd." }
+        $parts = $out.Split('|')
+        [Console]::Out.WriteLine("Correctie $($parts[0]) opgeslagen: $Tabel rij $row, $Veld van de gebruiker $value (het Document zegt $($parts[1])), $today.")
+    }
     'controle' {
         # DB-03: a Vordering's Project equals its Document's Project.
         $found = @((Invoke-Change @"
@@ -567,13 +761,13 @@ SELECT json_object(
   'vingerafdruk', d.vingerafdruk, 'leesstaat', d.leesstaat,
   'posten', json((SELECT json_group_array(json_object('pagina', pagina, 'nummer', nummer, 'tekst', tekst,
       'prijs_cent', prijs_cent, 'btw_bp', btw_bp, 'korting_bp', korting_bp, 'voorwaarden', voorwaarden, 'soort', soort,
-      'meegeteld', json(CASE meegeteld WHEN 1 THEN 'true' ELSE 'false' END), 'waarom_niet', waarom_niet) ORDER BY id)
+      'meegeteld', json(CASE meegeteld WHEN 1 THEN 'true' ELSE 'false' END), 'waarom_niet', waarom_niet) ORDER BY volgorde, id)
     FROM posten WHERE document_id = d.id)),
   'totalen', json((SELECT json_group_array(json_object('pagina', pagina, 'label', label, 'gedrukt_cent', gedrukt_cent) ORDER BY id)
     FROM totalen WHERE document_id = d.id)),
   'vordering', json((SELECT json_object('project', p.code, 'nummer', v.nummer, 'datum', v.datum, 'fase', v.fase,
-      'regels', json((SELECT json_group_array(json_object('pagina', r.pagina, 'tekst', r.tekst, 'aandeel_bp', r.aandeel_bp,
-        'bedrag_cent', r.bedrag_cent, 'btw_bp', r.btw_bp) ORDER BY r.id) FROM vorderingsregels r WHERE r.vordering_id = v.id)))
+      'regels', json((SELECT json_group_array(json_object('pagina', r.pagina, 'nummer', r.nummer, 'tekst', r.tekst, 'aandeel_bp', r.aandeel_bp,
+        'bedrag_cent', r.bedrag_cent, 'btw_bp', r.btw_bp) ORDER BY r.volgorde, r.id) FROM vorderingsregels r WHERE r.vordering_id = v.id)))
     FROM vorderingen v JOIN projecten p ON p.id = v.project_id WHERE v.document_id = d.id)))
 FROM documenten d WHERE d.vingerafdruk = $fp;
 "@).Trim()

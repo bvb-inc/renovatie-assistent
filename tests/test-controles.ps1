@@ -84,6 +84,42 @@ $telt = @"
 $r = Save-Lezing $telt
 Test-That 'LZR-03 lines that add up (page, running total, Korting, VAT, minwerk, Niet meegeteld) are stored as gelezen' ($r.code -eq 0 -and (Get-Leesstaat $fpA) -eq 'gelezen') (Show $r)
 
+# ---- DB-04: a Correctie keeps the Document's value and the user's value; the user's value wins
+function Get-Waarden { $r = Invoke-Werkmap 'waarden' @('-Project', 'TS15-PRO'); if ($r.code -ne 0) { return $null }; return $r.out | ConvertFrom-Json }
+function Get-Post([string]$fp, [string]$nummer) {
+    $d = @((Get-Waarden).documenten | Where-Object { $_.vingerafdruk -eq $fp })
+    if ($d.Count -ne 1) { return $null }
+    return @($d[0].posten | Where-Object { $_.nummer -eq $nummer })[0]
+}
+$today = (Get-Date).ToString('yyyy-MM-dd')
+$stop = Get-Post $fpA '1.2'
+Test-That 'DB-04 waarden gives each line with its row id' ($null -ne $stop -and $stop.id -gt 0 -and $stop.prijs_cent -eq 5000) ($stop | ConvertTo-Json -Compress)
+$r = Invoke-Werkmap 'correctie' @('-Tabel', 'posten', '-Rij', [string]$stop.id, '-Veld', 'prijs_cent', '-Waarde', '4500', '-Reden', "afgesproken op de werf caf$e")
+$after = Get-Post $fpA '1.2'
+$c = @($after.correcties)
+Test-That 'DB-04 a Correctie is stored' ($r.code -eq 0) (Show $r)
+Test-That 'DB-04 the Correctie keeps row, field, the Document value, the user value, date and reason' ($c.Count -eq 1 -and $c[0].veld -eq 'prijs_cent' -and $c[0].documentwaarde -eq 5000 -and $c[0].eigen_waarde -eq 4500 -and $c[0].datum -eq $today -and $c[0].reden -ceq "afgesproken op de werf caf$e" -and $c[0].bron -eq 'gebruiker') ($after | ConvertTo-Json -Compress -Depth 5)
+Test-That 'DB-04 the user value wins in waarden' ($after.prijs_cent -eq 4500 -and $after.id -eq $stop.id) ($after | ConvertTo-Json -Compress -Depth 5)
+$read = (Invoke-Werkmap 'lezing' @('-Vingerafdruk', $fpA)).out | ConvertFrom-Json
+Test-That 'DB-04 the read data of the Document stays as printed' (@($read.posten | Where-Object { $_.nummer -eq '1.2' })[0].prijs_cent -eq 5000) ($read | ConvertTo-Json -Compress -Depth 5)
+$r = Invoke-Werkmap 'correctie' @('-Tabel', 'posten', '-Rij', [string]$stop.id, '-Veld', 'tekst', '-Waarde', '1', '-Reden', 'x')
+Test-That 'DB-04 a field that is no amount, share or rate is refused' ($r.code -eq 1 -and $r.out -match 'Niet gedaan') (Show $r)
+$r = Invoke-Werkmap 'correctie' @('-Tabel', 'posten', '-Rij', '99999', '-Veld', 'prijs_cent', '-Waarde', '1', '-Reden', 'x')
+Test-That 'DB-04 a row that does not exist is refused' ($r.code -eq 1 -and $r.out -match 'Niet gedaan') (Show $r)
+
+# ---- DB-09: a re-read never removes a decision
+# The same lines in another order, one with another Voorwaarden: every line is found again by number + text + amount.
+$order = $telt.Replace(
+    '{ "pagina": 1, "nummer": "1.1", "tekst": "Afbraak", "prijs_cent": 10000, "btw_bp": 600 },
+    { "pagina": 1, "nummer": "1.2", "tekst": "Stopcontact", "prijs_cent": 5000, "btw_bp": 600 },',
+    '{ "pagina": 1, "nummer": "1.2", "tekst": "Stopcontact", "prijs_cent": 5000, "btw_bp": 600, "voorwaarden": "excl. kabel" },
+    { "pagina": 1, "nummer": "1.1", "tekst": "Afbraak", "prijs_cent": 10000, "btw_bp": 600 },')
+$r = Save-Lezing $order
+$again = Get-Post $fpA '1.2'
+Test-That 'DB-09 a re-read keeps the row of an unchanged line, so its Correctie stays' ($r.code -eq 0 -and $again.id -eq $stop.id -and $again.prijs_cent -eq 4500 -and @($again.correcties).Count -eq 1 -and $again.voorwaarden -eq 'excl. kabel') ((Show $r) + ($again | ConvertTo-Json -Compress -Depth 5))
+$read = (Invoke-Werkmap 'lezing' @('-Vingerafdruk', $fpA)).out | ConvertFrom-Json
+Test-That 'DB-09 the read data keeps the order of the new lezing' ((@($read.posten | ForEach-Object { $_.nummer }) -join ',') -eq '1.2,1.1,2.1,2.2,3.1') ($read | ConvertTo-Json -Compress -Depth 5)
+
 if ([IO.Directory]::Exists($base)) { [IO.Directory]::Delete($base, $true) }
 "$fail failed"
 if ($fail) { exit 1 }
