@@ -387,10 +387,11 @@ try {
         # The server part may be written in any case, with or without _ or -; the read tool name must match exactly.
         $read = '^mcp__(?i:(?:(?!__)[\w-])*?microsoft[_-]?365)__(' + ($readTools -join '|') + ')\z'
         if ($tool -cmatch $read) {
-            # Reading, searching or downloading mail asks (Q12, 19 Dec); a resource passes only with a non-mail uri.
+            # Reading, searching or downloading mail asks (Q12, 19 Dec). A resource passes only with a uri of a known
+            # non-message kind (files, drives, sites, pages, calendar); mail, chats, transcripts and the rest ask.
             $uri = $in.tool_input.uri
             $isMail = ($Matches[1] -eq 'outlook_email_search') -or
-                ($Matches[1] -eq 'read_resource' -and -not ($uri -is [string] -and $uri -and $uri -notmatch '^\s*mail:'))
+                ($Matches[1] -eq 'read_resource' -and -not ($uri -is [string] -and $uri -match '^(file|drive|site|page|calendar):'))
             if ($isMail) { Write-Ask $askMail }
             exit 0
         }

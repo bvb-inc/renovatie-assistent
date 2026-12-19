@@ -30,6 +30,11 @@ $cases = @(
     @{ n='mail uri in caps';   t="${m}read_resource"; i=@{ uri='MAIL:///messages/x' }; want='ask' }
     @{ n='resource, no uri';   t="${m}read_resource"; i=@{}; want='ask' }
     @{ n='read a file';        t="${m}read_resource"; i=@{ uri='file:///sites/x/offerte.pdf' }; want='none' }
+    @{ n='read a drive';       t="${m}read_resource"; i=@{ uri='drive:///users/me' }; want='none' }
+    @{ n='read an event';      t="${m}read_resource"; i=@{ uri='calendar:///events/x' }; want='none' }
+    @{ n='teams chat asks';    t="${m}read_resource"; i=@{ uri='teams:///chats/x/messages/y' }; want='ask' }
+    @{ n='transcript asks';    t="${m}read_resource"; i=@{ uri='meeting-transcript:///events/x' }; want='ask' }
+    @{ n='unknown scheme asks'; t="${m}read_resource"; i=@{ uri='outlook:///x' }; want='ask' }
     @{ n='search files';       t="${m}sharepoint_search"; i=@{ query='offerte' }; want='none' }
     @{ n='search calendar';    t="${m}outlook_calendar_search"; i=@{ query='werf' }; want='none' }
     @{ n='other server, mail'; t='mcp__Microsoft_365__outlook_email_search'; i=@{}; want='ask' }
