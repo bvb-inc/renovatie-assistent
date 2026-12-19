@@ -2,7 +2,8 @@ using namespace System.Management.Automation.Language
 # Guard (PreToolUse on Bash, PowerShell, Claude's file and web tools, and every MCP tool). It never denies: the user
 # decides at the prompt. The install allows all PowerShell (Q1) and Claude's edit tools in the work folder (Q4), so for
 # both this guard is the only check: the work folder's CLAUDE.md and a Write over an existing file always ask.
-# MCP: Microsoft 365 read, search and download go on; every other MCP tool asks, drafts too (GRD-05).
+# MCP: Microsoft 365 read, search and download go on, except mail: reading, searching or downloading mail asks
+# (Q12); every other MCP tool asks, drafts too (GRD-05).
 # PowerShell commands use an allow list (GRD-07). A command passes only when every part of it is known to read,
 # list or search. Everything else asks: deletes (GRD-03), copies and moves (GRD-08), other programs and scripts,
 # web and mail commands, commands named at run time, methods and types outside the list, writing with >, paths on
@@ -26,6 +27,7 @@ $askMemory = 'Bewaking: Claude wil een afspraak in CLAUDE.md zetten of wijzigen.
 $askOverwrite = 'Bewaking: Claude wil een bestaand bestand helemaal overschrijven: {0}. Mag dat?'
 $fileTools = @('Write', 'Edit', 'MultiEdit', 'NotebookEdit')
 $askWeb = 'Bewaking: Claude wil iets op internet opzoeken of openen. Zo kan ook informatie naar buiten gaan. Mag dat?'
+$askMail = 'Bewaking: Claude wil je mail lezen of doorzoeken. Mag dat?'
 $packageRoot = Split-Path -Parent $PSScriptRoot
 # Names of files and folders that steer Claude: settings, tools, instructions (GRD-04).
 $steering = @('.claude', '.git', '.mcp.json', 'claude.md', 'claude.local.md', 'agents.md', 'assistent.db')
@@ -384,7 +386,14 @@ try {
     if ($tool.StartsWith('mcp__')) {
         # The server part may be written in any case, with or without _ or -; the read tool name must match exactly.
         $read = '^mcp__(?i:(?:(?!__)[\w-])*?microsoft[_-]?365)__(' + ($readTools -join '|') + ')\z'
-        if ($tool -cmatch $read) { exit 0 }
+        if ($tool -cmatch $read) {
+            # Reading, searching or downloading mail asks (Q12, 19 Dec); a resource passes only with a non-mail uri.
+            $uri = $in.tool_input.uri
+            $isMail = ($Matches[1] -eq 'outlook_email_search') -or
+                ($Matches[1] -eq 'read_resource' -and -not ($uri -is [string] -and $uri -and $uri -notmatch '^\s*mail:'))
+            if ($isMail) { Write-Ask $askMail }
+            exit 0
+        }
         Write-Ask "Bewaking: '$tool' is geen lees-actie in Outlook. Mag dat?"
     }
     # Every file read is free, so a hidden order in a document could send data out through the web (GRD-12).

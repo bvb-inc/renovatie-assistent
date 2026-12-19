@@ -24,11 +24,16 @@ $env:GUARD_TEST_EMPTY = $null
 $env:GUARD_TEST_SHARE = '\\server'
 $m = 'mcp__claude_ai_Microsoft_365__'
 $cases = @(
-    # GRD-05: Microsoft 365 read, search and download pass
-    @{ n='search mail';        t="${m}outlook_email_search"; i=@{ query='vordering' }; want='none' }
-    @{ n='save attachment';    t="${m}read_resource"; i=@{ uri='mail:///messages/x/attachments/y?as=file' }; want='none' }
+    # GRD-05: reading, searching or downloading mail asks (19 Dec, Q12); other Microsoft 365 reads pass
+    @{ n='search mail';        t="${m}outlook_email_search"; i=@{ query='vordering' }; want='ask' }
+    @{ n='save attachment';    t="${m}read_resource"; i=@{ uri='mail:///messages/x/attachments/y?as=file' }; want='ask' }
+    @{ n='mail uri in caps';   t="${m}read_resource"; i=@{ uri='MAIL:///messages/x' }; want='ask' }
+    @{ n='resource, no uri';   t="${m}read_resource"; i=@{}; want='ask' }
+    @{ n='read a file';        t="${m}read_resource"; i=@{ uri='file:///sites/x/offerte.pdf' }; want='none' }
     @{ n='search files';       t="${m}sharepoint_search"; i=@{ query='offerte' }; want='none' }
-    @{ n='other server, read'; t='mcp__Microsoft_365__outlook_email_search'; i=@{}; want='none' }
+    @{ n='search calendar';    t="${m}outlook_calendar_search"; i=@{ query='werf' }; want='none' }
+    @{ n='other server, mail'; t='mcp__Microsoft_365__outlook_email_search'; i=@{}; want='ask' }
+    @{ n='other server, files'; t='mcp__Microsoft_365__sharepoint_search'; i=@{}; want='none' }
     # GRD-05: everything else asks, drafts too (16 Dec)
     @{ n='create draft';       t="${m}outlook_create_draft"; i=@{ subject='s' }; want='ask' }
     @{ n='reply draft';        t="${m}outlook_create_reply_draft"; i=@{ id='m' }; want='ask' }
@@ -101,8 +106,9 @@ $cases = @(
     @{ n='server with -, send';        t='mcp__claude_ai_Microsoft-365__outlook_send_mail'; i=@{}; want='ask' }
     @{ n='short server name, send';    t='mcp__ms365__send_mail'; i=@{}; want='ask' }
     @{ n='other MCP tool';             t='mcp__serena__find_symbol'; i=@{}; want='ask' }
-    @{ n='server in lower case, read'; t='mcp__claude_ai_microsoft_365__outlook_email_search'; i=@{}; want='none' }
-    @{ n='server without _, read';     t='mcp__Microsoft365__outlook_email_search'; i=@{}; want='none' }
+    @{ n='server in lower case, read'; t='mcp__claude_ai_microsoft_365__sharepoint_search'; i=@{}; want='none' }
+    @{ n='server without _, read';     t='mcp__Microsoft365__sharepoint_search'; i=@{}; want='none' }
+    @{ n='server without _, mail';     t='mcp__Microsoft365__outlook_email_search'; i=@{}; want='ask' }
     # GRD-07: security review 17 Dec (second round): bypasses of the old block list ask
     @{ n='foreach Delete';           t='PowerShell'; i=@{ command='Get-ChildItem C:\Klanten -Recurse -File | foreach Delete' }; want='ask' }
     @{ n='COM DeleteFolder';         t='PowerShell'; i=@{ command="(New-Object -ComObject Scripting.FileSystemObject).DeleteFolder('C:\Klanten')" }; want='ask' }
