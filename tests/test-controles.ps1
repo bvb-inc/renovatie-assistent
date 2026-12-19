@@ -228,6 +228,45 @@ $r = Invoke-Werkmap 'beantwoord' @('-Vraag', [string]$other[0].id, '-Antwoord', 
 $p31 = Get-Post $fpB '3.1'
 Test-That 'DB-05 the answer eigen keeps the user value, now on the line of the new Document' ($r.code -eq 0 -and $p31.prijs_cent -eq 2500 -and @($p31.correcties)[0].id -eq $pc.id -and @($p31.correcties)[0].documentwaarde -eq 2800) ((Show $r) + ($p31 | ConvertTo-Json -Compress -Depth 5))
 
+# ---- DB-10: look-alike lines that do not count as one Post are listed
+# Old and new version (same texts), and S.1 'Afbraak' 100,00 that repeats 1.1 'Afbraak keuken' 100,00 of both.
+function Get-Gelijkend { return ConvertFrom-JsonList (Invoke-Werkmap 'gelijkend' @('-Project', 'TS15-PRO')).out }
+function Get-PairName($pair) { return (@($pair.regels | ForEach-Object { "$($_.document.Substring(0, 2)):$($_.nummer)" } | Sort-Object) -join '+') }
+$pairs = @(Get-Gelijkend)
+$names = @($pairs | ForEach-Object { Get-PairName $_ } | Sort-Object) -join ' '
+Test-That 'DB-10 gelijkend lists each pair of look-alike lines from two Documents' ($names -eq 'a1:1.1+b2:1.1 a1:1.1+c3:S.1 a1:1.2+b2:1.2 a1:2.1+b2:2.1 a1:3.1+b2:3.1 b2:1.1+c3:S.1') $names
+foreach ($nr in @('1.1', '1.2', '2.1', '3.1')) {
+    [void](Invoke-Werkmap 'koppel' @('-Tabel', 'posten', '-Rij', [string](Get-Post $fpA $nr).id, '-Post', [string](Get-Post $fpB $nr).id, '-Door', 'Claude'))
+}
+[void](Invoke-Werkmap 'koppel' @('-Tabel', 'posten', '-Rij', [string](Get-Post $fpS 'S.1').id, '-Post', [string](Get-Post $fpB '1.1').id, '-Door', 'Claude'))
+$pairs = @(Get-Gelijkend)
+Test-That 'DB-10 lines that count as one Post are no longer listed' ($pairs.Count -eq 0) (($pairs | ForEach-Object { Get-PairName $_ }) -join ' ')
+
+# ---- XLS-05: the check before Excel fails when lines do not add up or a Post counts twice
+$r = Invoke-Werkmap 'controle' @('-Project', 'TS15-PRO')
+Test-That 'XLS-05 the check passes when every Document adds up and each Post counts once' ($r.code -eq 0 -and $r.out -match 'Geen problemen') (Show $r)
+[void](Invoke-Werkmap 'koppel' @('-Tabel', 'posten', '-Rij', [string](Get-Post $fpA '1.2').id, '-Post', [string](Get-Post $fpB '1.1').id, '-Door', 'Claude'))
+$r = Invoke-Werkmap 'controle' @('-Project', 'TS15-PRO')
+Test-That 'XLS-05 the check fails when two lines of one Document count as the same Post' ($r.code -eq 1 -and $r.out -match 'twee keer' -and $r.out -match 'Afbraak keuken') (Show $r)
+[void](Invoke-Werkmap 'koppel' @('-Tabel', 'posten', '-Rij', [string](Get-Post $fpA '1.2').id, '-Post', [string](Get-Post $fpB '1.2').id, '-Door', 'Claude'))
+$fpG = 'e5' * 32
+[void](Invoke-Werkmap 'document' @('-Project', 'TS15-PRO', '-Vingerafdruk', $fpG))
+# 80,00 + 30,00 = 110,00, but the page says 120,00: a gap of 10,00.
+$schilder = @"
+{ "vingerafdruk": "$fpG",
+  "posten": [ { "pagina": 1, "nummer": "7.1", "tekst": "Schilderwerk", "prijs_cent": 8000, "btw_bp": 600 },
+    { "pagina": 1, "nummer": "7.2", "tekst": "Behang", "prijs_cent": 3000, "btw_bp": 600 } ],
+  "totalen": [ { "pagina": 1, "label": "Totaal", "gedrukt_cent": 12000 } ] }
+"@
+[void](Save-Lezing $schilder @('-TeltNietOp'))
+$r = Invoke-Werkmap 'controle' @('-Project', 'TS15-PRO')
+Test-That 'XLS-05 the check fails when the stored lines of a Document do not add up' ($r.code -eq 1 -and $r.out -match 'telt niet op' -and $r.out -match 'verschil 1000\b' -and $r.out -notmatch 'twee keer') (Show $r)
+[void](Save-Lezing $schilder.Replace('"prijs_cent": 3000', '"prijs_cent": 4000'))
+$r = Invoke-Werkmap 'controle' @('-Project', 'TS15-PRO')
+Test-That 'XLS-05 after a good re-read the check passes again' ($r.code -eq 0 -and $r.out -match 'Geen problemen') (Show $r)
+$r = Invoke-Werkmap 'controle' @('-Project', 'GEEN-PRO')
+Test-That 'XLS-05 the check of an unknown Project is refused' ($r.code -eq 1 -and $r.out -match 'GEEN-PRO') (Show $r)
+
 if ([IO.Directory]::Exists($base)) { [IO.Directory]::Delete($base, $true) }
 "$fail failed"
 if ($fail) { exit 1 }

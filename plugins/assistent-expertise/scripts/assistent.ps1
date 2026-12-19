@@ -380,6 +380,56 @@ INSERT INTO vragen (soort, document_id, correctie_id, gegevens, gesteld_op)
     return $sql.ToString()
 }
 
+# DB-10: pairs of look-alike lines (SQL rows a, b of posten) in Project $projectId that do not count as one Post:
+# both counted, from two Documenten, neither linked on to a Post; the same text (case and outer spaces aside), or the
+# same amount with the same number or one text inside the other.
+function Get-LookAlikeSql([long]$projectId) {
+    return @"
+SELECT a.*, b.id AS b_id FROM posten a JOIN posten b ON b.id > a.id AND b.document_id <> a.document_id
+  JOIN documenten da ON da.id = a.document_id JOIN documenten db ON db.id = b.document_id
+  WHERE da.project_id = $projectId AND db.project_id = $projectId AND a.meegeteld = 1 AND b.meegeteld = 1
+    AND a.post_id IS NULL AND b.post_id IS NULL
+    AND (lower(trim(a.tekst)) = lower(trim(b.tekst))
+      OR (a.prijs_cent = b.prijs_cent AND a.prijs_cent <> 0 AND (a.nummer = b.nummer
+        OR instr(lower(trim(a.tekst)), lower(trim(b.tekst))) > 0 OR instr(lower(trim(b.tekst)), lower(trim(a.tekst))) > 0)))
+"@
+}
+
+# XLS-05: what fails the check before an Excel file, as Dutch lines: a read Document whose stored lines do not add
+# up to its printed totals, and a Post that counts twice (two lines of one Document, or two Vorderingsregels of one
+# Vordering, that count as the same Post; or a line that counts as a Post of its own Document). The add-up uses the
+# read data: it checks the reading against the Document's own totals, so the user's Correcties do not enter it.
+function Get-CheckFailures([long]$projectId) {
+    $failures = @()
+    $docs = (Invoke-Change @"
+SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', d.id, 'naam', coalesce(d.kopie_pad, substr(d.vingerafdruk, 1, 12)),
+  'regels', json((SELECT json_group_array(json_object('pagina', pagina, 'bedrag', prijs_cent, 'btw_bp', btw_bp, 'korting_bp', korting_bp, 'soort', soort))
+    FROM posten WHERE document_id = d.id AND meegeteld = 1)),
+  'vorderingsregels', json((SELECT json_group_array(json_object('pagina', r.pagina, 'bedrag', r.bedrag_cent, 'btw_bp', r.btw_bp))
+    FROM vorderingsregels r JOIN vorderingen v ON v.id = r.vordering_id WHERE v.document_id = d.id)),
+  'totalen', json((SELECT json_group_array(json_object('pagina', pagina, 'label', label, 'gedrukt', gedrukt_cent)) FROM totalen WHERE document_id = d.id))) AS x
+  FROM documenten d WHERE d.project_id = $projectId AND d.leesstaat <> 'niet gelezen' ORDER BY d.id);
+"@).Trim() | ConvertFrom-Json
+    foreach ($doc in @($docs | ForEach-Object { $_ })) {
+        $lines = @($doc.regels | ForEach-Object { New-Line $_.pagina $_.bedrag $_.btw_bp $_.korting_bp ($_.soort -eq 'minwerk') })
+        $lines += @($doc.vorderingsregels | ForEach-Object { New-Line $_.pagina $_.bedrag $_.btw_bp $null $false })
+        foreach ($g in (Get-Gaps $lines @($doc.totalen | ForEach-Object { $_ }))) {
+            $failures += "Document $($doc.id) ($($doc.naam)) telt niet op: $(Format-Gap $g)."
+        }
+    }
+    $failures += @((Invoke-Change @"
+SELECT 'Post ' || p.id || ' (' || trim(coalesce(p.nummer, '') || ' ' || p.tekst) || ') telt twee keer in Document ' || x.document_id || '.'
+  FROM posten x JOIN posten p ON p.id = x.post_id JOIN documenten d ON d.id = x.document_id
+  WHERE d.project_id = $projectId AND x.meegeteld = 1
+  GROUP BY x.document_id, x.post_id HAVING count(*) + max(p.document_id = x.document_id) > 1
+UNION ALL
+SELECT 'Post ' || p.id || ' (' || trim(coalesce(p.nummer, '') || ' ' || p.tekst) || ') telt twee keer in Vordering ' || v.nummer || '.'
+  FROM vorderingsregels r JOIN posten p ON p.id = r.post_id JOIN vorderingen v ON v.id = r.vordering_id
+  WHERE v.project_id = $projectId GROUP BY r.vordering_id, r.post_id HAVING count(*) > 1;
+"@) -split "`r?`n" | Where-Object { $_ })
+    return $failures
+}
+
 # Stores one Document's read data in one transaction, or nothing changes (DB-07, DB-08). A line that the new lezing
 # has again keeps its row; the other earlier lines and the printed totals go, the new ones are stored. Decisions are
 # never removed: what hung on a line that went becomes a question (DB-09).
@@ -943,8 +993,29 @@ COMMIT;
         $parts = $out.Split('|')
         [Console]::Out.WriteLine("Correctie $($parts[0]) opgeslagen: $Tabel rij $row, $Veld van de gebruiker $value (het Document zegt $($parts[1])), $today.")
     }
+    'gelijkend' {
+        # DB-10: look-alike lines of a Project that do not count as one Post, as a JSON list of pairs; Claude links
+        # them (koppel) or puts an unclear pair in the question block.
+        $projectId = Get-ProjectId $Project
+        $line = "json_object('id', {0}.id, 'document', (SELECT vingerafdruk FROM documenten WHERE id = {0}.document_id), 'pagina', {0}.pagina, " +
+            "'nummer', {0}.nummer, 'tekst', {0}.tekst, 'prijs_cent', {0}.prijs_cent)"
+        $json = (Invoke-Change @"
+SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('regels', json_array(json($($line -f 'a')), json($($line -f 'b')))) AS x
+  FROM ($(Get-LookAlikeSql $projectId)) a JOIN posten b ON b.id = a.b_id ORDER BY a.id, b.id);
+"@).Trim()
+        [Console]::Out.WriteLine($json)
+    }
     'controle' {
-        # DB-03: a Vordering's Project equals its Document's Project.
+        # DB-03: a Vordering's Project equals its Document's Project (reported). XLS-05, with -Project: the check
+        # before each Excel file; it fails (exit 1) when stored lines do not add up or a Post counts twice.
+        $failures = @()
+        $filter = ''
+        if ($Project) {
+            $projectId = Get-ProjectId $Project
+            $filter = "AND $projectId IN (v.project_id, d.project_id)"
+            $failures = @(Get-CheckFailures $projectId)
+            $alike = (Invoke-Change "SELECT count(*) FROM ($(Get-LookAlikeSql $projectId));").Trim()
+        }
         $found = @((Invoke-Change @"
 SELECT 'Vordering ' || v.nummer || ' van Project ' || pv.code || ': haar Document (' ||
   coalesce(d.kopie_pad, substr(d.vingerafdruk, 1, 12)) || ') hoort bij Project ' || pd.code || '.'
@@ -952,14 +1023,17 @@ FROM vorderingen v
 JOIN documenten d ON d.id = v.document_id
 JOIN projecten pv ON pv.id = v.project_id
 JOIN projecten pd ON pd.id = d.project_id
-WHERE v.project_id <> d.project_id
+WHERE v.project_id <> d.project_id $filter
 ORDER BY pv.code, v.nummer;
 "@) -split "`r?`n" | Where-Object { $_ })
+        $found = @($failures) + $found
         if ($found.Count -eq 0) { [Console]::Out.WriteLine('Geen problemen gevonden.') }
         else {
             [Console]::Out.WriteLine("$($found.Count) probleem/problemen:")
             foreach ($line in $found) { [Console]::Out.WriteLine($line) }
         }
+        if ($Project -and $alike -ne '0') { [Console]::Out.WriteLine("$alike paar/paren gelijkende regels tellen nog niet als een Post (zie: gelijkend).") }
+        if ($failures.Count -gt 0) { exit 1 }
     }
     'lezing' {
         if ($Vingerafdruk -notmatch '^[0-9A-Fa-f]{64}\z') { Stop-Assistent "Niet gedaan: de vingerafdruk is geen SHA-256. $usage" }
