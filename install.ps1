@@ -3,7 +3,7 @@
 # Windows PowerShell 5.1 compatible; ASCII only. Messages to the user are Dutch.
 param(
     [string]$Werkmap = (Join-Path $env:USERPROFILE 'Claude-Werkmap'),
-    [string]$Catalogus = 'Berndvb/renovatie-assistent',
+    [string]$Catalogus = 'bvb-inc/renovatie-assistent',
     [string]$Bureaublad = [Environment]::GetFolderPath('Desktop'),
     [string]$IcoonNaam = 'Renovatie-assistent'
 )

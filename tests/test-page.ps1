@@ -15,6 +15,10 @@ $pin = [regex]::Match($request, 'renovatie-assistent/([0-9a-f]{40})/install\.ps1
 $print = [regex]::Match($request, '\b[0-9A-F]{64}\b')
 Test-That 'request pins install.ps1 by commit' $pin.Success
 Test-That 'request names a fingerprint' $print.Success
+# The catalogue lives under the organization, not a personal account (Q13, 19 Dec).
+Test-That 'request downloads from the organization' ($request -match 'githubusercontent\.com/bvb-inc/renovatie-assistent/')
+$install = [IO.File]::ReadAllText((Join-Path $repo 'install.ps1'))
+Test-That 'install adds the organization catalogue' ($install -match "\`$Catalogus = 'bvb-inc/renovatie-assistent'")
 if ($pin.Success -and $print.Success) {
     $psi = New-Object Diagnostics.ProcessStartInfo 'git', ('-C "' + $repo + '" cat-file blob ' + $pin.Groups[1].Value + ':install.ps1')
     $psi.RedirectStandardOutput = $true; $psi.UseShellExecute = $false
