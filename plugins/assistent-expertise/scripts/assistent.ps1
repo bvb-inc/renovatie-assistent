@@ -34,7 +34,13 @@ param(
     [string]$Door,
     [string]$Vraag,
     [string]$Antwoord,
-    [string]$Keuze
+    [string]$Keuze,
+    [string]$Pagina,
+    [string]$WatErStaat,
+    [string]$Juist,
+    [string]$Bedrag,
+    [string]$Waarom,
+    [string]$Afhandeling
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
@@ -701,6 +707,50 @@ SELECT json_object('project', pr.code, 'documenten', json((SELECT json_group_arr
     FROM vorderingen v JOIN projecten vp ON vp.id = v.project_id WHERE v.document_id = d.id))) ORDER BY d.id)
   FROM documenten d WHERE d.project_id = pr.id)))
 FROM projecten pr WHERE pr.id = $projectId;
+"@).Trim()
+        [Console]::Out.WriteLine($json)
+    }
+    'fout' {
+        # DB-09: a Fout in a Document. The same Fout found again (same Document, page and what it says) updates the
+        # old one, so its Afhandeling stays.
+        if ($Vingerafdruk -notmatch '^[0-9A-Fa-f]{64}\z') { Stop-Assistent "Niet gedaan: de vingerafdruk is geen SHA-256. $usage" }
+        if (-not $WatErStaat -or -not $WatErStaat.Trim()) { Stop-Assistent "Niet gedaan: geef met -WatErStaat wat het Document zegt. $usage" }
+        if (-not $Waarom -or -not $Waarom.Trim()) { Stop-Assistent "Niet gedaan: geef met -Waarom waarom het een Fout is. $usage" }
+        $page = if ($Pagina) { [string](ConvertTo-Whole $Pagina 'Pagina') } else { 'NULL' }
+        $amount = if ($Bedrag) { [string](ConvertTo-Whole $Bedrag 'Bedrag (in hele cent)') } else { 'NULL' }
+        $doc = (Invoke-Change ("SELECT id FROM documenten WHERE vingerafdruk = " + (ConvertTo-SqlText $Vingerafdruk.ToLowerInvariant()) + ";")).Trim()
+        if (-not $doc) { Stop-Assistent "Niet gedaan: er is geen Document met vingerafdruk $Vingerafdruk." }
+        $same = "document_id = $doc AND pagina IS $page AND wat_er_staat = $(ConvertTo-SqlText $WatErStaat)"
+        $set = "juiste_waarde = $(ConvertTo-SqlText $(if ($Juist) { $Juist })), bedrag_cent = $amount, waarom = $(ConvertTo-SqlText $Waarom)"
+        $out = (Invoke-Change @"
+BEGIN IMMEDIATE;
+SELECT CASE WHEN EXISTS (SELECT 1 FROM fouten WHERE $same) THEN 'weer' ELSE 'nieuw' END;
+UPDATE fouten SET $set WHERE id = (SELECT min(id) FROM fouten WHERE $same);
+INSERT INTO fouten (document_id, pagina, wat_er_staat, juiste_waarde, bedrag_cent, waarom)
+  SELECT $doc, $page, $(ConvertTo-SqlText $WatErStaat), $(ConvertTo-SqlText $(if ($Juist) { $Juist })), $amount, $(ConvertTo-SqlText $Waarom)
+  WHERE NOT EXISTS (SELECT 1 FROM fouten WHERE $same);
+SELECT min(id) FROM fouten WHERE $same;
+COMMIT;
+"@).Trim() -split "`r?`n"
+        if ($out[0] -eq 'weer') { [Console]::Out.WriteLine("Fout $($out[1]) bestond al en is bijgewerkt; haar Afhandeling blijft.") }
+        else { [Console]::Out.WriteLine("Fout $($out[1]) opgeslagen.") }
+    }
+    'afhandeling' {
+        # What the user decided about a Fout (a decision: no re-read removes it).
+        $foutId = ConvertTo-Whole $Fout 'Fout'
+        if (-not $Afhandeling -or -not $Afhandeling.Trim()) { Stop-Assistent "Niet gedaan: geef met -Afhandeling wat de gebruiker besliste. $usage" }
+        $changed = (Invoke-Change "UPDATE fouten SET afhandeling = $(ConvertTo-SqlText $Afhandeling) WHERE id = $foutId; SELECT changes();").Trim()
+        if ($changed -ne '1') { Stop-Assistent "Niet gedaan: er is geen Fout $foutId." }
+        [Console]::Out.WriteLine("Afhandeling van Fout $($foutId): $Afhandeling")
+    }
+    'fouten' {
+        # The Fouten of a Project as a JSON list, with the user's Afhandeling and the Correctie that settled each.
+        $projectId = Get-ProjectId $Project
+        $json = (Invoke-Change @"
+SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', f.id, 'document', d.vingerafdruk, 'kopie', d.kopie_pad,
+  'pagina', f.pagina, 'wat_er_staat', f.wat_er_staat, 'juiste_waarde', f.juiste_waarde, 'bedrag_cent', f.bedrag_cent, 'waarom', f.waarom,
+  'afhandeling', f.afhandeling, 'correctie_id', (SELECT min(c.id) FROM correcties c WHERE c.fout_id = f.id)) AS x
+  FROM fouten f JOIN documenten d ON d.id = f.document_id WHERE d.project_id = $projectId ORDER BY f.id);
 "@).Trim()
         [Console]::Out.WriteLine($json)
     }

@@ -167,6 +167,37 @@ Test-That 'DB-09 the answer links the Correctie to the line the user names' ($r.
 $list = ConvertFrom-JsonList (Invoke-Werkmap 'vragen' @('-Project', 'TS15-PRO')).out
 Test-That 'DB-09 an answered question is no longer listed' ($list.Count -eq 2 -and -not ($list | Where-Object { $_.soort -eq 'correctie' })) ($list | ConvertTo-Json -Compress -Depth 6)
 
+# ---- DB-09: a Fout found again updates the old Fout, so its Afhandeling stays
+function Get-Fouten { return ConvertFrom-JsonList (Invoke-Werkmap 'fouten' @('-Project', 'TS15-PRO')).out }
+function Add-Fout([string]$staat, [string]$waarom) {
+    return Invoke-Werkmap 'fout' @('-Vingerafdruk', $fpA, '-Pagina', '2', '-WatErStaat', $staat, '-Juist', '180,00', '-Bedrag', '2000', '-Waarom', $waarom)
+}
+$r = Add-Fout 'Tegels 200,00 met 10% korting' 'korting niet afgetrokken'
+$f1 = @(Get-Fouten)
+Test-That 'DB-09 a Fout is stored' ($r.code -eq 0 -and $f1.Count -eq 1 -and $f1[0].wat_er_staat -eq 'Tegels 200,00 met 10% korting' -and $null -eq $f1[0].afhandeling) ((Show $r) + ($f1 | ConvertTo-Json -Compress))
+$r = Invoke-Werkmap 'afhandeling' @('-Fout', [string]$f1[0].id, '-Afhandeling', "besproken, ok caf$e")
+Test-That 'DB-09 the user Afhandeling is stored' ($r.code -eq 0 -and @(Get-Fouten)[0].afhandeling -ceq "besproken, ok caf$e") (Show $r)
+[void](Save-Lezing $changed)
+$r = Add-Fout 'Tegels 200,00 met 10% korting' 'korting niet afgetrokken (opnieuw gevonden)'
+$f2 = @(Get-Fouten)
+Test-That 'DB-09 a Fout found again after a re-read keeps its row and Afhandeling' ($r.code -eq 0 -and $f2.Count -eq 1 -and $f2[0].id -eq $f1[0].id -and $f2[0].afhandeling -ceq "besproken, ok caf$e" -and $f2[0].waarom -eq 'korting niet afgetrokken (opnieuw gevonden)') ((Show $r) + ($f2 | ConvertTo-Json -Compress))
+
+# ---- DB-06: a Correctie on a value with an open Fout settles that Fout; it makes no new Fout
+$r = Invoke-Werkmap 'fout' @('-Vingerafdruk', $fpA, '-Pagina', '3', '-WatErStaat', 'Geen plint -30,00', '-Juist', '-25,00', '-Bedrag', '500', '-Waarom', 'minwerk te hoog')
+$open = @(Get-Fouten | Where-Object { $_.pagina -eq 3 })[0]
+$plint = Get-Post $fpA '3.1'
+$r = Invoke-Werkmap 'correctie' @('-Tabel', 'posten', '-Rij', [string]$plint.id, '-Veld', 'prijs_cent', '-Waarde', '2500', '-Reden', 'zo afgesproken', '-Fout', [string]$open.id)
+$fs = @(Get-Fouten)
+$settled = @($fs | Where-Object { $_.id -eq $open.id })[0]
+$pc = @((Get-Post $fpA '3.1').correcties)[0]
+Test-That 'DB-06 the open Fout gets the Afhandeling gecorrigeerd and the link to the Correctie' ($r.code -eq 0 -and $settled.afhandeling -eq 'gecorrigeerd' -and $settled.correctie_id -eq $pc.id -and $pc.fout_id -eq $open.id) ((Show $r) + ($fs | ConvertTo-Json -Compress))
+Test-That 'DB-06 no new Fout is made' ($fs.Count -eq 2) ($fs | ConvertTo-Json -Compress)
+Test-That 'DB-06 a Correctie without a Fout stands alone' ($null -eq @((Get-Post $fpA '1.2').correcties)[0].fout_id -and @($fs | Where-Object { $_.correctie_id -eq $c[0].id }).Count -eq 0) ''
+$r = Invoke-Werkmap 'correctie' @('-Tabel', 'posten', '-Rij', [string](Get-Post $fpA '2.1').id, '-Veld', 'korting_bp', '-Waarde', '1000', '-Reden', 'bevestigd', '-Fout', [string]$f1[0].id)
+Test-That 'DB-06 a Fout with an Afhandeling keeps it' ($r.code -eq 0 -and @(Get-Fouten | Where-Object { $_.id -eq $f1[0].id })[0].afhandeling -ceq "besproken, ok caf$e") (Show $r)
+$r = Invoke-Werkmap 'correctie' @('-Tabel', 'posten', '-Rij', [string]$s1.id, '-Veld', 'prijs_cent', '-Waarde', '1', '-Reden', 'x', '-Fout', [string]$open.id)
+Test-That 'DB-06 a Fout of another Document is refused' ($r.code -eq 1 -and @((Get-Post $fpS 'S.1').correcties).Count -eq 0) (Show $r)
+
 if ([IO.Directory]::Exists($base)) { [IO.Directory]::Delete($base, $true) }
 "$fail failed"
 if ($fail) { exit 1 }
