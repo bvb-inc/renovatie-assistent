@@ -1,0 +1,9 @@
+{
+  "version": "3.55.0",
+  "url": "https://sqlite.org/2026/sqlite-tools-win-x64-3550000.zip",
+  "zip_sha3_256": "44f171f4e6a60b71f07863c30047862cf0a0d0dc980e9db2c11bb14ed447d890",
+  "zip_sha256": "dc37d68b0009281e489531dbd76b078161e5d002a08056ec4f79e6e31542ebfe",
+  "exe": "sqlite3.exe",
+  "exe_sha256": "12fcfacba589ec810d824688074c7b5065e0f117378fc5a50a3816a9dc158b18",
+  "checked": "2026-12-19: zip_sha3_256 equals the SHA3-256 that https://sqlite.org/download.html lists for this zip; exe_sha256 computed from sqlite3.exe in that zip"
+}
