@@ -26,6 +26,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
+# The input of sqlite3 takes the console's input encoding; on a UTF-8 console (code page 65001) .NET would write a
+# byte order mark first, and sqlite3 refuses that line. The same code page without the mark changes nothing else.
+try { if ([Console]::InputEncoding.GetPreamble().Length -gt 0) { [Console]::InputEncoding = New-Object Text.UTF8Encoding $false } } catch { }
 $usage = "Gebruik: assistent.ps1 <opdracht> -Werkmap '<werkmap>' ...; opdrachten: aanmaken; " +
     "klant -Naam; project -Klant <nummer> -Naam -Code [-Adres] [-Aandeel <honderdsten %> -Telt <wat telt mee>]; " +
     "projectgegevens -Code; coordinatiefee -Code -Aandeel <honderdsten %> -Telt <wat telt mee>; " +

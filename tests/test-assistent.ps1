@@ -264,6 +264,23 @@ Test-That 'a verb without a database says how to make one and makes none' ($r.co
 $r = Invoke-Assistent @('aanmaken', '-Werkmap', (Join-Path $base 'bestaat-niet'))
 Test-That 'a work folder that does not exist does nothing' ($r.code -eq 1 -and -not [IO.Directory]::Exists((Join-Path $base 'bestaat-niet')))
 
+# A UTF-8 console (code page 65001, as in Claude's PowerShell tool) makes .NET write a byte order mark first on the
+# input of sqlite3; the script must work there too.
+Reset-Werkmap
+$before = [Console]::InputEncoding
+$consoleSet = $false; $r = @{ code = -1; out = '' }; $r2 = @{ code = -1; out = '' }
+try {
+    [Console]::InputEncoding = [Text.Encoding]::UTF8
+    $consoleSet = [Console]::InputEncoding.CodePage -eq 65001 -and [Console]::InputEncoding.GetPreamble().Length -gt 0
+    if ($consoleSet) {
+        $r = Invoke-Werkmap 'aanmaken'
+        $r2 = Invoke-Werkmap 'klant' @('-Naam', "Caf$e")
+    }
+} catch { $consoleSet = $false }
+finally { try { [Console]::InputEncoding = $before } catch { } }
+Test-That 'the test could set a UTF-8 console' $consoleSet
+Test-That 'the script works on a UTF-8 console' ($consoleSet -and $r.code -eq 0 -and $r2.code -eq 0) "code=$($r.code) out=$($r.out) / $($r2.out)"
+
 if ([IO.Directory]::Exists($base)) { [IO.Directory]::Delete($base, $true) }
 "$fail failed"
 if ($fail) { exit 1 }
