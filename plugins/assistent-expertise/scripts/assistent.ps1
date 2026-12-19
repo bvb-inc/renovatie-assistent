@@ -52,8 +52,12 @@ $usage = "Gebruik: assistent.ps1 <opdracht> -Werkmap '<werkmap>' ...; opdrachten
     "klant -Naam; project -Klant <nummer> -Naam -Code [-Adres] [-Aandeel <honderdsten %> -Telt <wat telt mee>]; " +
     "projectgegevens -Code; coordinatiefee -Code -Aandeel <honderdsten %> -Telt <wat telt mee>; " +
     "document -Project <code> -Vingerafdruk [-Origineel] [-Kopie] [-Datum jjjj-mm-dd]; " +
-    "opslaan -Bestand <lezing.json>; lezing -Vingerafdruk; " +
-    "fase -Project <code> -Nummer <vordering> -Fase verstuurd|goedgekeurd|gefactureerd; controle."
+    "opslaan -Bestand <lezing.json> [-TeltNietOp]; lezing -Vingerafdruk; waarden -Project; " +
+    "fase -Project <code> -Nummer <vordering> -Fase verstuurd|goedgekeurd|gefactureerd; " +
+    "correctie -Tabel posten|vorderingsregels -Rij -Veld -Waarde -Reden [-Fout]; koppel -Tabel -Rij -Post -Door Claude|gebruiker; " +
+    "vervangen -Vingerafdruk <oud> -Nieuw <nieuw>; fout -Vingerafdruk [-Pagina] -WatErStaat [-Juist] [-Bedrag] -Waarom; " +
+    "afhandeling -Fout -Afhandeling; fouten -Project; vragen [-Project]; beantwoord -Vraag -Antwoord [-Rij | -Keuze eigen|document]; " +
+    "gelijkend -Project; controle [-Project]."
 
 function Stop-Assistent([string]$message) {
     [Console]::Out.WriteLine($message)

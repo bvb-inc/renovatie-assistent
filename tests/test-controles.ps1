@@ -142,6 +142,10 @@ $r2 = Invoke-Werkmap 'koppel' @('-Tabel', 'vorderingsregels', '-Rij', [string]$r
 Test-That 'DB-10 a line and a Vorderingsregel are linked to one Post' ($r1.code -eq 0 -and $r2.code -eq 0 -and (Get-Post $fpS 'S.1').post_id -eq $afbraak.id -and (Get-Regel).post_id -eq $afbraak.id -and (Get-Regel).gekoppeld_door -eq 'gebruiker') ((Show $r1) + (Show $r2))
 foreach ($l in @($order, $samen, $vord)) { [void](Save-Lezing $l) }
 Test-That 'DB-09 link answers survive a re-read of both sides' ((Get-Post $fpS 'S.1').post_id -eq $afbraak.id -and (Get-Post $fpA '1.1').id -eq $afbraak.id -and (Get-Regel).post_id -eq $afbraak.id -and (Get-Regel).id -eq $regel.id -and (Get-Regel).gekoppeld_door -eq 'gebruiker') ((Get-Regel) | ConvertTo-Json -Compress -Depth 5)
+$r = Invoke-Werkmap 'correctie' @('-Tabel', 'vorderingsregels', '-Rij', [string]$regel.id, '-Veld', 'aandeel_bp', '-Waarde', '4000', '-Reden', 'pas 40% klaar')
+Test-That 'DB-04 a Correctie on a Vorderingsregel wins in waarden' ($r.code -eq 0 -and (Get-Regel).aandeel_bp -eq 4000 -and @((Get-Regel).correcties)[0].documentwaarde -eq 5000) ((Show $r) + ((Get-Regel) | ConvertTo-Json -Compress -Depth 5))
+[void](Save-Lezing $vord)
+Test-That 'DB-09 a re-read of the Vordering keeps the Correctie on its line' ((Get-Regel).aandeel_bp -eq 4000 -and (Get-Regel).id -eq $regel.id) ((Get-Regel) | ConvertTo-Json -Compress -Depth 5)
 $r = Invoke-Werkmap 'koppel' @('-Tabel', 'posten', '-Rij', [string]$afbraak.id, '-Post', [string]$s1.id, '-Door', 'gebruiker')
 Test-That 'DB-10 a Post that other lines count as cannot be linked on' ($r.code -eq 1 -and $r.out -match 'Niet gedaan') (Show $r)
 
