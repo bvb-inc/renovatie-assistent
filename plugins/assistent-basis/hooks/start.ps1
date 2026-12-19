@@ -4,7 +4,20 @@
 $ErrorActionPreference = 'Stop'
 try {
     [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
-    $null = [Console]::In.ReadToEnd()
+    $stdin = New-Object IO.StreamReader ([Console]::OpenStandardInput()), (New-Object Text.UTF8Encoding $false)
+    $text = $stdin.ReadToEnd()
+    # GRD-13: a mark for this session in the work folder's .claude folder tells the reserve guard that the package's
+    # hooks run in this session. It is written here, before any tool call, because the reserve guard and the package
+    # guard run side by side on each call. Only a plain session id; only in a folder that already has .claude.
+    try {
+        $session = ($text | ConvertFrom-Json).session_id
+        $claudeDir = [string]$env:CLAUDE_PROJECT_DIR + '\.claude'
+        if ($env:CLAUDE_PROJECT_DIR -and $session -is [string] -and $session -cmatch '^[A-Za-z0-9_-]{1,128}$' -and
+            (Test-Path -LiteralPath $claudeDir -PathType Container)) {
+            $marks = New-Item -ItemType Directory -Force -Path (Join-Path $claudeDir 'bewaking-sessies')
+            [IO.File]::WriteAllText((Join-Path $marks.FullName $session), '')
+        }
+    } catch { [Console]::Error.WriteLine("start: no session mark: $($_.Exception.Message)") }
     $root = Split-Path -Parent $PSScriptRoot
     $rules = [IO.File]::ReadAllText((Join-Path $root 'regels.md'), [Text.Encoding]::UTF8)
     [Console]::Out.Write($rules.Replace('{PLUGIN}', $root))

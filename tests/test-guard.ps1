@@ -346,6 +346,11 @@ $cases = @(
     @{ n='file tool: new file outside';  t='Write'; i=@{ file_path="$buiten\nieuw.txt"; content='x' }; want='ask' }
     @{ n='file tool: start-up folder';   t='Write'; i=@{ file_path='C:\Users\x\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\a.bat'; content='x' }; want='ask' }
     @{ n='file tool: own settings';      t='Write'; i=@{ file_path="$werk\.claude\settings.local.json"; content='{}' }; want='ask' }
+    # GRD-13: Claude can never plant a session mark or change the reserve guard without a question.
+    @{ n='file tool: a session mark (GRD-13)'; t='Write'; i=@{ file_path="$werk\.claude\bewaking-sessies\s1"; content='' }; want='ask' }
+    @{ n='file tool: edit the reserve guard (GRD-13)'; t='Edit'; i=@{ file_path="$werk\.claude\reservebewaking.ps1"; old_string='a'; new_string='b' }; want='ask' }
+    @{ n='PowerShell: new session mark (GRD-13)'; t='PowerShell'; i=@{ command="New-Item -ItemType File -Path '$werk\.claude\bewaking-sessies\s1'" }; want='ask' }
+    @{ n='PowerShell: write a mark with .NET (GRD-13)'; t='PowerShell'; i=@{ command="[IO.File]::WriteAllText('$werk\.claude\bewaking-sessies\s1', '')" }; want='ask' }
     @{ n='file tool: nested CLAUDE.md';  t='Write'; i=@{ file_path="$werk\sub\CLAUDE.md"; content='x' }; want='ask' }
     @{ n='file tool: .mcp.json';         t='Write'; i=@{ file_path="$werk\.mcp.json"; content='{}' }; want='ask' }
     @{ n='file tool: CLAUDE.local.md';   t='Write'; i=@{ file_path="$werk\CLAUDE.local.md"; content='x' }; want='ask' }

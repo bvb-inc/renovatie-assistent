@@ -18,6 +18,19 @@ function Save-Settings($object, [string]$path) {
     if (@($object.PSObject.Properties).Count -eq 0) { Remove-Item -LiteralPath $path }
     else { [IO.File]::WriteAllText($path, ($object | ConvertTo-Json -Depth 20), (New-Object Text.UTF8Encoding $false)) }
 }
+# True when a path is this work folder's reserve guard copy: the same text, or a test file made in this .claude folder
+# shows up next to it (a link or a short 8.3 name).
+function Test-OurReserve([string]$path) {
+    if ($path -notlike '*\.claude\reservebewaking.ps1') { return $false }
+    $mine = [IO.Path]::GetFullPath((Join-Path $Werkmap '.claude\reservebewaking.ps1'))
+    if ([string]::Equals([IO.Path]::GetFullPath($path), $mine, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    $name = 'ra-proef-' + [Guid]::NewGuid().ToString('N')
+    $probe = Join-Path (Split-Path -Parent $mine) $name
+    try {
+        [IO.File]::WriteAllText($probe, '')
+        return [IO.File]::Exists((Join-Path (Split-Path -Parent $path) $name))
+    } catch { return $false } finally { if ([IO.File]::Exists($probe)) { [IO.File]::Delete($probe) } }
+}
 # First the install's allow rules go, before the package and its guard: if a later step fails, PowerShell and edits
 # are never allowed without the guard (Q4 review). Rules the user added himself (also "don't ask again") stay.
 $localPath = Join-Path $Werkmap '.claude\settings.local.json'
@@ -28,16 +41,27 @@ if (Test-Path -LiteralPath $localPath) {
         if ($allow.Count) { $local.permissions.allow = $allow } else { $local.permissions.PSObject.Properties.Remove('allow') }
         if (@($local.permissions.PSObject.Properties).Count -eq 0) { $local.PSObject.Properties.Remove('permissions') }
     }
-    # The reserve guard (GRD-13) goes in the same write: with the allow rules gone, nothing needs it any more.
-    if ($local.hooks) {
-        $pre = @($local.hooks.PreToolUse | Where-Object { $_ -and -not (@($_.hooks) | Where-Object { @($_.args) -like '*\.claude\reservebewaking.ps1' }) })
+    # The reserve guard (GRD-13) goes in the same write: with the allow rules gone, nothing needs it any more. Only our
+    # own hook object goes: its path is this work folder's copy (also when written through a link or a short name).
+    # The user's hooks stay, also in the same group, and so does another work folder's entry.
+    if ($local.hooks -and $local.hooks.PreToolUse) {
+        $pre = @()
+        foreach ($group in @($local.hooks.PreToolUse | Where-Object { $_ })) {
+            $all = @($group.hooks)
+            $rest = @($all | Where-Object { -not (@($_.args) | Where-Object { Test-OurReserve ([string]$_) }) })
+            if ($rest.Count -eq $all.Count) { $pre += $group; continue }
+            if ($rest.Count) { $group.hooks = $rest; $pre += $group }
+        }
         if ($pre.Count) { $local.hooks.PreToolUse = $pre } else { $local.hooks.PSObject.Properties.Remove('PreToolUse') }
         if (@($local.hooks.PSObject.Properties).Count -eq 0) { $local.PSObject.Properties.Remove('hooks') }
     }
     Save-Settings $local $localPath
 }
+# Then the copy and the start hook's session marks.
 $reserve = Join-Path $Werkmap '.claude\reservebewaking.ps1'
 if (Test-Path -LiteralPath $reserve) { Remove-Item -LiteralPath $reserve }
+$marks = Join-Path $Werkmap '.claude\bewaking-sessies'
+if (Test-Path -LiteralPath $marks) { Remove-Item -LiteralPath $marks -Recurse }
 
 # Right after the install the app still has the old PATH: then use the official install folder.
 $claude = (Get-Command claude -ErrorAction SilentlyContinue).Source

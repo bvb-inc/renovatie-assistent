@@ -27,16 +27,34 @@ $reserveCopy = Join-Path $werkmap '.claude\reservebewaking.ps1'
 function Get-ReserveEntries($local) {
     return @(@($local.hooks.PreToolUse) | Where-Object { $_ -and (@($_.hooks) | Where-Object { @($_.args) -contains $reserveCopy }) })
 }
-# Starts the hook exactly as the local settings file registers it, with a PowerShell call on stdin.
-function Invoke-Registered($entry) {
-    if (-not $entry) { return 'not registered' }
-    $h = @($entry.hooks)[0]
-    $psi = New-Object Diagnostics.ProcessStartInfo $h.command, ((@($h.args) | ForEach-Object { '"' + $_ + '"' }) -join ' ')
+# Our hook objects, wherever they sit in the PreToolUse groups.
+function Get-ReserveHooks($local) {
+    return @(@($local.hooks.PreToolUse) | ForEach-Object { @($_.hooks) } | Where-Object { $_ -and @($_.args) -contains $reserveCopy })
+}
+function Invoke-Hook([string]$command, [string[]]$arguments, [string]$json) {
+    $psi = New-Object Diagnostics.ProcessStartInfo $command, ((@($arguments) | ForEach-Object { '"' + $_ + '"' }) -join ' ')
     $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     $psi.EnvironmentVariables['CLAUDE_PROJECT_DIR'] = $werkmap
     $p = [Diagnostics.Process]::Start($psi)
-    $p.StandardInput.Write('{"hook_event_name":"PreToolUse","tool_name":"PowerShell","tool_input":{"command":"Get-Date"}}'); $p.StandardInput.Close()
+    $p.StandardInput.Write($json); $p.StandardInput.Close()
     $out = $p.StandardOutput.ReadToEnd(); $p.WaitForExit()
+    return $out
+}
+# A session as Claude Code runs it: the installed package's start hook first (it marks the session), then the hook
+# exactly as the local settings file registers it, with a PowerShell call on stdin. -NoStart: the package's hooks
+# never ran in this session (switched on during the session, or not loaded).
+$sessionCount = 0
+function Invoke-Registered($entry, [switch]$NoStart) {
+    if (-not $entry) { return 'not registered' }
+    $script:sessionCount++
+    $session = 'proef-' + $script:sessionCount
+    if (-not $NoStart) {
+        $installed = [IO.File]::ReadAllText((Join-Path $config 'plugins\installed_plugins.json')) | ConvertFrom-Json
+        $start = Join-Path @($installed.plugins.'assistent-basis@renovatie-assistent')[0].installPath 'hooks\start.ps1'
+        $null = Invoke-Hook 'powershell' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $start) ('{"hook_event_name":"SessionStart","source":"startup","session_id":"' + $session + '"}')
+    }
+    $h = @(@($entry.hooks) | Where-Object { @($_.args) -contains $reserveCopy })[0]
+    $out = Invoke-Hook $h.command @($h.args) ('{"session_id":"' + $session + '","hook_event_name":"PreToolUse","tool_name":"PowerShell","tool_input":{"command":"Get-Date"}}')
     if (-not $out.Trim()) { return 'silent' }
     return ($out | ConvertFrom-Json).hookSpecificOutput.permissionDecision
 }
@@ -67,6 +85,7 @@ try {
     Test-That 'the user''s own hook stays' ((@($l.hooks.PostToolUse) | ConvertTo-Json -Compress -Depth 5) -match 'eigen\.cmd' -and
         @($l.hooks.PSObject.Properties).Count -eq 2)
     Test-That 'GRD-13: package on: the registered reserve guard says nothing' ((Invoke-Registered $reserve[0]) -eq 'silent')
+    Test-That 'GRD-13: package on, but its hooks never ran in this session: asks' ((Invoke-Registered $reserve[0] -NoStart) -eq 'ask')
     Push-Location -LiteralPath $werkmap
     try { & claude plugin disable 'assistent-basis@renovatie-assistent' --scope project 2>&1 | Out-Null } finally { Pop-Location }
     Test-That 'GRD-13: package switched off: the registered reserve guard asks' ((Invoke-Registered $reserve[0]) -eq 'ask')
@@ -81,14 +100,28 @@ try {
     Add-Content -LiteralPath $memory -Value '- 16-12-2026: test-afspraak' -Encoding UTF8
     $memoryPrint = (Get-FileHash -LiteralPath $memory).Hash
     [IO.File]::WriteAllText($reserveCopy, '# changed')
+    # Before the second run: the package is also switched off in the local file (that one wins over the project file);
+    # the user put a hook of his own into our group; another work folder's reserve entry sits in the file too.
+    $l = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
+    $l | Add-Member -NotePropertyName enabledPlugins -NotePropertyValue ([pscustomobject]@{ 'assistent-basis@renovatie-assistent' = $false; 'ander@elders' = $true }) -Force
+    $group = @($l.hooks.PreToolUse)[0]
+    $group.hooks = @(@($group.hooks) + [pscustomobject]@{ type = 'command'; command = 'mijn-check.cmd' })
+    $otherCopy = Join-Path $root 'home\Andere\.claude\reservebewaking.ps1'
+    $l.hooks.PreToolUse = @(@($l.hooks.PreToolUse) + [pscustomobject]@{ matcher = 'PowerShell'; hooks = @([pscustomobject]@{ type = 'command'; command = 'powershell'; args = @('-File', $otherCopy) }) })
+    [IO.File]::WriteAllText($localPath, ($l | ConvertTo-Json -Depth 20))
     $r = Invoke-Script (Join-Path $repo 'install.ps1') $installArgs
     Test-That 'second run repairs' ($r.code -eq 0 -and $r.out -match 'Klaar')
     Test-That 'second run keeps CLAUDE.md' ((Get-FileHash -LiteralPath $memory).Hash -eq $memoryPrint)
     $l = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
     Test-That 'second run adds no rule twice' ((@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date),PowerShell,Edit(./**)')
     $reserve = @(Get-ReserveEntries $l)
-    Test-That 'INS-05: second run registers the reserve guard once, keeps the user''s hook' ($reserve.Count -eq 1 -and
-        @($l.hooks.PreToolUse).Count -eq 1 -and ((@($l.hooks.PostToolUse) | ConvertTo-Json -Compress -Depth 5) -match 'eigen\.cmd'))
+    $pre = @($l.hooks.PreToolUse) | ConvertTo-Json -Compress -Depth 10
+    Test-That 'INS-05: second run registers the reserve guard once' (@(Get-ReserveHooks $l).Count -eq 1)
+    Test-That 'INS-05: second run keeps the user''s hooks, also the one in our group' (
+        ((@($l.hooks.PostToolUse) | ConvertTo-Json -Compress -Depth 5) -match 'eigen\.cmd') -and $pre -match 'mijn-check\.cmd')
+    Test-That 'INS-05: second run keeps another work folder''s entry' ($pre.Contains(($otherCopy | ConvertTo-Json)))
+    Test-That 'INS-05: second run removes the local switch-off, keeps other switches' (-not ($l.enabledPlugins.PSObject.Properties.Name -ccontains 'assistent-basis@renovatie-assistent') -and
+        $l.enabledPlugins.'ander@elders' -eq $true)
     Test-That 'INS-05: second run repairs the reserve guard copy' ((Get-FileHash -LiteralPath $reserveCopy).Hash -eq (Get-FileHash -LiteralPath $reserveSource).Hash)
     $s = [IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json
     Test-That 'INS-05: second run switches the package on again' ($s.enabledPlugins.'assistent-basis@renovatie-assistent' -eq $true -and
@@ -121,9 +154,12 @@ try {
     $l = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
     Test-That 'undo keeps only the user''s own rules' ((@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date)' -and
         (@($l.permissions.deny) -join ',') -eq 'Read(./geheim.txt)')
-    Test-That 'UND-03: undo removes the reserve guard and its copy, keeps the user''s hook' (@(Get-ReserveEntries $l).Count -eq 0 -and
-        -not $l.hooks.PreToolUse -and ((@($l.hooks.PostToolUse) | ConvertTo-Json -Compress -Depth 5) -match 'eigen\.cmd') -and
-        -not (Test-Path -LiteralPath $reserveCopy))
+    $pre = @($l.hooks.PreToolUse) | ConvertTo-Json -Compress -Depth 10
+    Test-That 'UND-03: undo removes the reserve guard, its copy and the session marks' ((Get-ReserveHooks $l).Count -eq 0 -and
+        -not (Test-Path -LiteralPath $reserveCopy) -and -not (Test-Path -LiteralPath (Join-Path $werkmap '.claude\bewaking-sessies')))
+    Test-That 'UND-03: undo keeps the user''s hooks, also in our group, and another folder''s entry' (
+        ((@($l.hooks.PostToolUse) | ConvertTo-Json -Compress -Depth 5) -match 'eigen\.cmd') -and $pre -match 'mijn-check\.cmd' -and
+        $pre.Contains(($otherCopy | ConvertTo-Json)) -and $l.enabledPlugins.'ander@elders' -eq $true)
     Test-That 'undo removes the icon' (-not (Test-Path $icon))
     Test-That 'undo keeps CLAUDE.md' ((Get-FileHash -LiteralPath $memory).Hash -eq $memoryPrint)
     $installed = [IO.File]::ReadAllText((Join-Path $config 'plugins\installed_plugins.json'))
@@ -148,6 +184,47 @@ try {
     $r = Invoke-Script $undo @('-Werkmap', $off, '-Bureaublad', $desk)
     Test-That 'undo of a switched-off package removes the allow rules' (-not (Test-Path (Join-Path $off '.claude\settings.local.json')) -and
         -not ($r.out -match 'Geen werkmap'))
+
+    # GRD-13 with a stand-in claude command (first on the PATH), to steer what the package install leaves behind.
+    # It writes the project settings like "plugin install" does, and installed_plugins.json with the folder name that
+    # STUB_PROJECT gives (the real folder, as Claude Code saw it), or none at all with STUB_NONE.
+    $stub = Join-Path $root 'stub'; $stubConfig = Join-Path $root 'stubconfig'
+    New-Item -ItemType Directory -Force -Path $stub, $stubConfig | Out-Null
+    [IO.File]::WriteAllText((Join-Path $stub 'claude.cmd'), "@powershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0stub.ps1`" %*`r`n")
+    $stubScript = @'
+if ($args[1] -ne 'install') { exit 0 }
+$plugin = 'assistent-basis@renovatie-assistent'
+New-Item -ItemType Directory -Force -Path '.claude' | Out-Null
+$s = @{ extraKnownMarketplaces = @{ 'renovatie-assistent' = @{ source = @{ source = 'directory'; path = 'x' } } }; enabledPlugins = @{ $plugin = $true } }
+[IO.File]::WriteAllText((Join-Path (Get-Location).Path '.claude\settings.json'), ($s | ConvertTo-Json -Depth 10))
+if ($env:STUB_NONE) { exit 0 }
+New-Item -ItemType Directory -Force -Path (Join-Path $env:CLAUDE_CONFIG_DIR 'plugins') | Out-Null
+$i = @{ version = 2; plugins = @{ $plugin = @(@{ scope = 'project'; installPath = $env:STUB_PLUGIN; projectPath = $env:STUB_PROJECT }) } }
+[IO.File]::WriteAllText((Join-Path $env:CLAUDE_CONFIG_DIR 'plugins\installed_plugins.json'), ($i | ConvertTo-Json -Depth 10))
+'@
+    [IO.File]::WriteAllText((Join-Path $stub 'stub.ps1'), $stubScript)
+    $realDir = Join-Path $root 'home\Echt'; $link = Join-Path $root 'home\Link'
+    New-Item -ItemType Directory -Force -Path $realDir | Out-Null
+    New-Item -ItemType Junction -Path $link -Target $realDir | Out-Null
+    $savedPath = $env:Path
+    $env:Path = $stub + ';' + $env:Path; $env:CLAUDE_CONFIG_DIR = $stubConfig
+    $env:STUB_PLUGIN = Join-Path $repo 'plugins\assistent-basis'; $env:STUB_PROJECT = $realDir
+    try {
+        # The install is told the folder through a junction; Claude Code wrote down the real folder.
+        $r = Invoke-Script (Join-Path $repo 'install.ps1') @('-Werkmap', $link, '-Catalogus', $repo, '-Bureaublad', $desk, '-IcoonNaam', 'Link')
+        Test-That 'install through a junction finds the package of the real folder' ($r.code -eq 0 -and $r.out -match 'Klaar' -and
+            (Test-Path -LiteralPath (Join-Path $realDir '.claude\reservebewaking.ps1')))
+        $env:STUB_NONE = '1'
+        $none = Join-Path $root 'home\Geen'
+        Remove-Item -LiteralPath (Join-Path $stubConfig 'plugins\installed_plugins.json')
+        $r = Invoke-Script (Join-Path $repo 'install.ps1') @('-Werkmap', $none, '-Catalogus', $repo, '-Bureaublad', $desk, '-IcoonNaam', 'Geen')
+        Test-That 'no list of installed packages: one Dutch line, no allow rules' ($r.code -eq 1 -and $r.out -match 'Installatie mislukt' -and
+            -not ($r.out -match 'Exception|At line') -and -not (Test-Path -LiteralPath (Join-Path $none '.claude\settings.local.json')))
+    } finally {
+        $env:Path = $savedPath; $env:CLAUDE_CONFIG_DIR = $config
+        Remove-Item Env:STUB_NONE, Env:STUB_PLUGIN, Env:STUB_PROJECT -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $link) { [IO.Directory]::Delete($link) }
+    }
 } catch {
     # An error stops the run: it must count as a failure, never as "0 failed".
     $fail++; "FAIL  error: $_"

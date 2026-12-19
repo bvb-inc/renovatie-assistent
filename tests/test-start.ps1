@@ -24,6 +24,31 @@ $checks = @(
     @{ n='stop after a no (RPL-07)'; ok=($out -match '(?m)^17\. .*\bnee\b') }
     @{ n='under 10000 characters';   ok=($out.Length -gt 0 -and $out.Length -lt 10000) }
 )
+
+# GRD-13: the start hook leaves a mark for its session in the work folder's .claude folder, so the reserve guard knows
+# the package's hooks run in this session. Only a plain session id; only in a folder that has .claude.
+function Invoke-Start([string]$projectDir, [string]$text) {
+    $psi = New-Object Diagnostics.ProcessStartInfo 'powershell', "-NoProfile -ExecutionPolicy Bypass -File `"$Hook`""
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.UseShellExecute = $false
+    $psi.EnvironmentVariables['CLAUDE_PROJECT_DIR'] = $projectDir
+    $q = [Diagnostics.Process]::Start($psi)
+    $q.StandardInput.Write($text); $q.StandardInput.Close()
+    $null = $q.StandardOutput.ReadToEnd(); $q.WaitForExit()
+    return $q.ExitCode
+}
+$tmp = Join-Path $env:TEMP ('ra-st-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+$werk = Join-Path $tmp 'Werkmap'; $bare = Join-Path $tmp 'Kaal'
+New-Item -ItemType Directory -Force -Path (Join-Path $werk '.claude'), $bare | Out-Null
+try {
+    $code = Invoke-Start $werk '{"hook_event_name":"SessionStart","source":"startup","session_id":"abc-123_x"}'
+    $checks += @{ n='GRD-13: mark for this session in .claude\bewaking-sessies'; ok=($code -eq 0 -and (Test-Path -LiteralPath (Join-Path $werk '.claude\bewaking-sessies\abc-123_x') -PathType Leaf)) }
+    $code = Invoke-Start $werk '{"hook_event_name":"SessionStart","source":"startup","session_id":"..\\weg"}'
+    $checks += @{ n='GRD-13: a session id with a path makes no mark'; ok=($code -eq 0 -and -not (Test-Path -LiteralPath (Join-Path $werk '.claude\weg')) -and
+        @(Get-ChildItem -LiteralPath (Join-Path $werk '.claude\bewaking-sessies')).Count -eq 1) }
+    $code = Invoke-Start $bare '{"hook_event_name":"SessionStart","source":"startup","session_id":"abc"}'
+    $checks += @{ n='GRD-13: no mark in a folder without .claude'; ok=($code -eq 0 -and -not (Test-Path -LiteralPath (Join-Path $bare '.claude'))) }
+} finally { Remove-Item -Recurse -Force -LiteralPath $tmp }
+
 $fail = 0
 foreach ($c in $checks) { if ($c.ok) { "ok    $($c.n)" } else { $fail++; "FAIL  $($c.n)" } }
 "$($checks.Count - $fail)/$($checks.Count) passed"

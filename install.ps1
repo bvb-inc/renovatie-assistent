@@ -69,11 +69,26 @@ Write-Utf8 $settingsPath ($settings | ConvertTo-Json -Depth 20)
 $config = $env:CLAUDE_CONFIG_DIR
 if (-not $config) { $config = Join-Path $env:USERPROFILE '.claude' }
 $full = [IO.Path]::GetFullPath($Werkmap).TrimEnd('\')
-$installed = [IO.File]::ReadAllText((Join-Path $config 'plugins\installed_plugins.json')) | ConvertFrom-Json
-$ours = @($installed.plugins.$plugin | Where-Object {
-    $_.projectPath -is [string] -and [string]::Equals([IO.Path]::GetFullPath($_.projectPath).TrimEnd('\'), $full, [StringComparison]::OrdinalIgnoreCase) })
+try { $installed = [IO.File]::ReadAllText((Join-Path $config 'plugins\installed_plugins.json')) | ConvertFrom-Json }
+catch { Stop-Install 'Installatie mislukt: de lijst met geinstalleerde pakketten is niet te lezen.' }
+# Is this the work folder? Claude Code may write it down in another form (a link, a short 8.3 name): a test file
+# made here must show up there.
+function Test-SameFolder([string]$other) {
+    if (-not $other) { return $false }
+    if ([string]::Equals([IO.Path]::GetFullPath($other).TrimEnd('\'), $full, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    $name = 'ra-proef-' + [Guid]::NewGuid().ToString('N')
+    $probe = Join-Path $full ('.claude\' + $name)
+    [IO.File]::WriteAllText($probe, '')
+    try { return [IO.File]::Exists((Join-Path $other ('.claude\' + $name))) } finally { Remove-Item -LiteralPath $probe }
+}
+$ours = @()
+if ($installed -and $installed.plugins) {
+    $ours = @(@($installed.plugins.PSObject.Properties | Where-Object { $_.Name -ceq $plugin } | ForEach-Object { @($_.Value) }) |
+        Where-Object { $_.projectPath -is [string] -and $_.installPath -is [string] -and (Test-SameFolder $_.projectPath) })
+}
 if (-not $ours) { Stop-Install 'Installatie mislukt: het pakket staat niet bij de geinstalleerde pakketten.' }
-$reserve = Join-Path $full '.claude\reservebewaking.ps1'
+# The copy is named by the folder as Claude Code knows it, which is also the folder the reserve guard compares.
+$reserve = Join-Path ([IO.Path]::GetFullPath($ours[0].projectPath).TrimEnd('\')) '.claude\reservebewaking.ps1'
 Copy-Item -LiteralPath (Join-Path $ours[0].installPath 'hooks\reservebewaking.ps1') -Destination $reserve -Force
 
 # 5c. Allow all PowerShell (Q1) and Claude's own edit tool in the work folder (Q4): without them Claude Code asks
@@ -87,9 +102,21 @@ if (-not $local.permissions) { $local | Add-Member -NotePropertyName permissions
 $allow = @($local.permissions.allow | Where-Object { $_ })
 foreach ($rule in @('PowerShell', 'Edit(./**)')) { if ($allow -cnotcontains $rule) { $allow += $rule } }
 $local.permissions | Add-Member -NotePropertyName allow -NotePropertyValue $allow -Force
+# A switch-off of the package in the local file would win over the project file: a second run removes it (INS-05).
+if ($local.enabledPlugins) {
+    foreach ($p in @($local.enabledPlugins.PSObject.Properties | Where-Object { $_.Name -ceq $plugin })) { $local.enabledPlugins.PSObject.Properties.Remove($p.Name) }
+    if (@($local.enabledPlugins.PSObject.Properties).Count -eq 0) { $local.PSObject.Properties.Remove('enabledPlugins') }
+}
 if (-not $local.hooks) { $local | Add-Member -NotePropertyName hooks -NotePropertyValue ([pscustomobject]@{}) -Force }
-# A second run replaces our entry and never adds it twice (INS-05); the user's own hooks stay.
-$pre = @($local.hooks.PreToolUse | Where-Object { $_ -and -not (@($_.hooks) | Where-Object { @($_.args) -like '*\.claude\reservebewaking.ps1' }) })
+# A second run replaces our hook and never adds it twice (INS-05). Only our own hook object goes, found by its exact
+# path; the user's hooks stay, also in the same group, and so does another work folder's entry.
+$pre = @()
+foreach ($group in @($local.hooks.PreToolUse | Where-Object { $_ })) {
+    $all = @($group.hooks)
+    $rest = @($all | Where-Object { -not (@($_.args) | Where-Object { [string]::Equals([string]$_, $reserve, [StringComparison]::OrdinalIgnoreCase) }) })
+    if ($rest.Count -eq $all.Count) { $pre += $group; continue }
+    if ($rest.Count) { $group.hooks = $rest; $pre += $group }
+}
 $pre += [pscustomobject]@{
     matcher = 'PowerShell|Edit|Write|MultiEdit|NotebookEdit'
     hooks = @([pscustomobject]@{ type = 'command'; command = 'powershell'

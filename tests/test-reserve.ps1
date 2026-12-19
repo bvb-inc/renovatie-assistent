@@ -35,6 +35,15 @@ function New-Setup([hashtable]$o) {
     if ($o.ContainsKey('local')) { Write-Json (Join-Path $werk '.claude\settings.local.json') @{ enabledPlugins = @{ $plugin = $o.local } } }
     if ($o.ContainsKey('user')) { Write-Json (Join-Path $config 'settings.json') @{ enabledPlugins = @{ $plugin = $o.user } } }
     if ($o.brokenLocal) { Write-Json (Join-Path $werk '.claude\settings.local.json') '{"enabledPlugins": {' }
+    if ($o.localRaw) { Write-Json (Join-Path $werk '.claude\settings.local.json') $o.localRaw }
+    if ($o.projectRaw) { Write-Json (Join-Path $werk '.claude\settings.json') $o.projectRaw }
+    if ($o.installedRaw) { Write-Json (Join-Path $config 'plugins\installed_plugins.json') ($o.installedRaw.Replace('{I}', $install.Replace('\', '\\')).Replace('{W}', $werk.Replace('\', '\\'))) }
+    # The package's start hook leaves a mark for each session whose hooks it runs in (start.ps1); default: session s1.
+    $marks = Join-Path $werk '.claude\bewaking-sessies'
+    New-Item -ItemType Directory -Force -Path $marks | Out-Null
+    $mark = 's1'; if ($o.ContainsKey('mark')) { $mark = $o.mark }
+    if ($mark -eq 'folder') { New-Item -ItemType Directory -Path (Join-Path $marks 's1') | Out-Null }
+    elseif ($mark) { Write-Json (Join-Path $marks $mark) '' }
     Copy-Item -LiteralPath $source -Destination (Join-Path $werk '.claude\reservebewaking.ps1')
     return @{ root = $root; config = $config; werk = $werk }
 }
@@ -57,9 +66,10 @@ function Invoke-Reserve($setup, [string]$json, [switch]$viaHome) {
     return @{ code = $p.ExitCode; out = $out; decision = $decision }
 }
 
-$ps = '{"hook_event_name":"PreToolUse","tool_name":"PowerShell","tool_input":{"command":"Get-Date"}}'
-$edit = '{"hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":"C:\\x\\a.txt","old_string":"a","new_string":"b"}}'
-$write = '{"hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"C:\\x\\a.txt","content":"b"}}'
+$ps = '{"session_id":"s1","hook_event_name":"PreToolUse","tool_name":"PowerShell","tool_input":{"command":"Get-Date"}}'
+$edit = '{"session_id":"s1","hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":"C:\\x\\a.txt","old_string":"a","new_string":"b"}}'
+$write = '{"session_id":"s1","hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"C:\\x\\a.txt","content":"b"}}'
+$installedOk = '{"version":2,"plugins":{"assistent-basis@renovatie-assistent":[{"scope":"project","installPath":"{I}","projectPath":"{W}"}]}}'
 $cases = @(
     @{ n='package on: silent for PowerShell (no second question)'; o=@{}; i=$ps; want=$null }
     @{ n='package on: silent for an edit'; o=@{}; i=$edit; want=$null }
@@ -76,7 +86,20 @@ $cases = @(
     @{ n='installed for the user (all folders): silent'; o=@{ userScope=$true }; i=$ps; want=$null }
     @{ n='package guard file missing: asks'; o=@{ noGuard=$true }; i=$ps; want='ask' }
     @{ n='a settings file it cannot read: asks'; o=@{ brokenLocal=$true }; i=$ps; want='ask' }
-    @{ n='input it cannot read, package off: asks'; o=@{ project=$false }; i='not json'; want='ask' }
+    @{ n='input it cannot read, package on: asks'; o=@{}; i='not json'; want='ask' }
+    # Claude Code reads the settings as JSON: a key in other letters is another key, and only true switches on.
+    @{ n='key in capitals in the local file does not count: project off asks'; o=@{ project=$false; localRaw='{"enabledPlugins":{"ASSISTENT-BASIS@renovatie-assistent":true}}' }; i=$ps; want='ask' }
+    @{ n='"true" as text is not on: asks'; o=@{ projectRaw='{"enabledPlugins":{"assistent-basis@renovatie-assistent":"true"}}' }; i=$ps; want='ask' }
+    @{ n='1 is not on: asks'; o=@{ projectRaw='{"enabledPlugins":{"assistent-basis@renovatie-assistent":1}}' }; i=$ps; want='ask' }
+    @{ n='installed under a key in capitals does not count: asks'; o=@{ installedRaw=$installedOk.Replace('assistent-basis@', 'Assistent-Basis@') }; i=$ps; want='ask' }
+    @{ n='installed under the exact key: silent'; o=@{ installedRaw=$installedOk }; i=$ps; want=$null }
+    # The settings can say on while this session never loaded the package's hooks (switched on during the session,
+    # or the folder not trusted). Only the mark of the package's start hook for this very session proves they run.
+    @{ n='no mark of the package for this session: asks'; o=@{ mark=$null }; i=$ps; want='ask' }
+    @{ n='a mark of another session only: asks'; o=@{ mark='s2' }; i=$ps; want='ask' }
+    @{ n='a mark that is a folder, not a file: asks'; o=@{ mark='folder' }; i=$ps; want='ask' }
+    @{ n='no session id in the input: asks'; o=@{}; i='{"tool_name":"PowerShell","tool_input":{"command":"Get-Date"}}'; want='ask' }
+    @{ n='a session id that walks out of the mark folder: asks'; o=@{ mark='..\s1' }; i=$ps.Replace('"s1"', '"..\\s1"'); want='ask' }
 )
 foreach ($c in $cases) {
     $s = New-Setup $c.o
