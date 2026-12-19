@@ -22,7 +22,8 @@ param(
     [string]$Nummer,
     [string]$Fase,
     [string]$Aandeel,
-    [string]$Telt
+    [string]$Telt,
+    [switch]$TeltNietOp
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
@@ -198,6 +199,68 @@ function Get-List($object, [string]$name) {
     return @($property.Value)
 }
 
+function Get-Rounded([decimal]$value) { return [long][Math]::Round($value, 0, [MidpointRounding]::AwayFromZero) }
+
+# The sums a printed total can stand for, over a set of lines (LZR-03, XLS-05): the amount excl. VAT, the VAT
+# (rounded per line, or per rate), and the amount incl. VAT; each with and without the Korting taken off. A minwerk
+# line lowers the sum. The script checks; it never decides which kind a total is, so any of these may match.
+function Get-Sums($lines) {
+    $sums = @()
+    foreach ($netto in @($false, $true)) {
+        $excl = [long]0; $perLine = [long]0; $perRate = @{}
+        foreach ($l in $lines) {
+            $amount = [long]$l.bedrag
+            if ($netto -and $l.korting_bp) { $amount -= Get-Rounded ($amount * [decimal]$l.korting_bp / 10000) }
+            $excl += $amount
+            $rate = [long]$l.btw_bp
+            $perLine += Get-Rounded ($amount * [decimal]$rate / 10000)
+            if (-not $perRate.ContainsKey($rate)) { $perRate[$rate] = [long]0 }
+            $perRate[$rate] += $amount
+        }
+        $vatRate = [long]0
+        foreach ($rate in $perRate.Keys) { $vatRate += Get-Rounded ($perRate[$rate] * [decimal]$rate / 10000) }
+        $sums += @($excl, $perLine, $vatRate, ($excl + $perLine), ($excl + $vatRate))
+    }
+    return $sums
+}
+
+# The printed totals that no sum of the counted lines explains (LZR-03, XLS-05). A total on page p may cover the
+# lines of page p, of pages 1 to p, or of the whole Document. Lines: pagina, bedrag, btw_bp, korting_bp.
+# Each gap: pagina, label, printed, the nearest sum, and the difference (printed minus that sum).
+function Get-Gaps($lines, $totals) {
+    $gaps = @()
+    if (@($lines).Count -eq 0) { return $gaps }
+    foreach ($t in $totals) {
+        $sets = @(, @($lines))
+        if ($null -ne $t.pagina) {
+            $sets += , @($lines | Where-Object { $_.pagina -eq $t.pagina })
+            $sets += , @($lines | Where-Object { $null -ne $_.pagina -and $_.pagina -le $t.pagina })
+        }
+        $match = $false
+        foreach ($set in $sets) { if ((Get-Sums $set) -contains [long]$t.gedrukt) { $match = $true } }
+        if (-not $match) {
+            # The gap is shown against the plain sum of the lines of its page (or of the Document without a page).
+            $plain = (Get-Sums $sets[-1])[0]
+            if ($null -ne $t.pagina) { $plain = (Get-Sums $sets[1])[0] }
+            $gaps += [pscustomobject]@{ pagina = $t.pagina; label = $t.label; gedrukt = [long]$t.gedrukt; regels = $plain; verschil = [long]$t.gedrukt - $plain }
+        }
+    }
+    return $gaps
+}
+
+# One counted line for Get-Gaps; an empty amount counts as 0.
+function New-Line($pagina, $bedrag, $btw, $korting, [bool]$minwerk) {
+    $amount = if ($null -eq $bedrag) { [long]0 } else { [long]$bedrag }
+    if ($minwerk) { $amount = -[Math]::Abs($amount) }
+    return [pscustomobject]@{ pagina = $pagina; bedrag = $amount; btw_bp = $btw; korting_bp = $korting }
+}
+
+# One Dutch line per gap.
+function Format-Gap($g) {
+    $page = if ($null -ne $g.pagina) { "pagina $($g.pagina)" } else { 'zonder pagina' }
+    return "$page, '$($g.label)': gedrukt $($g.gedrukt), regels $($g.regels), verschil $($g.verschil)"
+}
+
 # Stores one Document's read data in one transaction: its earlier lines and printed totals go, the new ones are
 # stored, or nothing changes (DB-07, DB-08). Decisions are other tables and are never touched here.
 function Save-Lezing([string]$path) {
@@ -209,6 +272,7 @@ function Save-Lezing([string]$path) {
     $d = (Invoke-Change ("SELECT id FROM documenten WHERE vingerafdruk = " + (ConvertTo-SqlText $fp.ToLowerInvariant()) + ";")).Trim()
     if (-not $d) { Stop-Assistent "Niet gedaan: er is geen Document met vingerafdruk $fp. De Archivaris registreert het eerst." }
     $sql = New-Object Text.StringBuilder
+    $lines = @(); $totals = @()
     [void]$sql.AppendLine('BEGIN IMMEDIATE;')
     [void]$sql.AppendLine("DELETE FROM posten WHERE document_id = $d;")
     [void]$sql.AppendLine("DELETE FROM totalen WHERE document_id = $d;")
@@ -220,6 +284,7 @@ function Save-Lezing([string]$path) {
                 korting_bp = 'int'; voorwaarden = 'text'; soort = 'text'; meegeteld = 'bool'; waarom_niet = 'text' })
         if ($f.soort -eq 'NULL') { $f.soort = "'offerte'" }
         if ($f.meegeteld -eq 'NULL') { $f.meegeteld = '1' }
+        if ($f.meegeteld -eq '1') { $lines += New-Line $post.pagina $post.prijs_cent $post.btw_bp $post.korting_bp ($post.soort -eq 'minwerk') }
         [void]$sql.AppendLine("INSERT INTO posten (document_id, pagina, nummer, tekst, prijs_cent, btw_bp, korting_bp, voorwaarden, soort, meegeteld, waarom_niet) VALUES ($d, $($f.pagina), $($f.nummer), $($f.tekst), $($f.prijs_cent), $($f.btw_bp), $($f.korting_bp), $($f.voorwaarden), $($f.soort), $($f.meegeteld), $($f.waarom_niet));")
     }
     $i = 0
@@ -227,6 +292,7 @@ function Save-Lezing([string]$path) {
         $i++
         $f = Get-Fields $totaal "totaal $i" ([ordered]@{ pagina = 'int'; label = 'text!'; gedrukt_cent = 'int!' })
         [void]$sql.AppendLine("INSERT INTO totalen (document_id, pagina, label, gedrukt_cent) VALUES ($d, $($f.pagina), $($f.label), $($f.gedrukt_cent));")
+        $totals += [pscustomobject]@{ pagina = $totaal.pagina; label = $totaal.label; gedrukt = $totaal.gedrukt_cent }
     }
     if ($null -ne $l.vordering) {
         $v = Get-Fields $l.vordering 'de vordering' ([ordered]@{ project = 'text!'; nummer = 'int!'; datum = 'date'; regels = 'list' })
@@ -238,14 +304,26 @@ function Save-Lezing([string]$path) {
             $i++
             $f = Get-Fields $regel "vorderingsregel $i" ([ordered]@{ pagina = 'int'; tekst = 'text!'; aandeel_bp = 'int'; bedrag_cent = 'int'; btw_bp = 'int' })
             [void]$sql.AppendLine("INSERT INTO vorderingsregels (vordering_id, pagina, tekst, aandeel_bp, bedrag_cent, btw_bp) VALUES ((SELECT id FROM vorderingen WHERE document_id = $d), $($f.pagina), $($f.tekst), $($f.aandeel_bp), $($f.bedrag_cent), $($f.btw_bp));")
+            $lines += New-Line $regel.pagina $regel.bedrag_cent $regel.btw_bp $null $false
         }
     } else {
         [void]$sql.AppendLine("DELETE FROM vorderingen WHERE document_id = $d;")
     }
-    [void]$sql.AppendLine("UPDATE documenten SET leesstaat = 'gelezen' WHERE id = $d;")
+    # LZR-03: a gap is refused once; the second try (-TeltNietOp) stores the read data with that mark.
+    $gaps = @(Get-Gaps $lines $totals)
+    $state = 'gelezen'
+    if ($gaps.Count -gt 0) {
+        if (-not $TeltNietOp) {
+            Stop-Assistent ("Niet opgeslagen: telt niet op. " + (($gaps | ForEach-Object { Format-Gap $_ }) -join '; ') +
+                ". Lees die pagina's opnieuw en geef de lezing nog een keer, met -TeltNietOp.")
+        }
+        $state = 'telt niet op'
+    }
+    [void]$sql.AppendLine("UPDATE documenten SET leesstaat = '$state' WHERE id = $d;")
     [void]$sql.AppendLine('COMMIT;')
     [void](Invoke-Change $sql.ToString())
-    [Console]::Out.WriteLine("Opgeslagen: de lezing van Document $d (vingerafdruk $($fp.Substring(0, 12))...).")
+    if ($state -eq 'gelezen') { [Console]::Out.WriteLine("Opgeslagen: de lezing van Document $d (vingerafdruk $($fp.Substring(0, 12))...); telt op.") }
+    else { [Console]::Out.WriteLine("Opgeslagen met het merk telt niet op: de lezing van Document $d (vingerafdruk $($fp.Substring(0, 12))...). " + (($gaps | ForEach-Object { Format-Gap $_ }) -join '; ') + '.') }
 }
 
 $schema = @'

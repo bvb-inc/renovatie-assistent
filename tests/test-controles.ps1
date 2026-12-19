@@ -1,0 +1,90 @@
+# Tests the checks and the user's decisions in scripts\assistent.ps1 of the expertise plugin at seam S2 (LZR-03,
+# DB-04, DB-05, DB-06, DB-09, DB-10, XLS-05): the database in a made-up work folder. Every value here is made up; no
+# dossier data. Expected amounts are worked out by hand in the comments. Windows PowerShell 5.1 compatible; ASCII only.
+# sqlite3.exe: the pinned official tool, found through ASSISTENT_SQLITE3 (default: the test data tools folder).
+param([string]$Script = (Join-Path $PSScriptRoot '..\plugins\assistent-expertise\scripts\assistent.ps1'))
+$fail = 0
+function Test-That([string]$name, [bool]$ok, [string]$detail = '') {
+    if ($ok) { "ok    $name" } else { $script:fail++; "FAIL  $name"; if ($detail) { "      $detail" } }
+}
+if (-not $env:ASSISTENT_SQLITE3) { $env:ASSISTENT_SQLITE3 = Join-Path $env:USERPROFILE 'renovatie-proef\testdata\tools\sqlite3.exe' }
+if (-not [IO.File]::Exists($env:ASSISTENT_SQLITE3)) {
+    "FAIL  sqlite3.exe not found: set ASSISTENT_SQLITE3 to the pinned sqlite3.exe (see plugins\assistent-expertise\sqlite3.json)"
+    exit 1
+}
+$e = [char]0x00E9
+# The long form of the temp folder: an 8.3 name (with ~) is no full path for the script, so it would refuse it.
+Add-Type -Namespace TestControles -Name Paths -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+public static extern uint GetLongPathName(string shortPath, System.Text.StringBuilder longPath, uint size);
+'@
+$longTemp = New-Object Text.StringBuilder 1024
+[void][TestControles.Paths]::GetLongPathName([IO.Path]::GetTempPath(), $longTemp, 1024)
+$base = Join-Path $longTemp.ToString() ('controles-test-' + [guid]::NewGuid().ToString('N'))
+$w = Join-Path $base "werkmap caf$e"
+[void][IO.Directory]::CreateDirectory($w)
+
+function Invoke-Assistent([string[]]$arguments) {
+    $quoted = ($arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+    $psi = New-Object Diagnostics.ProcessStartInfo 'powershell', "-NoProfile -ExecutionPolicy Bypass -File `"$Script`" $quoted"
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
+    $psi.StandardOutputEncoding = New-Object Text.UTF8Encoding $false
+    $p = [Diagnostics.Process]::Start($psi)
+    $out = $p.StandardOutput.ReadToEnd(); $err = $p.StandardError.ReadToEnd(); $p.WaitForExit()
+    return @{ out = $out; err = $err; code = $p.ExitCode }
+}
+function Invoke-Werkmap([string]$verb, [string[]]$rest = @()) { return Invoke-Assistent (@($verb, '-Werkmap', $w) + $rest) }
+function Show([hashtable]$r) { return "code=$($r.code) out=$($r.out) err=$($r.err)" }
+$n = 0
+function Save-Lezing([string]$json, [string[]]$extra = @()) {
+    $script:n++
+    $path = Join-Path $base "lezing-$($script:n).json"
+    [IO.File]::WriteAllText($path, $json, (New-Object Text.UTF8Encoding $false))
+    return Invoke-Werkmap 'opslaan' (@('-Bestand', $path) + $extra)
+}
+function Get-Leesstaat([string]$fp) { return [string]((Invoke-Werkmap 'lezing' @('-Vingerafdruk', $fp)).out | ConvertFrom-Json).leesstaat }
+
+[void](Invoke-Werkmap 'aanmaken')
+$k = [regex]::Match((Invoke-Werkmap 'klant' @('-Naam', 'Testklant')).out, 'Klant (\d+)').Groups[1].Value
+[void](Invoke-Werkmap 'project' @('-Klant', $k, '-Naam', 'Verbouwing', '-Code', 'TS15-PRO'))
+$fpA = 'a1' * 32; $fpB = 'b2' * 32; $fpS = 'c3' * 32; $fpV = 'd4' * 32
+foreach ($fp in @($fpA, $fpB, $fpS, $fpV)) { [void](Invoke-Werkmap 'document' @('-Project', 'TS15-PRO', '-Vingerafdruk', $fp)) }
+
+# ---- LZR-03: the lines are added up against the printed totals before storing
+# Page 1: 100,00 + 40,00 = 140,00, but the printed subtotal says 150,00: a gap of 10,00 on page 1.
+$gap = @"
+{ "vingerafdruk": "$fpA",
+  "posten": [
+    { "pagina": 1, "nummer": "1.1", "tekst": "Afbraak", "prijs_cent": 10000, "btw_bp": 600 },
+    { "pagina": 1, "nummer": "1.2", "tekst": "Stopcontact", "prijs_cent": 4000, "btw_bp": 600 } ],
+  "totalen": [ { "pagina": 1, "label": "Subtotaal", "gedrukt_cent": 15000 } ] }
+"@
+$r = Save-Lezing $gap
+Test-That 'LZR-03 lines that do not add up are refused, with the gap per page' ($r.code -eq 1 -and $r.out -match 'telt niet op' -and $r.out -match 'pagina 1' -and $r.out -match 'verschil 1000\b') (Show $r)
+Test-That 'LZR-03 a refused lezing stores nothing' ((Get-Leesstaat $fpA) -eq 'niet gelezen') (Get-Leesstaat $fpA)
+$r = Save-Lezing $gap @('-TeltNietOp')
+Test-That 'LZR-03 the second try stores the lines with the mark telt niet op' ($r.code -eq 0 -and (Get-Leesstaat $fpA) -eq 'telt niet op' -and $r.out -match 'verschil 1000\b') (Show $r)
+# Page 1: 100,00 + 50,00 = 150,00 (a page subtotal). Page 2: 200,00 with 10% Korting = 180,00; the whole Document
+# excl. VAT 150,00 + 180,00 = 330,00; VAT 6% of 330,00 = 19,80; incl. VAT 349,80. A Niet meegeteld option (999,99)
+# and a minwerk line (-30,00 on page 3, so 300,00 excl., 18,00 VAT, 318,00 incl.) as last page.
+$telt = @"
+{ "vingerafdruk": "$fpA",
+  "posten": [
+    { "pagina": 1, "nummer": "1.1", "tekst": "Afbraak", "prijs_cent": 10000, "btw_bp": 600 },
+    { "pagina": 1, "nummer": "1.2", "tekst": "Stopcontact", "prijs_cent": 5000, "btw_bp": 600 },
+    { "pagina": 2, "nummer": "2.1", "tekst": "Tegels caf$e", "prijs_cent": 20000, "btw_bp": 600, "korting_bp": 1000 },
+    { "pagina": 2, "nummer": "2.2", "tekst": "Optie dakraam", "prijs_cent": 99999, "btw_bp": 600, "meegeteld": false, "waarom_niet": "optie" },
+    { "pagina": 3, "nummer": "3.1", "tekst": "Geen plint", "prijs_cent": 3000, "btw_bp": 600, "soort": "minwerk" } ],
+  "totalen": [ { "pagina": 1, "label": "Subtotaal", "gedrukt_cent": 15000 },
+    { "pagina": 2, "label": "Totaal excl. btw", "gedrukt_cent": 33000 },
+    { "pagina": 2, "label": "Btw 6%", "gedrukt_cent": 1980 },
+    { "pagina": 2, "label": "Totaal incl. btw", "gedrukt_cent": 34980 },
+    { "pagina": 3, "label": "Te betalen", "gedrukt_cent": 31800 } ] }
+"@
+$r = Save-Lezing $telt
+Test-That 'LZR-03 lines that add up (page, running total, Korting, VAT, minwerk, Niet meegeteld) are stored as gelezen' ($r.code -eq 0 -and (Get-Leesstaat $fpA) -eq 'gelezen') (Show $r)
+
+if ([IO.Directory]::Exists($base)) { [IO.Directory]::Delete($base, $true) }
+"$fail failed"
+if ($fail) { exit 1 }
+exit 0

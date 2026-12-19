@@ -166,7 +166,7 @@ $r = Save-Lezing $tweede
 $before = Get-Lezing $fp3
 Test-That 'DB-08 a second Vordering is stored' ($r.code -eq 0 -and $before -match 'vordering TS12-PRO\|2\|') "code=$($r.code) out=$($r.out) got: $before"
 # A re-read whose Vordering number clashes fails after its old lines were already removed inside the transaction.
-$botsing = $vordering.Replace($fp2, $fp3).Replace('"bedrag_cent": 60000', '"bedrag_cent": 1')
+$botsing = $vordering.Replace($fp2, $fp3).Replace('"aandeel_bp": 5000', '"aandeel_bp": 4000')
 $r = Save-Lezing $botsing
 Test-That 'DB-02 a second Vordering with the same Project and number is refused' ($r.code -eq 1 -and $r.out -match 'Vordering met dit nummer') "code=$($r.code) out=$($r.out)"
 Test-That 'DB-08 a stop halfway leaves the database as before' ((Get-Lezing $fp3) -ceq $before) (Get-Lezing $fp3)
