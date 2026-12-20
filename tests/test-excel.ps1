@@ -448,6 +448,100 @@ foreach ($bad in @('rapport.xlsx', (Join-Path $w 'rapport.txt'), (Join-Path $w '
 }
 $r = Invoke-Werkmap 'excel' @('-Project', 'XX99-NIE', '-Bestand', $xlsx)
 Test-That 'excel refuses an unknown Project' ($r.code -eq 1 -and $r.out -match 'geen Project') (Show $r)
+# Only inside the work folder, never through a link, and only over a report of our own.
+$outside = Join-Path $base 'buiten.xlsx'
+$r = Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $outside)
+Test-That 'excel refuses a path outside the work folder' ($r.code -eq 1 -and $r.out -match '^Niet gedaan: .*buiten de werkmap' -and -not [IO.File]::Exists($outside)) (Show $r)
+$elsewhere = Join-Path $base 'elders'
+[void][IO.Directory]::CreateDirectory($elsewhere)
+[void](New-Item -ItemType Junction -Path (Join-Path $w 'koppeling') -Target $elsewhere)
+$r = Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', (Join-Path $w 'koppeling\rapport.xlsx'))
+Test-That 'excel refuses a path through a link' ($r.code -eq 1 -and $r.out -match 'koppeling naar een andere map' -and -not [IO.File]::Exists((Join-Path $elsewhere 'rapport.xlsx'))) (Show $r)
+[IO.Directory]::Delete((Join-Path $w 'koppeling'))
+$own = Join-Path $w 'eigen werk.xlsx'
+[IO.File]::WriteAllText($own, 'een eigen bestand van de gebruiker')
+$r = Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $own)
+Test-That 'excel does not overwrite an .xlsx that is no report of ours' ($r.code -eq 1 -and $r.out -match '^Niet gedaan: .*geen rapport' -and [IO.File]::ReadAllText($own) -eq 'een eigen bestand van de gebruiker') (Show $r)
+# A real workbook with another creator is not ours either.
+$other = Join-Path $w 'ander.xlsx'
+[IO.File]::Copy($xlsx, $other)
+$zip = [IO.Compression.ZipFile]::Open($other, [IO.Compression.ZipArchiveMode]::Update)
+$e = $zip.GetEntry('docProps/core.xml'); $sr = New-Object IO.StreamReader ($e.Open()); $body = $sr.ReadToEnd(); $sr.Dispose(); $e.Delete()
+$sw = New-Object IO.StreamWriter ($zip.CreateEntry('docProps/core.xml').Open()); $sw.Write($body.Replace('Renovatie-assistent', 'Iemand anders')); $sw.Dispose()
+$zip.Dispose()
+$otherBytes = [IO.File]::ReadAllBytes($other)
+$r = Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $other)
+Test-That 'excel does not overwrite a workbook made by someone else' ($r.code -eq 1 -and $r.out -match 'geen rapport' -and [Convert]::ToBase64String($otherBytes) -eq [Convert]::ToBase64String([IO.File]::ReadAllBytes($other))) (Show $r)
+$r = Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx)
+Test-That 'excel rebuilds a report of its own' ($r.code -eq 0) (Show $r)
+
+# ---- source links: only to a copy inside the work folder, of a known document type
+foreach ($bad in @('C:\Windows\System32\cmd.exe', (Join-Path $w 'Offertes\script.hta'), '\\server\deel\offerte.pdf', (Join-Path $base 'buiten.pdf'))) {
+    $r = Invoke-Werkmap 'document' @('-Project', 'TS17-PRO', '-Vingerafdruk', ('9' * 64), '-Kopie', $bad)
+    Test-That "document refuses the copy path '$bad'" ($r.code -eq 1 -and $r.out -match '^Niet gedaan: .*kopie') (Show $r)
+}
+$r = Invoke-Werkmap 'document' @('-Project', 'TS17-PRO', '-Vingerafdruk', ('9' * 64), '-Kopie', (Join-Path $w 'Offertes\goed.PDF'))
+Test-That 'document takes a copy inside the work folder of a known type' ($r.code -eq 0) (Show $r)
+# Older rows may hold any path: they get no link, and one odd path never stops the report.
+$odd = @(@('8a', 'C:\Windows\System32\cmd.exe', 'cmd.exe'), @('8b', (Join-Path $w 'Offertes\script.hta'), 'script.hta'), @('8c', '\\server\deel\offerte.pdf', 'offerte.pdf'),
+    @('8d', (Join-Path $w 'Offertes\a|b.pdf'), 'a|b.pdf'), @('8e', '\Offertes\wortel.pdf', 'wortel.pdf'))
+foreach ($o in $odd) {
+    $fpOdd = $o[0] * 32
+    [void](Invoke-Werkmap 'document' @('-Project', 'TS17-PRO', '-Vingerafdruk', $fpOdd))
+    [void](Invoke-Db "UPDATE documenten SET kopie_pad = '$($o[1])' WHERE vingerafdruk = '$fpOdd';")
+    [void](Invoke-Werkmap 'fout' @('-Vingerafdruk', $fpOdd, '-WatErStaat', "pad $($o[0])", '-Waarom', 'test van de koppeling'))
+}
+$r = Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx)
+Test-That 'excel writes the report with odd copy paths in the database' ($r.code -eq 0) (Show $r)
+$fRows = Get-Rows (Read-Cells $xlsx) 'Fouten' 'Nr'
+$foutLinks = Get-Links $xlsx 5
+foreach ($o in $odd) {
+    $row = @($fRows | Where-Object { $_['Wat er staat'] -eq "pad $($o[0])" })[0]
+    Test-That "a copy path '$($o[1])' shows its name without a link" ($row['Document'] -eq $o[2] -and -not $foutLinks.ContainsKey("B$($row.rij)")) "$($row | ConvertTo-Json -Compress) link=$($foutLinks["B$($row.rij)"])"
+}
+$pdfRow = @($fRows | Where-Object { $_['Document'] -eq 'vordering-1.pdf' })[0]
+Test-That 'a .pdf copy inside the work folder keeps its link' ($foutLinks.ContainsKey("B$($pdfRow.rij)"))
+
+# ---- text: non-ASCII letters, chained _xHHHH_ escapes; the script itself is ASCII only
+$fpT = '7a' * 32
+[void](Invoke-Werkmap 'document' @('-Project', 'TS17-PRO', '-Vingerafdruk', $fpT, '-Kopie', 'Offertes\tekst.pdf'))
+$letters = 'ge' + [char]0xEF + 'soleerd ' + [char]0xBE + [char]0xBF + ' _x0041_x0042_'
+$bs = [string][char]92
+$r = Save-Lezing ('{ "vingerafdruk": "' + $fpT + '", "posten": [ { "pagina": 1, "nummer": "5.1", "tekst": "ge' + $bs + 'u00efsoleerd ' + $bs + 'u00be' + $bs +
+    'u00bf _x0041_x0042_", "prijs_cent": 100, "btw_bp": 600 } ] }')
+Test-That 'setup: a line with non-ASCII letters is stored' ($r.code -eq 0) (Show $r)
+[void](Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx))
+$tRow = @((Get-Rows (Read-Cells $xlsx) 'Posten' 'Document') | Where-Object { $_['Nummer'] -eq '5.1' })[0]
+Test-That 'a text with an i with diaeresis, 3/4, an inverted ? and chained _xHHHH_ reads back unchanged' ($tRow['Tekst'] -eq $letters) "[$($tRow['Tekst'])]"
+$nonAscii = @([IO.File]::ReadAllBytes($Script) | Where-Object { $_ -gt 127 }).Count
+Test-That 'the script is ASCII only, so PowerShell 5.1 reads it the same on every code page' ($nonAscii -eq 0) "$nonAscii bytes above 127"
+
+# ---- totals of Facturen: an empty amount leaves the total empty; a Vervangen Factuur is left out
+$fpF2 = '6a' * 32; $fpF3 = '6b' * 32; $fpF4 = '6c' * 32
+foreach ($x in @(@($fpF2, 'oud'), @($fpF3, 'nieuw'), @($fpF4, 'leeg'))) { [void](Invoke-Werkmap 'document' @('-Project', 'TS17-PRO', '-Vingerafdruk', $x[0], '-Kopie', "Facturen\$($x[1]).pdf")) }
+[void](Invoke-Db @"
+INSERT INTO facturen (document_id, nummer, excl_btw_cent, btw_cent, telt_mee) SELECT id, 'F-OUD', 99900, 9900, 1 FROM documenten WHERE vingerafdruk = '$fpF2';
+INSERT INTO facturen (document_id, nummer, excl_btw_cent, btw_cent, telt_mee) SELECT id, 'F-NIEUW', 10000, 600, 1 FROM documenten WHERE vingerafdruk = '$fpF3';
+"@)
+[void](Invoke-Werkmap 'vervangen' @('-Vingerafdruk', $fpF2, '-Nieuw', $fpF3))
+[void](Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx))
+$cells = Read-Cells $xlsx
+$ov = @{}; foreach ($key in $cells.Keys) { if ($key -like 'Overzicht!*') { $ov[$key.Substring(10)] = $cells[$key].waarde } }
+$facRow = @($ov.Keys | Where-Object { $ov[$_] -eq 'Facturen die meetellen' })[0] -replace '^A', ''
+# 600,00 (F-001) + 100,00 (F-NIEUW) = 700,00; VAT 36,00 + 6,00 = 42,00; F-OUD is Vervangen.
+Test-That 'Facturen die meetellen leaves a Factuur of a Vervangen Document out' ($ov["B$facRow"] -eq '700.00' -and $ov["C$facRow"] -eq '42.00' -and $ov["D$facRow"] -eq '742.00') "B=$($ov["B$facRow"]) C=$($ov["C$facRow"]) D=$($ov["D$facRow"])"
+[void](Invoke-Db "INSERT INTO facturen (document_id, nummer, excl_btw_cent, btw_cent, telt_mee) SELECT id, 'F-LEEG', 5000, NULL, 1 FROM documenten WHERE vingerafdruk = '$fpF4';")
+[void](Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx))
+$cells = Read-Cells $xlsx
+Test-That 'Facturen die meetellen: an empty VAT leaves the VAT and incl. total empty' ($cells["Overzicht!B$facRow"].waarde -eq '750.00' -and -not $cells.ContainsKey("Overzicht!C$facRow") -and -not $cells.ContainsKey("Overzicht!D$facRow")) "B=$($cells["Overzicht!B$facRow"].waarde) C=$($cells["Overzicht!C$facRow"].waarde)"
+
+# ---- DB-04: a Correctie on a Niet meegeteld Vorderingsregel shows its source
+$waarden = (Invoke-Werkmap 'waarden' @('-Project', 'TS17-PRO')).out | ConvertFrom-Json
+$kraanId = [string](@(@($waarden.documenten | Where-Object { $_.vingerafdruk -eq $fpV1 })[0].vordering.regels | Where-Object { $_.nummer -eq '9.9' })[0].id)
+[void](Invoke-Werkmap 'correctie' @('-Tabel', 'vorderingsregels', '-Rij', $kraanId, '-Veld', 'bedrag_cent', '-Waarde', '45000', '-Reden', 'kraan korter gehuurd'))
+[void](Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx))
+$kraan = @((Get-Rows (Read-Cells $xlsx) 'Posten' 'Document') | Where-Object { $_['Tekst'] -eq 'Kraan' })[0]
+Test-That 'DB-04 a Niet meegeteld Vorderingsregel shows the user''s amount and its source' ($kraan['Prijs excl. btw'] -eq '450.00' -and $kraan['Bron'] -match '^gebruiker, \d{4}-\d{2}-\d{2} \(bedrag_cent; Document: 500,00\)$') "$($kraan | ConvertTo-Json -Compress)"
 
 # ---- AC6: the full report passes the strict package check; the check itself finds a broken file
 $problems = Test-Package $xlsx

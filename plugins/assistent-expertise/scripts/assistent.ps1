@@ -91,6 +91,50 @@ function Test-Link([string]$path) {
     try { return [bool]([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) } catch { return $true }
 }
 
+# The rule of Get-WorkProblem in schrijf.ps1 (GRD-04, GRD-08, GRD-11), kept here as well: that script sits in the
+# basis plugin, and each plugin is installed in a folder of its own, so this script cannot load it (the same holds for
+# Test-FullPath and Test-Link above). $null when $path lies inside the work folder, names no file or folder that
+# steers Claude or makes Windows contact a server, and has no link on the way; else the Dutch reason.
+$steering = @('.claude', '.git', '.mcp.json', 'claude.md', 'claude.local.md', 'agents.md', 'assistent.db')
+$contactFiles = '(?i)\.(url|lnk|scf|library-ms|searchconnector-ms|website)$|^desktop\.ini$'
+function Get-WorkProblem([string]$path) {
+    if (-not (Test-FullPath $path)) { return 'dit is geen volledig pad zonder vreemde tekens' }
+    if (-not $path.StartsWith($Werkmap + '\', [StringComparison]::OrdinalIgnoreCase)) { return 'dit ligt buiten de werkmap' }
+    $parts = $path.Substring($Werkmap.Length + 1).Split('\')
+    foreach ($part in $parts) {
+        if ($steering -contains $part.ToLowerInvariant()) { return 'dit is een bestand of map die Claude stuurt' }
+        if ($part -match $contactFiles) { return 'zo een bestand laat Windows zelf contact zoeken met een server' }
+    }
+    $walk = $Werkmap
+    foreach ($part in $parts) {
+        $walk = $walk + '\' + $part
+        if (-not ([IO.File]::Exists($walk) -or [IO.Directory]::Exists($walk))) { break }
+        if (Test-Link $walk) { return 'dit loopt via een koppeling naar een andere map' }
+    }
+    return $null
+}
+
+# The kinds of copies a Document may have: the only files the report links to (a link opens the file).
+$copyTypes = '(?i)\.(pdf|xlsx|xls|docx|doc|jpg|jpeg|png|heic|eml|msg|txt)$'
+
+# The full path of a stored copy path: a full path as it is; a relative one (no drive, no leading \) under the work
+# folder. $null for anything else, such as a network path.
+function Get-CopyPath([string]$kopie) {
+    if ($kopie -match '^[A-Za-z]:\\') { return $kopie }
+    if ($kopie -match '^[\\/]' -or $kopie.Contains(':')) { return $null }
+    return $Werkmap + '\' + $kopie
+}
+
+# $null when a copy path may be stored and linked to: inside the work folder (Get-WorkProblem) and of a known type.
+function Get-CopyProblem([string]$kopie) {
+    $full = Get-CopyPath $kopie
+    if (-not $full) { return 'dit is geen pad in de werkmap' }
+    $problem = Get-WorkProblem $full
+    if ($problem) { return $problem }
+    if ($full -notmatch $copyTypes) { return 'dit soort bestand kan geen kopie van een Document zijn (wel: pdf, xlsx, xls, docx, doc, jpg, jpeg, png, heic, eml, msg, txt)' }
+    return $null
+}
+
 # The pinned sqlite3.exe, or a refusal: a file with another fingerprint never runs. The file stays open (others may
 # only read it) from the check until the script ends, so nobody can change, rename or delete it in between; a link
 # is refused, because the link itself could be swapped.
@@ -1501,15 +1545,20 @@ ALTER TABLE vorderingen_nieuw RENAME TO vorderingen;
 $xlMain = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
 $xlRel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 $xlPkgRel = 'http://schemas.openxmlformats.org/package/2006/relationships'
+# The creator in docProps: the mark of a report of this script (Test-OwnReport).
+$xlCreator = 'Renovatie-assistent'
 # Cell styles: their index in cellXfs of styles.xml (Get-XlStyles keeps the same order).
 $xlStyle = @{ gewoon = 0; kop = 1; bedrag = 2; grijs = 3; grijsbedrag = 4; fout = 5; link = 6; titel = 7; procent = 8; grijsprocent = 9; grijslink = 10; vetbedrag = 11 }
 
 # Text for an XML part: characters that XML forbids are left out, a literal _xHHHH_ keeps its underscore (Excel would
-# read it as an escaped character), and & < > " are escaped. A cell holds at most 32767 characters.
+# read it as an escaped character; a lookahead, so each of a chain like _x0041_x0042_ keeps it), and & < > " are
+# escaped. A cell holds at most 32767 characters. The two non-characters are built from their numbers: the script
+# stays ASCII, so PowerShell 5.1 reads it the same on every code page.
+$xlIllegal = '[\x00-\x08\x0B\x0C\x0E-\x1F' + [char]0xFFFE + [char]0xFFFF + ']|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]'
 function ConvertTo-XmlText([string]$text) {
-    $clean = [regex]::Replace($text, '[\x00-\x08\x0B\x0C\x0E-\x1F￾￿]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]', '')
+    $clean = [regex]::Replace($text, $xlIllegal, '')
     if ($clean.Length -gt 32767) { $clean = $clean.Substring(0, 32767) }
-    $clean = [regex]::Replace($clean, '_(x[0-9A-Fa-f]{4}_)', '_x005F_$1')
+    $clean = [regex]::Replace($clean, '_(?=x[0-9A-Fa-f]{4}_)', '_x005F_')
     return $clean.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;').Replace('"', '&quot;')
 }
 
@@ -1610,7 +1659,7 @@ function Get-XlsxBytes($bladen, [string]$title) {
     [void]$parts.Add(@('_rels/.rels', $rootRels))
     $core = "$head<cp:coreProperties xmlns:cp=`"http://schemas.openxmlformats.org/package/2006/metadata/core-properties`" " +
         'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">' +
-        "<dc:title>$(ConvertTo-XmlText $title)</dc:title><dc:creator>Renovatie-assistent</dc:creator>" +
+        "<dc:title>$(ConvertTo-XmlText $title)</dc:title><dc:creator>$xlCreator</dc:creator>" +
         '<dcterms:created xsi:type="dcterms:W3CDTF">2000-01-01T00:00:00Z</dcterms:created><dcterms:modified xsi:type="dcterms:W3CDTF">2000-01-01T00:00:00Z</dcterms:modified></cp:coreProperties>'
     [void]$parts.Add(@('docProps/core.xml', $core))
     [void]$parts.Add(@('xl/workbook.xml', "$head<workbook xmlns=`"$xlMain`" xmlns:r=`"$xlRel`"><bookViews><workbookView/></bookViews><sheets>$sheets</sheets></workbook>"))
@@ -1641,13 +1690,39 @@ function Get-XlsxBytes($bladen, [string]$title) {
     return , $memory.ToArray()
 }
 
-# XLS-03: true when another program holds the file open (Excel keeps it locked while it is open). A file that may not
-# be written for another reason (read-only, no right) is not bezet: writing it fails later with that reason.
+# XLS-03: true when another program holds the file open (Excel keeps it locked while it is open): only a sharing or
+# lock violation (Windows errors 32 and 33) is bezet. Any other reason (read-only, no right) is not: writing the file
+# fails later and names that reason.
 function Test-Bezet([string]$path) {
     if (-not [IO.File]::Exists($path)) { return $false }
     try { $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None); $fs.Dispose(); return $false }
-    catch [UnauthorizedAccessException] { return $false }
-    catch { return $true }
+    catch {
+        $ex = $_.Exception
+        while ($ex.InnerException) { $ex = $ex.InnerException }
+        return ($ex -is [IO.IOException] -and @(32, 33) -contains ($ex.HResult -band 0xFFFF))
+    }
+}
+
+# XLS-01: true when the file at $path is a report this script wrote: a zip whose docProps/core.xml names this script
+# as its creator. Any other file is never overwritten.
+function Test-OwnReport([string]$path) {
+    Add-Type -AssemblyName System.IO.Compression
+    try {
+        $stream = New-Object IO.FileStream $path, ([IO.FileMode]::Open), ([IO.FileAccess]::Read), ([IO.FileShare]::ReadWrite)
+        try {
+            $zip = New-Object IO.Compression.ZipArchive -ArgumentList $stream, ([IO.Compression.ZipArchiveMode]::Read)
+            $entry = $zip.GetEntry('docProps/core.xml')
+            if (-not $entry -or $entry.Length -gt 1MB) { return $false }
+            $settings = New-Object Xml.XmlReaderSettings
+            $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit; $settings.XmlResolver = $null
+            $doc = New-Object Xml.XmlDocument
+            $doc.XmlResolver = $null
+            $part = $entry.Open()
+            try { $doc.Load([Xml.XmlReader]::Create($part, $settings)) } finally { $part.Dispose() }
+            $creator = $doc.GetElementsByTagName('creator', 'http://purl.org/dc/elements/1.1/')
+            return ($creator.Count -eq 1 -and $creator[0].InnerText -ceq $xlCreator)
+        } finally { $stream.Dispose() }
+    } catch { return $false }
 }
 
 # XLS-03: writes the file through a temp file next to it, then replaces it, so a failed write leaves the old file as
@@ -1666,16 +1741,17 @@ function Write-Rapport([string]$path, [byte[]]$bytes) {
 }
 
 # XLS-01: the cell that names a Document and links to its copy: the copy's file name (else the start of its
-# Vingerafdruk), with a file link when the copy has a full local path (a relative one is taken from the work folder).
+# Vingerafdruk). A link only to a copy inside the work folder, of a known type (Get-CopyProblem); an older row with
+# any other path shows its name without a link, and one odd path never stops the report.
 function New-XlDocument($vingerafdruk, $kopie, [bool]$grey = $false) {
     $name = 'Document ' + ([string]$vingerafdruk).Substring(0, [Math]::Min(12, ([string]$vingerafdruk).Length))
     $link = $null
     if ($kopie) {
-        $name = [IO.Path]::GetFileName([string]$kopie)
-        $full = [string]$kopie
-        if ($full -notmatch '^[A-Za-z]:\\') { $full = Join-Path $Werkmap $full.TrimStart('\') }
-        if (Test-FullPath $full) { $link = (New-Object Uri $full).AbsoluteUri }
-        if ($link -and $link.Length -gt 2000) { $link = $null }
+        $name = @(([string]$kopie) -split '[\\/]')[-1]
+        if (-not (Get-CopyProblem ([string]$kopie))) {
+            $link = (New-Object Uri (Get-CopyPath ([string]$kopie))).AbsoluteUri
+            if ($link.Length -gt 2000) { $link = $null }
+        }
     }
     $style = if ($grey) { if ($link) { 'grijslink' } else { 'grijs' } } elseif ($link) { 'link' } else { 'gewoon' }
     return New-XlText $name $style $link
@@ -1683,6 +1759,15 @@ function New-XlDocument($vingerafdruk, $kopie, [bool]$grey = $false) {
 
 # Whole hundredths as Dutch text (1234,56), for an amount inside a sentence.
 function Format-Euro($value) { if ($null -eq $value) { return '' }; return (Format-Hundredths ([long]$value)).Replace('.', ',') }
+
+# DB-04: the source of a line's values: "Document", or per Correctie that counts the user and its date, with the field
+# and the Document's value.
+function Get-XlSource($correcties) {
+    $sources = @(@($correcties | Where-Object { $_ -and $_.staat -ne 'ingetrokken' }) | ForEach-Object {
+            "gebruiker, $($_.datum) ($($_.veld); Document: $(if ($null -eq $_.documentwaarde) { 'leeg' } else { Format-Euro $_.documentwaarde }))" })
+    if ($sources.Count) { return $sources -join '; ' }
+    return 'Document'
+}
 
 # DB-03: Vorderingen whose Document belongs to another Project, as Dutch lines; $filter limits it to one Project.
 function Get-ProjectMismatches([string]$filter) {
@@ -1729,7 +1814,7 @@ SELECT coalesce(json_group_object(d.id, f.naam || CASE WHEN r.rol IS NULL THEN '
 "@).Trim() | ConvertFrom-Json
     $invoices = @((Invoke-Change @"
 SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', f.id, 'vordering_id', f.vordering_id, 'nummer', f.nummer,
-  'excl_cent', f.excl_btw_cent, 'btw_cent', f.btw_cent, 'telt_mee', f.telt_mee, 'document_id', d.id, 'vingerafdruk', d.vingerafdruk, 'kopie', d.kopie_pad) AS x
+  'excl_cent', f.excl_btw_cent, 'btw_cent', f.btw_cent, 'telt_mee', f.telt_mee, 'document_id', d.id, 'vingerafdruk', d.vingerafdruk, 'kopie', d.kopie_pad, 'staat', d.staat) AS x
   FROM facturen f JOIN documenten d ON d.id = f.document_id WHERE d.project_id = $projectId ORDER BY f.id);
 "@).Trim() | ConvertFrom-Json | ForEach-Object { $_ })
     $script:roundingNotes = @()
@@ -1762,15 +1847,13 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
                 }
             }
             $charged = $postTotals[[long]$p.id]
-            $sources = @(@($p.correcties | Where-Object { $_ -and $_.staat -ne 'ingetrokken' }) | ForEach-Object {
-                    "gebruiker, $($_.datum) ($($_.veld); Document: $(if ($null -eq $_.documentwaarde) { 'leeg' } else { Format-Euro $_.documentwaarde }))" })
             if ($grey) { $left++ }
             Add-Rij $posten @((New-XlDocument $d.vingerafdruk $d.kopie $grey), (New-XlText $(if ($null -ne $p.pagina) { [string]$p.pagina }) $tx),
                 (New-XlText $p.nummer $tx), (New-XlText $p.tekst $tx), (New-XlText $p.soort $tx), (New-XlCent $p.prijs_cent $cx), (New-XlShare $p.btw_bp $px),
                 (New-XlShare $p.korting_bp $px), (New-XlText $p.voorwaarden $tx), (New-XlText $top $tx),
                 $(if ($charged) { New-XlShare $charged.aangerekend_bp $px }), $(if ($charged) { New-XlCent $charged.aangerekend_cent $cx }),
                 $(if ($charged) { New-XlCent $charged.rest_cent $cx }), (New-XlText $(if ($grey) { 'NIET MEEGETELD' } else { 'ja' }) $tx),
-                (New-XlText $p.waarom_niet $tx), (New-XlText $(if ($sources.Count) { $sources -join '; ' } else { 'Document' }) $tx))
+                (New-XlText $p.waarom_niet $tx), (New-XlText (Get-XlSource $p.correcties) $tx))
         }
     }
     foreach ($d in @($current | Where-Object { $_.vordering })) {
@@ -1779,7 +1862,7 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
             Add-Rij $posten @((New-XlDocument $d.vingerafdruk $d.kopie $true), (New-XlText $(if ($null -ne $r.pagina) { [string]$r.pagina }) 'grijs'),
                 (New-XlText $r.nummer 'grijs'), (New-XlText $r.tekst 'grijs'), (New-XlText "Vordering $($d.vordering.nummer)" 'grijs'),
                 (New-XlCent $r.bedrag_cent 'grijsbedrag'), (New-XlShare $r.btw_bp 'grijsprocent'), $null, $null, $null, (New-XlShare $r.aandeel_bp 'grijsprocent'), $null, $null,
-                (New-XlText 'NIET MEEGETELD' 'grijs'), (New-XlText $r.waarom_niet 'grijs'), (New-XlText 'Document' 'grijs'))
+                (New-XlText 'NIET MEEGETELD' 'grijs'), (New-XlText $r.waarom_niet 'grijs'), (New-XlText (Get-XlSource $r.correcties) 'grijs'))
         }
     }
 
@@ -1881,9 +1964,15 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
     }
     Add-Rij $overzicht @((New-XlText 'Totaal Vorderingen' 'kop'), (New-XlCent $sumExcl 'vetbedrag'), $(if ($vatKnown) { New-XlCent $sumVat 'vetbedrag' }),
         $(if ($vatKnown) { New-XlCent ($sumExcl + $sumVat) 'vetbedrag' }))
-    $fExcl = [long]0; $fVat = [long]0
-    foreach ($f in @($invoices | Where-Object { $_.telt_mee })) { $fExcl += [long]$f.excl_cent; $fVat += [long]$f.btw_cent }
-    Add-Rij $overzicht @((New-XlText 'Facturen die meetellen' 'kop'), (New-XlCent $fExcl 'vetbedrag'), (New-XlCent $fVat 'vetbedrag'), (New-XlCent ($fExcl + $fVat) 'vetbedrag'))
+    # The Facturen that count, without those of a Vervangen Document (as in totalen); an empty amount leaves its total
+    # empty, never 0 (as Totaal Vorderingen).
+    $fExcl = [long]0; $fVat = [long]0; $exclKnown = $true; $vatKnown = $true
+    foreach ($f in @($invoices | Where-Object { $_.telt_mee -and $_.staat -ne 'vervangen' })) {
+        if ($null -eq $f.excl_cent) { $exclKnown = $false } else { $fExcl += [long]$f.excl_cent }
+        if ($null -eq $f.btw_cent) { $vatKnown = $false } else { $fVat += [long]$f.btw_cent }
+    }
+    Add-Rij $overzicht @((New-XlText 'Facturen die meetellen' 'kop'), $(if ($exclKnown) { New-XlCent $fExcl 'vetbedrag' }), $(if ($vatKnown) { New-XlCent $fVat 'vetbedrag' }),
+        $(if ($exclKnown -and $vatKnown) { New-XlCent ($fExcl + $fVat) 'vetbedrag' }))
     $open = @($foutList | Where-Object { -not $_.afhandeling }).Count
     $foutSum = [long]0; foreach ($f in $foutList) { if ($null -ne $f.bedrag_cent) { $foutSum += [long]$f.bedrag_cent } }
     Add-Rij $overzicht @((New-XlText "Fouten: $($foutList.Count), waarvan $open zonder Afhandeling (zie Fouten)" 'kop'), (New-XlCent $foutSum 'vetbedrag'))
@@ -2001,6 +2090,11 @@ FROM projecten p JOIN klanten k ON k.id = p.klant_id WHERE p.id = $projectId;
     'document' {
         if ($Vingerafdruk -notmatch '^[0-9A-Fa-f]{64}\z') { Stop-Assistent "Niet gedaan: de vingerafdruk is geen SHA-256 (64 tekens 0-9 en a-f). $usage" }
         Test-Date $Datum
+        # The copy lies in the work folder and is of a known type: the report links to it (XLS-01).
+        if ($Kopie) {
+            $problem = Get-CopyProblem $Kopie
+            if ($problem) { Stop-Assistent "Niet gedaan: de kopie '$Kopie' kan ik niet vastleggen: $problem." }
+        }
         $projectId = Get-ProjectId $Project
         $values = @($projectId, (ConvertTo-SqlText $Vingerafdruk.ToLowerInvariant()),
             (ConvertTo-SqlText $(if ($Origineel) { $Origineel })), (ConvertTo-SqlText $(if ($Kopie) { $Kopie })),
@@ -2386,8 +2480,13 @@ COMMIT;
         if (-not (Test-FullPath $path) -or $path -notmatch '(?i)\.xlsx\z' -or -not [IO.Directory]::Exists([IO.Path]::GetDirectoryName($path))) {
             Stop-Assistent "Niet gedaan: '$path' is geen volledig pad van een .xlsx-bestand in een bestaande map. $usage"
         }
-        if ([IO.File]::Exists($path) -and (Test-Link $path)) { Stop-Assistent "Niet gedaan: '$path' is een koppeling, geen gewoon bestand." }
+        # Only inside the work folder, with no link on the way, and only over a report of this script.
+        $problem = Get-WorkProblem $path
+        if ($problem) { Stop-Assistent "Niet gedaan: '$path': $problem." }
         if (Test-Bezet $path) { Stop-Assistent "Bezet: '$path' is open. Sluit het bestand, dan schrijf ik het opnieuw. Er is niets geschreven." }
+        if ([IO.File]::Exists($path) -and -not (Test-OwnReport $path)) {
+            Stop-Assistent "Niet gedaan: '$path' bestaat al en is geen rapport van de assistent; dat overschrijf ik niet. Geef met -Bestand een andere naam."
+        }
         $bytes = Get-XlsxBytes (Get-RapportBladen $projectId) "Rapport $Project"
         if ((Write-Rapport $path $bytes) -eq 'bezet') { Stop-Assistent "Bezet: '$path' is open. Sluit het bestand, dan schrijf ik het opnieuw. Er is niets geschreven." }
         $note = if ($script:rapportFailures -gt 0) { " Let op: de controle vond $($script:rapportFailures) probleem/problemen; ze staan bovenaan Overzicht (zie: controle -Project)." } else { '' }
