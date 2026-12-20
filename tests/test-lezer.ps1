@@ -78,9 +78,15 @@ $l = Get-Lezing $fpG
 Test-That 'LZR-03 Postgroep totals that equal their own lines add up' ($r.code -eq 0 -and $r.out -match 'telt op' -and $l.leesstaat -eq 'gelezen') (Show $r)
 Test-That 'LZR-01 a Postgroep total and its lines keep their Postgroep' (@($l.totalen)[0].postgroep -ceq '1' -and @($l.posten)[2].postgroep -ceq '2') "$($l | ConvertTo-Json -Compress -Depth 5)"
 $r = Invoke-Werkmap 'controle' @('-Project', 'TS21-PRO')
-Test-That 'XLS-05 the check before Excel holds a Postgroep total against its own lines' ($r.out -notmatch "Totaal (afbraak|ruwbouw)") (Show $r)
+Test-That 'XLS-05 the check before Excel holds a Postgroep total against its own lines' ($r.code -eq 0 -and $r.out -notmatch "Totaal (afbraak|ruwbouw)") (Show $r)
 $r = Save-Lezing ($groepen.Replace('GROEP1', '16000'))
 Test-That 'LZR-03 a Postgroep total 10,00 over its lines is a gap, named by its label' ($r.code -eq 1 -and $r.out -match "'Totaal afbraak': gedrukt 16000, regels 15000, verschil 1000\b" -and $r.out -notmatch 'Totaal ruwbouw') (Show $r)
+$r = Save-Lezing ($groepen.Replace('GROEP1', '15000').Replace('"postgroep": "2", "label"', '"postgroep": 2, "label"'))
+Test-That 'LZR-01 a Postgroep written as a number is refused with one Dutch line (the Lezer writes it as text)' ($r.code -eq 1 -and $r.out -match "^Niet gedaan: .*'postgroep'.*geen tekst") (Show $r)
+# A Postgroep written once in another case or with spaces around it is the same Postgroep: no false gap.
+$named = $groepen.Replace('GROEP1', '15000').Replace('"postgroep": "1", "nummer"', '"postgroep": "a1", "nummer"').Replace('"postgroep": "1", "label"', '"postgroep": " A1 ", "label"')
+$r = Save-Lezing $named
+Test-That 'LZR-03 a Postgroep in another case or with spaces is held against the same lines' ($r.code -eq 0 -and $r.out -match 'telt op' -and $named.Contains('" A1 "') -and $named.Contains('"a1"')) (Show $r)
 
 # ---- LZR-02: the Documenten of a Project with their read state, so a Document is read once and a new version again
 $fpN = 'c4' * 32

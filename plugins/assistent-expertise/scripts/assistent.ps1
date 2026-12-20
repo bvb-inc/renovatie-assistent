@@ -405,9 +405,10 @@ function Get-Gaps($lines, $totals) {
             $rates = @($named | ForEach-Object { [long]$_.Groups[1].Value * 100 + $(if ($_.Groups[2].Success) { [long]$_.Groups[2].Value.PadRight(2, '0') } else { 0 }) })
             $scope = @($lines | Where-Object { $null -ne $_.btw_bp -and $rates -contains [long]$_.btw_bp })
         }
-        # A total of a Postgroep (LZR-01) covers the counted lines of that Postgroep only, on whatever page.
-        $group = [string]$t.postgroep
-        if ($group) { $scope = @($scope | Where-Object { [string]$_.postgroep -ceq $group }) }
+        # A total of a Postgroep (LZR-01) covers the counted lines of that Postgroep only, on whatever page. Written
+        # once in another case or with spaces around it, it is the same Postgroep (no false gap).
+        $group = ([string]$t.postgroep).Trim()
+        if ($group) { $scope = @($scope | Where-Object { [string]::Equals(([string]$_.postgroep).Trim(), $group, [StringComparison]::OrdinalIgnoreCase) }) }
         $sets = @(, $scope)
         if ($null -ne $t.pagina -and -not $group) {
             $sets += , @($scope | Where-Object { $_.pagina -eq $t.pagina })
@@ -1577,7 +1578,7 @@ CREATE INDEX IF NOT EXISTS verschillend_a ON verschillend (a_tabel, a_id);
 CREATE INDEX IF NOT EXISTS verschillend_post ON verschillend (post_id);
 '@
 
-# DB-11: the layout of this script is version 2 (PRAGMA user_version). A database in an older layout is upgraded at the
+# DB-11: the layout of this script is version 3 (PRAGMA user_version). A database in an older layout is upgraded at the
 # first verb, in one transaction, or nothing changes. Version 1: vorderingsregels gets meegeteld (1 for every line) and
 # waarom_niet; vorderingen is copied into the new table with its number as text, then its triggers come back.
 # Version 2: posten gets akkoord_id (the Akkoord Document of a meerwerk or minwerk Post); vragen is copied into a new
