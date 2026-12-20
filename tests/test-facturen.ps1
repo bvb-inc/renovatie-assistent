@@ -200,6 +200,67 @@ $r = Invoke-Werkmap 'akkoord' @('-Rij', $kleiner, '-Vingerafdruk', $fpA)
 $sloop = @((Get-Rows $xlsx 'Meer- en minprijzen' 'Document') | Where-Object { $_['Post'] -eq 'Sloopwerk' })
 Test-That 'AC3 a Post whose linked minwerk line has an Akkoord shows it, linked' ($r.code -eq 0 -and $sloop[0]['Akkoord'] -eq 'akkoord-mail.eml' -and (Get-Links $xlsx 3)["I$($sloop[0].rij)"] -match 'akkoord-mail\.eml$') "$(Show $r) $($sloop | ConvertTo-Json -Compress)"
 
+# ---- Review fix 1: a Factuur stored again changes only the fields the call gives
+function Get-Factuur([string]$nummer) {
+    [void](Invoke-Werkmap 'excel' @('-Project', 'TS26-PRO', '-Bestand', $xlsx))
+    return , @((Get-Rows $xlsx 'Facturen' 'Vordering') | Where-Object { $_['Factuur'] -eq $nummer })
+}
+$r = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpF1, '-Nummer', 'F-001', '-TeltMee', 'nee')
+$f1 = Get-Factuur 'F-001'
+Test-That 'AC1 a Factuur stored again with only -TeltMee keeps its Vordering and amounts, and the reply names what changed' ($r.code -eq 0 -and $r.out -match 'telt mee' -and $r.out -notmatch 'bedrag' -and
+    $f1.Count -eq 1 -and $f1[0]['Vordering'] -eq 'Vordering 2' -and $f1[0]['Factuur excl. btw'] -eq '200.00' -and $f1[0]['Factuur btw'] -eq '12.00' -and $f1[0]['Telt mee'] -eq 'nee') "$(Show $r) $($f1 | ConvertTo-Json -Compress)"
+[void](Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpF1, '-Nummer', 'F-001', '-TeltMee', 'ja'))
+
+# ---- Review fix 3: no money twice; a Factuur number can be corrected; the number is trimmed; a credit note is named
+$fpF2 = 'c2' * 32
+[void](Invoke-Werkmap 'document' @('-Project', 'TS26-PRO', '-Vingerafdruk', $fpF2, '-Kopie', 'Facturen\factuur-2.pdf'))
+$before = Get-AllRows
+$r = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpF2, '-Nummer', 'F-002', '-Vordering', '2', '-Bedrag', '20000')
+Test-That 'AC1 a second counting Factuur on a Vordering that has one is refused with one Dutch line naming it, nothing changed' ($r.code -eq 1 -and @($r.out -split "`r?`n" | Where-Object { $_ }).Count -eq 1 -and
+    $r.out -match '^Niet gedaan: .*F-001' -and (Get-AllRows) -ceq $before) (Show $r)
+$r = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpF2, '-Nummer', 'F-002', '-Vordering', '2', '-Bedrag', '20000', '-TeltMee', 'nee')
+Test-That 'AC1 a second Factuur on that Vordering that does not count is stored' ($r.code -eq 0) (Show $r)
+$r = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpF2, '-Nummer', 'F-002', '-TeltMee', 'ja')
+Test-That 'AC1 making it count while the other one counts is refused too' ($r.code -eq 1 -and $r.out -match 'F-001') (Show $r)
+$r = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpF1, '-Nummer', 'F-001', '-NieuwNummer', 'F-01')
+$f1 = Get-Factuur 'F-01'
+Test-That 'AC1 -NieuwNummer renames a stored Factuur and keeps the rest' ($r.code -eq 0 -and $f1.Count -eq 1 -and $f1[0]['Factuur excl. btw'] -eq '200.00' -and (Get-Factuur 'F-001').Count -eq 0) "$(Show $r) $($f1 | ConvertTo-Json -Compress)"
+[void](Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpF1, '-Nummer', 'F-003', '-TeltMee', 'nee'))
+$before = Get-AllRows
+$r = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpF1, '-Nummer', 'F-01', '-NieuwNummer', 'F-003')
+Test-That 'AC4 a new number that this Document already has is refused, nothing changed' ($r.code -eq 1 -and $r.out -match '^Niet gedaan: .*F-003' -and (Get-AllRows) -ceq $before) (Show $r)
+$r = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpF1, '-Nummer', 'F-404', '-NieuwNummer', 'F-405')
+Test-That 'AC4 renaming a Factuur that is not there is refused, nothing changed' ($r.code -eq 1 -and $r.out -match '^Niet gedaan: .*F-404' -and (Get-AllRows) -ceq $before) (Show $r)
+$r1 = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpF2, '-Nummer', 'F-9 ', '-TeltMee', 'nee')
+$r2 = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpF2, '-Nummer', 'F-9', '-Bedrag', '500')
+Test-That 'AC1 the number is stored trimmed: "F-9 " and "F-9" are one Factuur' ($r1.code -eq 0 -and $r2.code -eq 0 -and $r2.out -match 'bijgewerkt' -and (Get-Factuur 'F-9').Count -eq 1) "$(Show $r1) $(Show $r2)"
+$r = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpF2, '-Nummer', 'C-1', '-Bedrag', '-5000', '-Btw', '-300', '-TeltMee', 'nee')
+Test-That 'AC1 a negative amount is stored, and the reply says creditnota' ($r.code -eq 0 -and $r.out -match 'creditnota' -and (Get-Factuur 'C-1')[0]['Factuur excl. btw'] -eq '-50.00') (Show $r)
+
+# ---- Review fix 2: a kept line that is no longer meerwerk or minwerk loses its Akkoord, with one question
+$r = Save-Lezing "{ `"vingerafdruk`": `"$fpO`", `"posten`": [ { `"pagina`": 1, `"nummer`": `"1.1`", `"tekst`": `"Sloopwerk`", `"prijs_cent`": 100000, `"btw_bp`": 600 }, { `"pagina`": 2, `"nummer`": `"3.1`", `"tekst`": `"Extra stopcontact`", `"prijs_cent`": 12000, `"btw_bp`": 600 } ] }"
+$wd = (Invoke-Werkmap 'waarden' @('-Project', 'TS26-PRO')).out | ConvertFrom-Json
+$line = @(@($wd.documenten | Where-Object { $_.vingerafdruk -eq $fpO })[0].posten | Where-Object { $_.nummer -eq '3.1' })[0]
+$q = @(@(((Invoke-Werkmap 'vragen' @('-Project', 'TS26-PRO')).out | ConvertFrom-Json) | ForEach-Object { $_ }) | Where-Object { $_.soort -eq 'akkoord' })
+Test-That 'AC3 DB-09 a re-read that makes a meerwerk line an Offerte line clears its Akkoord and asks one question' ($r.code -eq 0 -and $line.id -eq [long]$meer -and $line.soort -eq 'offerte' -and $null -eq $line.akkoord -and
+    $q.Count -eq 1 -and $q[0].vraag -match 'Extra stopcontact') "$(Show $r) $($line | ConvertTo-Json -Compress) $($q | ConvertTo-Json -Compress -Depth 6)"
+[void](Invoke-Werkmap 'beantwoord' @('-Vraag', [string]$q[0].id, '-Antwoord', 'geen meerwerk meer'))
+
+# ---- Review fix 4: an Akkoord link can be removed; a Vervangen Document is no Akkoord
+$r = Invoke-Werkmap 'akkoord' @('-Rij', $kleiner, '-Geen')
+[void](Invoke-Werkmap 'excel' @('-Project', 'TS26-PRO', '-Bestand', $xlsx))
+$sloop = @((Get-Rows $xlsx 'Meer- en minprijzen' 'Document') | Where-Object { $_['Post'] -eq 'Sloopwerk' })
+Test-That 'AC3 akkoord -Geen removes the link: the row shows geen Akkoord again' ($r.code -eq 0 -and $sloop[0]['Akkoord'] -eq 'geen Akkoord') "$(Show $r) $($sloop | ConvertTo-Json -Compress)"
+$fpA3 = 'a3' * 32; $fpA4 = 'a4' * 32
+[void](Invoke-Werkmap 'document' @('-Project', 'TS26-PRO', '-Vingerafdruk', $fpA3, '-Kopie', 'Akkoorden\oud.eml'))
+[void](Invoke-Werkmap 'document' @('-Project', 'TS26-PRO', '-Vingerafdruk', $fpA4, '-Kopie', 'Akkoorden\nieuw.eml'))
+[void](Invoke-Werkmap 'vervangen' @('-Vingerafdruk', $fpA3, '-Nieuw', $fpA4))
+$before = Get-AllRows
+$r = Invoke-Werkmap 'akkoord' @('-Rij', $kleiner, '-Vingerafdruk', $fpA3)
+Test-That 'AC4 a Vervangen Document as Akkoord is refused with one Dutch line, nothing changed' ($r.code -eq 1 -and $r.out -match '^Niet gedaan: .*vervangen' -and (Get-AllRows) -ceq $before) (Show $r)
+$r = Invoke-Werkmap 'akkoord' @('-Rij', $kleiner, '-Vingerafdruk', $fpA4, '-Geen')
+Test-That 'AC4 akkoord with both a Document and -Geen is refused' ($r.code -eq 1 -and $r.out -match '^Niet gedaan' -and (Get-AllRows) -ceq $before) (Show $r)
+
 # ---- AC4: wrong input is refused with one Dutch line and changes nothing
 $unknownFp = '9' * 64
 $wrong = @(
@@ -215,9 +276,11 @@ $wrong = @(
     @('rol that is no role', 'rol', @('-Project', 'TS26-PRO', '-Firma', $bouw, '-Rol', 'leverancier'), 'eigen bedrijf, onderaannemer of derde'),
     @('documentfirma of an unknown Document', 'documentfirma', @('-Vingerafdruk', $unknownFp, '-Firma', $bouw), 'geen Document'),
     @('documentfirma with an unknown company', 'documentfirma', @('-Vingerafdruk', $fpD, '-Firma', '999'), 'geen Firma 999'),
-    @('akkoord with an unknown Document', 'akkoord', @('-Rij', $meer, '-Vingerafdruk', $unknownFp), 'geen Document'),
+    @('akkoord with an unknown Document', 'akkoord', @('-Rij', $kleiner, '-Vingerafdruk', $unknownFp), 'geen Document'),
     @('akkoord on an unknown Post', 'akkoord', @('-Rij', '99999', '-Vingerafdruk', $fpA), 'geen Post'),
-    @('akkoord with a Document of another Project', 'akkoord', @('-Rij', $meer, '-Vingerafdruk', $fpX), 'ander Project')
+    @('akkoord -Geen on an unknown Post', 'akkoord', @('-Rij', '99999', '-Geen'), 'geen Post'),
+    @('akkoord with a Document of another Project', 'akkoord', @('-Rij', $kleiner, '-Vingerafdruk', $fpX), 'ander Project'),
+    @('factuur with an empty new number', 'factuur', @('-Vingerafdruk', $fpF1, '-Nummer', 'F-01', '-NieuwNummer', ' '), 'nieuwe Factuurnummer')
 )
 foreach ($c in $wrong) {
     $before = Get-AllRows

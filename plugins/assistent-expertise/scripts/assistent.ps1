@@ -54,7 +54,9 @@ param(
     [string]$Rol,
     [string]$Vordering,
     [string]$Btw,
-    [string]$TeltMee
+    [string]$TeltMee,
+    [string]$NieuwNummer,
+    [switch]$Geen
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
@@ -69,8 +71,8 @@ $usage = "Gebruik: assistent.ps1 <opdracht> -Werkmap '<werkmap>' ...; opdrachten
     "projectgegevens -Code; coordinatiefee -Code -Aandeel <honderdsten %> -Telt <wat telt mee>; " +
     "document -Project <code> -Vingerafdruk [-Origineel] [-Kopie] [-Datum jjjj-mm-dd]; " +
     "rol -Project <code> -Firma <nummer> -Rol 'eigen bedrijf'|onderaannemer|derde; documentfirma -Vingerafdruk -Firma <nummer>; " +
-    "factuur -Vingerafdruk <factuurdocument> -Nummer <factuurnummer> [-Vordering <7 of 7.1>] [-Bedrag <excl. btw, cent>] [-Btw <cent>] [-TeltMee ja|nee]; " +
-    "akkoord -Rij <meerwerk- of minwerkpost> -Vingerafdruk <Akkoord-document>; " +
+    "factuur -Vingerafdruk <factuurdocument> -Nummer <factuurnummer> [-NieuwNummer <juist nummer>] [-Vordering <7 of 7.1>] [-Bedrag <excl. btw, cent>] [-Btw <cent>] [-TeltMee ja|nee]; " +
+    "akkoord -Rij <meerwerk- of minwerkpost> -Vingerafdruk <Akkoord-document> | -Geen; " +
     "opslaan -Bestand <lezing.json> [-TeltNietOp]; lezing -Vingerafdruk; waarden -Project; " +
     "fase -Project <code> -Nummer <vordering: 7 of 7.1> -Fase verstuurd|goedgekeurd|gefactureerd; " +
     "correctie -Tabel posten|vorderingsregels -Rij -Veld -Waarde -Reden [-Fout]; koppel -Tabel -Rij -Post -Door Claude|gebruiker; " +
@@ -887,8 +889,14 @@ INSERT INTO vragen (soort, document_id, gegevens, gesteld_op)
 UPDATE $t SET post_id = NULL, gekoppeld_door = NULL WHERE post_id IN (SELECT id FROM temp.weg_posten);
 "@)
     }
+    # A kept line that is no longer meerwerk or minwerk loses its Akkoord, with one question (as a line that goes).
     [void]$sql.AppendLine(@"
+INSERT INTO vragen (soort, document_id, gegevens, gesteld_op)
+  SELECT 'akkoord', $d, json_object('regel', json($(Get-LineJson 'posten' 'x')), 'akkoord', json_object('vingerafdruk', a.vingerafdruk, 'kopie', a.kopie_pad), 'nieuwe_soort', np.soort), '$today'
+  FROM posten x JOIN documenten a ON a.id = x.akkoord_id JOIN temp.paar_posten pp ON pp.id = x.id JOIN temp.nieuw_posten np ON np.volg = pp.volg
+  WHERE np.soort NOT IN ('meerwerk', 'minwerk') ORDER BY x.id;
 UPDATE posten SET pagina = n.pagina, btw_bp = n.btw_bp, korting_bp = n.korting_bp, voorwaarden = n.voorwaarden, soort = n.soort,
+  akkoord_id = CASE WHEN n.soort IN ('meerwerk', 'minwerk') THEN posten.akkoord_id END,
   meegeteld = n.meegeteld, waarom_niet = n.waarom_niet, volgorde = n.volg
   FROM (SELECT pp.id AS rij, np.* FROM temp.paar_posten pp JOIN temp.nieuw_posten np ON np.volg = pp.volg) AS n WHERE posten.id = n.rij;
 DELETE FROM posten WHERE id IN (SELECT id FROM temp.weg_posten);
@@ -2464,38 +2472,83 @@ COMMIT;
     }
     'factuur' {
         # XLS-02: a Factuur in Document -Vingerafdruk, linked to Vordering -Vordering of that Document's Project (none:
-        # a Voorschot or a Derde's Factuur). The same Document and Factuur number stored again updates its row.
+        # a Voorschot or a Derde's Factuur). The number is stored trimmed. The same Document and Factuur number stored
+        # again changes only the fields the call gives; -NieuwNummer corrects its number. No money twice: a Vordering
+        # has at most one Factuur that counts (Facturen of a Vervangen Document aside). A negative amount is allowed
+        # (a creditnota) and named in the reply.
         if ($Vingerafdruk -notmatch '^[0-9A-Fa-f]{64}\z') { Stop-Assistent "Niet gedaan: de vingerafdruk is geen SHA-256. $usage" }
         if (-not $Nummer -or -not $Nummer.Trim()) { Stop-Assistent "Niet gedaan: geef het Factuurnummer met -Nummer. $usage" }
+        $number = $Nummer.Trim()
+        $rename = $PSBoundParameters.ContainsKey('NieuwNummer')
+        if ($rename -and (-not $NieuwNummer -or -not $NieuwNummer.Trim())) { Stop-Assistent "Niet gedaan: geef het nieuwe Factuurnummer met -NieuwNummer (letters of cijfers). $usage" }
+        $newNumber = if ($rename) { $NieuwNummer.Trim() } else { $null }
         if ($Vordering -and $Vordering -cnotmatch $vorderingnummer) { Stop-Assistent "Niet gedaan: Vordering '$Vordering' is geen Vorderingnummer; geef het zoals het staat opgeslagen (7, 7.1)." }
-        $excl = if ($Bedrag) { [string](ConvertTo-Whole $Bedrag 'Bedrag (excl. btw, in hele cent)') } else { 'NULL' }
-        $vat = if ($Btw) { [string](ConvertTo-Whole $Btw 'Btw (in hele cent)') } else { 'NULL' }
-        $counts = switch -CaseSensitive ([string]$TeltMee) { '' { '1' } 'ja' { '1' } 'nee' { '0' } default { Stop-Assistent "Niet gedaan: -TeltMee '$TeltMee' kan niet; kies ja of nee." } }
+        $excl = if ($Bedrag) { [string](ConvertTo-Whole $Bedrag 'Bedrag (excl. btw, in hele cent)') } else { $null }
+        $vat = if ($Btw) { [string](ConvertTo-Whole $Btw 'Btw (in hele cent)') } else { $null }
+        $counts = switch -CaseSensitive ([string]$TeltMee) { '' { $null } 'ja' { '1' } 'nee' { '0' } default { Stop-Assistent "Niet gedaan: -TeltMee '$TeltMee' kan niet; kies ja of nee." } }
         $fp = ConvertTo-SqlText $Vingerafdruk.ToLowerInvariant()
         $doc = "(SELECT id FROM documenten WHERE vingerafdruk = $fp)"
-        $claim = if ($Vordering) { "(SELECT v.id FROM vorderingen v JOIN documenten d ON d.project_id = v.project_id WHERE d.vingerafdruk = $fp AND v.nummer = $(ConvertTo-SqlText $Vordering))" } else { 'NULL' }
+        $numSql = ConvertTo-SqlText $number
+        $old = "(SELECT min(id) FROM facturen WHERE document_id = $doc AND nummer = $numSql)"
+        $claim = "(SELECT v.id FROM vorderingen v JOIN documenten d ON d.project_id = v.project_id WHERE d.vingerafdruk = $fp AND v.nummer = $(ConvertTo-SqlText $Vordering))"
+        # The values after this call: a given option, else the stored value, else the default of a new Factuur.
+        $claimAfter = if ($Vordering) { $claim } else { "(SELECT vordering_id FROM facturen WHERE id = $old)" }
+        $countsAfter = if ($null -ne $counts) { $counts } else { "coalesce((SELECT telt_mee FROM facturen WHERE id = $old), 1)" }
+        $twice = "(SELECT 'Vordering ' || v.nummer || ' heeft al een Factuur die meetelt: ''' || f.nummer || '''; zet een van beide op -TeltMee nee, of vervang het oude Document (vervangen)' " +
+            "FROM facturen f JOIN vorderingen v ON v.id = f.vordering_id JOIN documenten fd ON fd.id = f.document_id " +
+            "WHERE f.vordering_id = $claimAfter AND f.telt_mee = 1 AND fd.staat <> 'vervangen' AND f.id IS NOT $old ORDER BY f.id LIMIT 1)"
         $check = "CASE WHEN $doc IS NULL THEN 'er is geen Document met vingerafdruk $Vingerafdruk'" +
-            $(if ($Vordering) { " WHEN $claim IS NULL THEN 'het Project van dit Document heeft geen Vordering $Vordering'" } else { '' }) + " ELSE 'ok' END"
-        $same = "document_id = $doc AND nummer = $(ConvertTo-SqlText $Nummer)"
+            $(if ($Vordering) { " WHEN $claim IS NULL THEN 'het Project van dit Document heeft geen Vordering $Vordering'" } else { '' }) +
+            $(if ($rename) { " WHEN $old IS NULL THEN 'dit Document heeft geen Factuur ''' || $numSql || ''' om te hernoemen'" +
+                " WHEN $(ConvertTo-SqlText $newNumber) <> $numSql AND EXISTS (SELECT 1 FROM facturen WHERE document_id = $doc AND nummer = $(ConvertTo-SqlText $newNumber)) THEN 'dit Document heeft al een Factuur ''' || $(ConvertTo-SqlText $newNumber) || ''''" } else { '' }) +
+            " WHEN $countsAfter = 1 AND $twice IS NOT NULL THEN $twice ELSE 'ok' END"
+        $set = @()
+        $said = @()
+        if ($rename) { $set += "nummer = $(ConvertTo-SqlText $newNumber)"; $said += "nummer nu '$newNumber'" }
+        if ($Vordering) { $set += "vordering_id = $claim"; $said += "Vordering $Vordering" }
+        if ($null -ne $excl) { $set += "excl_btw_cent = $excl"; $said += "bedrag excl. btw $(Format-Euro $excl)" }
+        if ($null -ne $vat) { $set += "btw_cent = $vat"; $said += "btw $(Format-Euro $vat)" }
+        if ($null -ne $counts) { $set += "telt_mee = $counts"; $said += "telt mee: $(if ($counts -eq '1') { 'ja' } else { 'nee' })" }
+        $update = if ($set.Count) { "UPDATE facturen SET $($set -join ', ') WHERE id = $old AND ($check) = 'ok';" } else { '' }
         $out = (Invoke-Change @"
 BEGIN IMMEDIATE;
 SELECT $check;
-SELECT CASE WHEN EXISTS (SELECT 1 FROM facturen WHERE $same) THEN 'weer' ELSE 'nieuw' END;
-UPDATE facturen SET vordering_id = $claim, excl_btw_cent = $excl, btw_cent = $vat, telt_mee = $counts
-  WHERE id = (SELECT min(id) FROM facturen WHERE $same) AND ($check) = 'ok';
+SELECT CASE WHEN $old IS NOT NULL THEN 'weer' ELSE 'nieuw' END;
+$update
 INSERT INTO facturen (document_id, vordering_id, nummer, excl_btw_cent, btw_cent, telt_mee)
-  SELECT $doc, $claim, $(ConvertTo-SqlText $Nummer), $excl, $vat, $counts WHERE ($check) = 'ok' AND NOT EXISTS (SELECT 1 FROM facturen WHERE $same);
+  SELECT $doc, $(if ($Vordering) { $claim } else { 'NULL' }), $numSql, $(if ($null -ne $excl) { $excl } else { 'NULL' }), $(if ($null -ne $vat) { $vat } else { 'NULL' }), $(if ($null -ne $counts) { $counts } else { '1' })
+  WHERE ($check) = 'ok' AND NOT EXISTS (SELECT 1 FROM facturen WHERE document_id = $doc AND nummer = $numSql);
 COMMIT;
 "@).Trim() -split "`r?`n"
         if ($out[0] -ne 'ok') { Stop-Assistent "Niet gedaan: $($out[0]). Er is niets veranderd." }
-        $what = "Factuur '$Nummer'" + $(if ($Vordering) { " bij Vordering $Vordering" } else { ' zonder Vordering' }) + "; telt mee: $(if ($counts -eq '1') { 'ja' } else { 'nee' })"
-        if ($out[1] -eq 'weer') { [Console]::Out.WriteLine("$what bestond al en is bijgewerkt.") }
-        else { [Console]::Out.WriteLine("$what opgeslagen.") }
+        $credit = if (($null -ne $excl -and [long]$excl -lt 0) -or ($null -ne $vat -and [long]$vat -lt 0)) { ' Een negatief bedrag: dit is een creditnota.' } else { '' }
+        if ($out[1] -eq 'weer') {
+            if ($said.Count) { [Console]::Out.WriteLine("Factuur '$number' bestond al en is bijgewerkt: $($said -join '; ').$credit") }
+            else { [Console]::Out.WriteLine("Factuur '$number' bestond al; er is niets veranderd.") }
+        } else {
+            $what = "Factuur '$number'" + $(if ($Vordering) { " bij Vordering $Vordering" } else { ' zonder Vordering' }) + "; telt mee: $(if ($counts -eq '0') { 'nee' } else { 'ja' })"
+            [Console]::Out.WriteLine("$what opgeslagen.$credit")
+        }
     }
     'akkoord' {
         # Plan section 9: the Akkoord of a meerwerk or minwerk Post (-Rij, a line of posten) is Document -Vingerafdruk
         # of the same Project, such as a mail of the Klant. A decision: a re-read keeps it, or asks (DB-09). A new
-        # Akkoord on the same line replaces the old one. Meer- en minprijzen shows it.
+        # Akkoord on the same line replaces the old one; -Geen removes it. A Vervangen Document is no Akkoord: give its
+        # newest version. Meer- en minprijzen shows it.
+        if ($Geen) {
+            if ($Vingerafdruk) { Stop-Assistent "Niet gedaan: geef -Vingerafdruk of -Geen, niet allebei." }
+            $row = ConvertTo-Whole $Rij 'Rij'
+            $out = (Invoke-Change @"
+BEGIN IMMEDIATE;
+SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM posten WHERE id = $row) THEN 'er is geen Post met rij $row' WHEN (SELECT akkoord_id FROM posten WHERE id = $row) IS NULL THEN 'geen' ELSE 'ok' END;
+UPDATE posten SET akkoord_id = NULL WHERE id = $row;
+COMMIT;
+"@).Trim()
+            if ($out -eq 'geen') { [Console]::Out.WriteLine("Post $row had geen Akkoord; er is niets veranderd.") }
+            elseif ($out -ne 'ok') { Stop-Assistent "Niet gedaan: $out. Er is niets veranderd." }
+            else { [Console]::Out.WriteLine("Akkoord van Post $row verwijderd: de Post heeft nu geen Akkoord.") }
+            break
+        }
         if ($Vingerafdruk -notmatch '^[0-9A-Fa-f]{64}\z') { Stop-Assistent "Niet gedaan: de vingerafdruk is geen SHA-256. $usage" }
         $row = ConvertTo-Whole $Rij 'Rij'
         $fp = ConvertTo-SqlText $Vingerafdruk.ToLowerInvariant()
@@ -2506,6 +2559,7 @@ CASE
   WHEN (SELECT soort FROM posten WHERE id = $row) NOT IN ('meerwerk', 'minwerk') THEN 'rij $row is geen meerwerk of minwerk; alleen meerwerk of minwerk krijgt een Akkoord'
   WHEN $doc IS NULL THEN 'er is geen Document met vingerafdruk $Vingerafdruk'
   WHEN (SELECT project_id FROM documenten WHERE id = $doc) <> $(Get-RowProjectSql 'posten' $row) THEN 'het Document en de Post horen bij een ander Project'
+  WHEN (SELECT staat FROM documenten WHERE id = $doc) = 'vervangen' THEN 'dit Document is vervangen; geef de nieuwste versie als Akkoord'
   ELSE 'ok' END
 "@
         $out = (Invoke-Change @"
@@ -2638,7 +2692,9 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
       ' waren als verschillend gemarkeerd; een van beide staat niet meer in de nieuwe lezing. Kijk opnieuw (gelijkend).'
     WHEN 'akkoord' THEN 'De regel ' || coalesce(q.gegevens ->> '$.regel.nummer', '') || ' ' || (q.gegevens ->> '$.regel.tekst') ||
       ' had als Akkoord ' || coalesce(q.gegevens ->> '$.akkoord.kopie', substr(q.gegevens ->> '$.akkoord.vingerafdruk', 1, 12)) ||
-      '; ze staat niet meer in de nieuwe lezing. Bij welke regel hoort dat Akkoord nu? Koppel het opnieuw (akkoord).'
+      CASE WHEN q.gegevens ->> '$.nieuwe_soort' IS NULL THEN '; ze staat niet meer in de nieuwe lezing.'
+        ELSE '; de nieuwe lezing maakt ze ' || (q.gegevens ->> '$.nieuwe_soort') || ', geen meerwerk of minwerk meer, dus het Akkoord is losgemaakt.' END ||
+      ' Bij welke regel hoort dat Akkoord nu? Koppel het opnieuw (akkoord).'
     ELSE 'Correctie ' || q.correctie_id || ': de gebruiker gaf ' || (q.gegevens ->> '$.veld') || ' ' || (q.gegevens ->> '$.eigen_waarde') ||
       ' (' || (q.gegevens ->> '$.datum') || '); ' || CASE q.gegevens ->> '$.grond' WHEN 'herlezing' THEN 'een nieuwe lezing van het Document'
       ELSE 'het nieuwe Document' END || ' zegt ' || coalesce(q.gegevens ->> '$.nieuwe_waarde', 'niets') ||
