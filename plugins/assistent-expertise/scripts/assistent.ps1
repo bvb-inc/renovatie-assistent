@@ -1998,10 +1998,22 @@ function Write-Startcontrole([string[]]$lines, [switch]$Stop) {
     foreach ($l in $lines) { [Console]::Out.WriteLine($l) }
 }
 
-# A text in single quotes for a PowerShell command line. PowerShell reads the curly quotes (U+2018 to U+201B) as
-# single quotes too, so each of them is doubled like ', and the text stays one string, whatever a folder is named.
-$singleQuotes = "['" + [char]0x2018 + [char]0x2019 + [char]0x201A + [char]0x201B + ']'
-function ConvertTo-Quoted([string]$text) { return "'" + [regex]::Replace($text, $singleQuotes, '$0$0') + "'" }
+# A text as one argument of a PowerShell command line that reads back exactly, whatever a folder is named: plain
+# ASCII in single quotes (each ' doubled), every other letter as [char]0xNNNN, joined with +. A curly quote (U+2018 to
+# U+201B) is never put inside the quotes, where Windows PowerShell 5.1 can read it as a straight one, and the line
+# stays ASCII, so no code page can change it. The same function is in undo.ps1 (each plugin has its own folder).
+function ConvertTo-Quoted([string]$text) {
+    $parts = @(); $plain = ''
+    foreach ($c in $text.ToCharArray()) {
+        if ([int]$c -ge 32 -and [int]$c -le 126) { $plain += $c; continue }
+        if ($plain -or -not $parts) { $parts += "'" + $plain.Replace("'", "''") + "'" }
+        $plain = ''
+        $parts += '[char]0x' + ([int]$c).ToString('X4')
+    }
+    if ($plain -or -not $parts) { $parts += "'" + $plain.Replace("'", "''") + "'" }
+    if ($parts.Count -eq 1) { return $parts[0] }
+    return '(' + ($parts -join ' + ') + ')'
+}
 
 # A size as the user reads it: 512 B, 1,5 kB, 2,0 MB (Dutch decimal comma).
 function Format-Grootte([long]$bytes) {

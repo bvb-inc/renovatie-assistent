@@ -36,6 +36,20 @@ function Get-Installed([string]$name, [string]$file) {
     if (-not $file) { return $path }
     return Join-Path $path $file
 }
+# The value of one argument of a parsed command line, for the only forms a quoted path may take: a string in single
+# quotes, or ('text' + [char]0xNNNN + ...). Anything else (a variable, a call) throws. Same as in test-onderhoud.ps1.
+function Get-ArgumentValue($ast) {
+    if ($ast -is [Management.Automation.Language.StringConstantExpressionAst] -and $ast.StringConstantType -eq 'SingleQuoted') { return $ast.Value }
+    if ($ast -is [Management.Automation.Language.ParenExpressionAst] -and @($ast.Pipeline.PipelineElements).Count -eq 1) {
+        return Get-ArgumentValue $ast.Pipeline.PipelineElements[0].Expression
+    }
+    if ($ast -is [Management.Automation.Language.BinaryExpressionAst] -and $ast.Operator -eq 'Plus') {
+        return [string](Get-ArgumentValue $ast.Left) + [string](Get-ArgumentValue $ast.Right)
+    }
+    if ($ast -is [Management.Automation.Language.ConvertExpressionAst] -and $ast.Type.TypeName.Name -eq 'char' -and
+        $ast.Child -is [Management.Automation.Language.ConstantExpressionAst] -and $ast.Child.Value -is [int]) { return [string][char]$ast.Child.Value }
+    throw ('not a quoted text: ' + $ast.Extent.Text)
+}
 # Nothing changed: no work folder, no plugin list, no icon.
 function Test-Untouched([string]$werkmap) {
     return (-not (Test-Path -LiteralPath $werkmap)) -and (-not (Test-Path (Join-Path $config 'plugins'))) -and
@@ -323,18 +337,40 @@ try {
     } finally { $env:Path = $savedPath; $env:CLAUDE_CONFIG_DIR = $config }
 
     # Review fix 2 (UND-02): the "after ja" line stays one valid command when a folder name holds a single quote,
-    # straight or curly.
-    $odd = Join-Path $root ("home\D'Hondt" + [char]0x2019 + 's map')
+    # straight or curly, or another letter outside ASCII; the value read back must be the folder name char for char,
+    # and the line itself ASCII, so no code page can change it on the way.
+    $odd = Join-Path $root ("home\D'Hondt" + [char]0x2019 + 's map ' + [char]0x2018 + [char]0x201A + [char]0x201B + ' caf' + [char]0x00E9)
     New-Item -ItemType Directory -Force -Path (Join-Path $odd '.claude') | Out-Null
     [IO.File]::WriteAllText((Join-Path $odd '.claude\settings.json'), '{"enabledPlugins":{"assistent-basis@renovatie-assistent":true}}')
-    $r = Invoke-Script $undo @('-Werkmap', $odd, '-Bureaublad', $desk)
-    $line = @($r.out -split "`r?`n" | Where-Object { $_ -match '^Er is niets veranderd\. Na ja: ' })[0]
-    $tokens = $null; $errors = $null
-    $ast = [Management.Automation.Language.Parser]::ParseInput(($line -replace '^Er is niets veranderd\. Na ja: ', '' -replace '<keuze>', 'alles'), [ref]$tokens, [ref]$errors)
-    $parts = @($ast.EndBlock.Statements[0].PipelineElements[0].CommandElements)
-    $values = @{}
-    for ($i = 0; $i -lt $parts.Count - 1; $i++) { if ($parts[$i] -is [Management.Automation.Language.CommandParameterAst]) { $values[$parts[$i].ParameterName] = $parts[$i + 1].Value } }
-    Test-That 'UND-02: the after-ja line parses with a quote in the folder name' ($errors.Count -eq 0 -and $values['Werkmap'] -eq $odd -and $values['File'] -eq $undo) $line
+    # The console's code page decides how the output reaches the caller: 850 turns a curly quote into a straight one
+    # (found in fix round 2: the same suite passed under 65001 and failed under 850). So it runs under both.
+    $env:RA_UNDO = $undo; $env:RA_ODD = $odd; $env:RA_DESK = $desk
+    try {
+        foreach ($page in @(65001, 850)) {
+            $out = & powershell -NoProfile -Command ("[Console]::OutputEncoding = [Text.Encoding]::GetEncoding($page); " +
+                '& powershell -NoProfile -ExecutionPolicy Bypass -File $env:RA_UNDO -Werkmap $env:RA_ODD -Bureaublad $env:RA_DESK') 2>&1 | Out-String
+            $line = [string]@($out -split "`r?`n" | Where-Object { $_ -match '^Er is niets veranderd\. Na ja: ' })[0]
+            $tokens = $null; $errors = $null
+            $ast = [Management.Automation.Language.Parser]::ParseInput(($line -replace '^Er is niets veranderd\. Na ja: ', '' -replace '<keuze>', 'alles'), [ref]$tokens, [ref]$errors)
+            $parts = @($ast.EndBlock.Statements | Select-Object -First 1 | ForEach-Object { $_.PipelineElements[0].CommandElements })
+            $values = @{}
+            for ($i = 0; $i -lt $parts.Count - 1; $i++) {
+                if ($parts[$i] -is [Management.Automation.Language.CommandParameterAst]) { try { $values[$parts[$i].ParameterName] = Get-ArgumentValue $parts[$i + 1] } catch { } }
+            }
+            Test-That "UND-02: the after-ja line parses with a quote in the folder name, char for char (code page $page)" ($line -and $errors.Count -eq 0 -and
+                [string]::Equals($values['Werkmap'], $odd, [StringComparison]::Ordinal) -and [string]::Equals($values['File'], $undo, [StringComparison]::Ordinal) -and
+                -not ($line.ToCharArray() | Where-Object { [int]$_ -gt 126 })) $out
+        }
+    } finally { Remove-Item Env:RA_UNDO, Env:RA_ODD, Env:RA_DESK -ErrorAction SilentlyContinue }
+    # One rule for both scripts: each plugin installs in a folder of its own, so undo.ps1 holds a copy of the quoting
+    # function of assistent.ps1; the two must stay the same text.
+    $assistentScript = Join-Path $repo 'plugins\assistent-expertise\scripts\assistent.ps1'
+    function Get-FunctionText([string]$path) {
+        $ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$null)
+        return @($ast.FindAll({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'ConvertTo-Quoted' }, $true))[0].Extent.Text
+    }
+    $one = Get-FunctionText $undo; $two = Get-FunctionText $assistentScript
+    Test-That 'UND-02: undo.ps1 and assistent.ps1 quote with the same function' ($one -and [string]::Equals($one, $two, [StringComparison]::Ordinal))
 } catch {
     # An error stops the run: it must count as a failure, never as "0 failed".
     $fail++; "FAIL  error: $_"

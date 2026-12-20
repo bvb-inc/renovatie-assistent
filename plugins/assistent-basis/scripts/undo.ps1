@@ -20,6 +20,23 @@ $settings = [IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json
 if (-not ($settings.enabledPlugins -and $settings.enabledPlugins.PSObject.Properties[$plugin])) { Stop-Undo 'Geen werkmap van de assistent gevonden.' }
 $hasExpertise = [bool]$settings.enabledPlugins.PSObject.Properties[$pluginX]
 
+# A text as one argument of a PowerShell command line that reads back exactly, whatever a folder is named: plain
+# ASCII in single quotes (each ' doubled), every other letter as [char]0xNNNN, joined with +. A curly quote (U+2018 to
+# U+201B) is never put inside the quotes, where Windows PowerShell 5.1 can read it as a straight one, and the line
+# stays ASCII, so no code page can change it. The same function is in assistent.ps1 (each plugin has its own folder).
+function ConvertTo-Quoted([string]$text) {
+    $parts = @(); $plain = ''
+    foreach ($c in $text.ToCharArray()) {
+        if ([int]$c -ge 32 -and [int]$c -le 126) { $plain += $c; continue }
+        if ($plain -or -not $parts) { $parts += "'" + $plain.Replace("'", "''") + "'" }
+        $plain = ''
+        $parts += '[char]0x' + ([int]$c).ToString('X4')
+    }
+    if ($plain -or -not $parts) { $parts += "'" + $plain.Replace("'", "''") + "'" }
+    if ($parts.Count -eq 1) { return $parts[0] }
+    return '(' + ($parts -join ' + ') + ')'
+}
+
 # UND-01, UND-02: the choices and, for each, what goes and what stays. Nothing changes without -Ja.
 $keep = 'CLAUDE.md met je afspraken, de database, de kopieen, de Excel-bestanden en al je andere mappen en bestanden'
 $goAll = 'de modules, hun catalogus, de toelatingsregels, de reservebewaking, de instellingen van de assistent, het icoon'
@@ -34,13 +51,8 @@ if (-not $Ja) {
     }
     Write-Output "Bij alles gaat weg: $goAll."
     Write-Output "Bij alles blijft: $keep."
-    # Each path in single quotes, every single quote in it doubled, the curly ones (U+2018 to U+201B) too: PowerShell
-    # reads those as single quotes as well. So the line stays one valid command whatever a folder is named.
-    $quotes = "['" + [char]0x2018 + [char]0x2019 + [char]0x201A + [char]0x201B + ']'
-    $file = "'" + [regex]::Replace($PSCommandPath, $quotes, '$0$0') + "'"
-    $folder = "'" + [regex]::Replace($Werkmap, $quotes, '$0$0') + "'"
-    Write-Output ("Er is niets veranderd. Na ja: powershell -NoProfile -ExecutionPolicy Bypass -File " + $file +
-        " -Werkmap " + $folder + " -Wat <keuze> -Ja")
+    Write-Output ("Er is niets veranderd. Na ja: powershell -NoProfile -ExecutionPolicy Bypass -File " + (ConvertTo-Quoted $PSCommandPath) +
+        " -Werkmap " + (ConvertTo-Quoted $Werkmap) + " -Wat <keuze> -Ja")
     exit 0
 }
 if (@('expertise', 'alles') -notcontains $Wat) { Stop-Undo 'Kies wat weg mag met -Wat expertise of -Wat alles. Er is niets veranderd.' }

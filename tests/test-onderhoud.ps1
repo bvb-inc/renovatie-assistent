@@ -77,6 +77,20 @@ function Get-ListPath($r) {
     if ($ja.Count -eq 1 -and $ja[0] -match " -Bestand '([^']+)'$") { return $Matches[1] }
     return ''
 }
+# The value of one argument of a parsed command line, for the only forms a quoted path may take: a string in single
+# quotes, or ('text' + [char]0xNNNN + ...). Anything else (a variable, a call) throws.
+function Get-ArgumentValue($ast) {
+    if ($ast -is [Management.Automation.Language.StringConstantExpressionAst] -and $ast.StringConstantType -eq 'SingleQuoted') { return $ast.Value }
+    if ($ast -is [Management.Automation.Language.ParenExpressionAst] -and @($ast.Pipeline.PipelineElements).Count -eq 1) {
+        return Get-ArgumentValue $ast.Pipeline.PipelineElements[0].Expression
+    }
+    if ($ast -is [Management.Automation.Language.BinaryExpressionAst] -and $ast.Operator -eq 'Plus') {
+        return [string](Get-ArgumentValue $ast.Left) + [string](Get-ArgumentValue $ast.Right)
+    }
+    if ($ast -is [Management.Automation.Language.ConvertExpressionAst] -and $ast.Type.TypeName.Name -eq 'char' -and
+        $ast.Child -is [Management.Automation.Language.ConstantExpressionAst] -and $ast.Child.Value -is [int]) { return [string][char]$ast.Child.Value }
+    throw ('not a quoted text: ' + $ast.Extent.Text)
+}
 function Read-JsonList([string]$path) { return @(ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path, [Text.Encoding]::UTF8))) }
 function Write-JsonList([string]$path, [string[]]$names) {
     [IO.File]::WriteAllText($path, (ConvertTo-Json -InputObject @($names)), (New-Object Text.UTF8Encoding $false))
@@ -343,8 +357,10 @@ try {
 
     # The commands after ja stay one command with fixed text, also when the path holds quotes that PowerShell reads
     # as single quotes (' and the curly ones) and a ; (no code can be slipped in through a folder name).
+    # The value is read back from the parsed command char for char (ordinal), never by a culture compare that may
+    # take a curly quote for a straight one; an e with an accent shows that no code page can change it either.
     $q = [char]0x2019
-    $odd = Join-Path $base "Foto$q`s; Write-Output X; $q 'a' $([char]0x2018)$([char]0x201A)$([char]0x201B)"
+    $odd = Join-Path $base "Foto$q`s; Write-Output X; $q 'a' $([char]0x2018)$([char]0x201A)$([char]0x201B) caf$([char]0x00E9)"
     [void][IO.Directory]::CreateDirectory((Join-Path $odd '.claude'))
     Write-File (Join-Path $odd '_te_verwijderen\oud.pdf') 10
     [void](Invoke-Assistent @('aanmaken', '-Werkmap', $odd))
@@ -359,8 +375,10 @@ try {
         $commands = @($ast.FindAll({ param($a) $a -is [Management.Automation.Language.CommandAst] }, $true))
         $values = if ($commands.Count -eq 1) { @($commands[0].CommandElements | Select-Object -Skip 1) } else { @() }
         $at = [array]::IndexOf(@($values | ForEach-Object { $_.Extent.Text }), '-Werkmap')
-        $safe = $safe -and $errors.Count -eq 0 -and $commands.Count -eq 1 -and $at -ge 0 -and
-            $values[$at + 1] -is [Management.Automation.Language.StringConstantExpressionAst] -and $values[$at + 1].Value -ceq $odd
+        $value = $null
+        if ($at -ge 0) { try { $value = Get-ArgumentValue $values[$at + 1] } catch { $value = $null } }
+        $safe = $safe -and $errors.Count -eq 0 -and $commands.Count -eq 1 -and $at -ge 0 -and [string]::Equals($value, $odd, [StringComparison]::Ordinal) -and
+            -not ($line.ToCharArray() | Where-Object { [int]$_ -gt 126 })
     }
     Test-That 'UPK-02, UPK-03 a folder name with curly quotes and ; stays one string in the commands after ja' $safe (Show $r)
 
