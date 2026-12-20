@@ -99,6 +99,20 @@ try {
         $r.out -match "(?m)^Installatie onvolledig\. Klik opnieuw op de installatielink\.\r?$") }
     $checks += @{ n='GRD-13: the session mark is still written with the start check'; ok=(Test-Path -LiteralPath (Join-Path $werk '.claude\bewaking-sessies\upk-1') -PathType Leaf) }
     $checks += @{ n='UPK-01: rules plus check stay under 10000 characters'; ok=($r.out.Length -lt 10000) }
+    # ARC-09 (TASK-20): with expertise, Claude gets the call of its store script, so it can read the date of the last
+    # search run (projectgegevens) without looking for the script; utilities only: no such line.
+    $checks += @{ n='ARC-09: expertise: the store script call is in the context'; ok=($r.out.Contains("-File '$assistent' projectgegevens -Code") -and
+        $r.out.Contains("-Werkmap '$werk'")) }
+    # A ' in a path (a profile such as O'Testers) is doubled inside the single quotes (review 1 of TASK-20).
+    $real = $werk; $werk = Join-Path $tmp "Werk O'Testers"
+    New-Item -ItemType Directory -Force -Path (Join-Path $werk '.claude') | Out-Null
+    Set-Installed @('assistent-basis@renovatie-assistent', 'assistent-expertise@renovatie-assistent')
+    $rq = Invoke-StartCheck $werk
+    $werk = $real
+    $checks += @{ n="ARC-09: a ' in the work folder is doubled in the call"; ok=($rq.out.Contains("-Werkmap '" + $tmp + "\Werk O''Testers'")) }
+    Set-Installed @('assistent-basis@renovatie-assistent')
+    $checks += @{ n='ARC-09: utilities only: no store script line'; ok=((Invoke-StartCheck $werk).out -notmatch 'assistent\.ps1') }
+    Set-Installed @('assistent-basis@renovatie-assistent', 'assistent-expertise@renovatie-assistent')
     # Claude Code may list the work folder in another form (here a second name through a junction): still found,
     # and the probe file used to compare the two leaves no trace.
     $second = Join-Path $tmp 'TweedeNaam'

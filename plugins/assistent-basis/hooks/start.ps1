@@ -42,6 +42,13 @@ function Get-StartCheck {
         }
     }
     if (-not $script) { return '' }
+    # ARC-09: the call of the store script, in the form the guard lets through for its reading verbs, so Claude can
+    # read a Project's data (such as the date of its last search run) without looking for the script.
+    # A ' in a path (a profile such as O'Testers) is doubled, as PowerShell reads it inside single quotes; so are the
+    # curly single quotes, which PowerShell reads as ' too (U+2018, U+2019, U+201A, U+201B).
+    $quotes = "['" + [char]0x2018 + [char]0x2019 + [char]0x201A + [char]0x201B + ']'
+    $call = "`nHet archiefscript van de expertise: powershell -NoProfile -ExecutionPolicy Bypass -File '$([regex]::Replace($script, $quotes, '$0$0'))' projectgegevens -Code '<projectcode>' -Werkmap '$([regex]::Replace($full, $quotes, '$0$0'))'" +
+        " geeft van een project onder meer de datum van de laatste zoekronde (laatste_zoektocht).`n"
     $psi = New-Object Diagnostics.ProcessStartInfo 'powershell', "-NoProfile -ExecutionPolicy Bypass -File `"$script`" start -Werkmap `"$full`""
     $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
     $psi.StandardOutputEncoding = New-Object Text.UTF8Encoding $false
@@ -51,13 +58,13 @@ function Get-StartCheck {
     # A check that hangs must not hold up the session: after 20 seconds it is stopped and said in one line.
     if (-not $p.WaitForExit(20000)) {
         try { $p.Kill() } catch { }
-        return "`nStartcontrole: zeg dit tegen de gebruiker: De startcontrole duurde te lang en is gestopt.`n"
+        return $call + "`nStartcontrole: zeg dit tegen de gebruiker: De startcontrole duurde te lang en is gestopt.`n"
     }
     $err = $errTask.Result.Trim()
     if ($err) { [Console]::Error.WriteLine("start check: $err") }
     $out = $outTask.Result
-    if (-not $out) { return '' }
-    return "`n" + $out
+    if (-not $out) { return $call }
+    return $call + "`n" + $out
 }
 
 try {

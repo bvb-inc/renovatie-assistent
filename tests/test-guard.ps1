@@ -101,6 +101,7 @@ $cases = $substCases + @(
     # GRD-14 (20 Dec): a reading verb of the installed store script, called alone, goes on without a question
     @{ n='expertise: zoek passes';          t='PowerShell'; i=@{ command="$x zoek -Soort klant -Naam 'Peeters' $w" }; want='none' }
     @{ n='expertise: zoeklijst passes';     t='PowerShell'; i=@{ command="$x zoeklijst $w -Soort project -Bestand '$werk\namen.txt'" }; want='none' }
+    @{ n='expertise: zoeklijst -Lijst passes'; t='PowerShell'; i=@{ command="$x zoeklijst -Soort firma -Lijst 'Testdak Vermeulen`nTestverf Claes' $w" }; want='none' }
     @{ n='expertise: waarden passes';       t='PowerShell'; i=@{ command="$x waarden -Project 'PROEF12-TES' $w" }; want='none' }
     @{ n='expertise: totalen passes';       t='PowerShell'; i=@{ command="$x totalen -Project 'PROEF12-TES' $w" }; want='none' }
     @{ n='expertise: controle passes';      t='PowerShell'; i=@{ command="$x controle $w" }; want='none' }

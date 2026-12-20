@@ -1,6 +1,6 @@
 {
   "name": "assistent-basis",
-  "version": "0.1.11",
+  "version": "0.1.13",
   "description": "Werkregels, bewaking en een proefrit voor de renovatie-assistent.",
   "author": { "name": "renovatie-assistent" },
   "license": "MIT"

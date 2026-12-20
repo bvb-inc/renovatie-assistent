@@ -121,6 +121,14 @@ Test-That 'NAM-05 a doubt in the list carries its candidates and its question, f
     (@($twijfels[0].kandidaten | ForEach-Object { $_.naam }) -join '|') -ceq 'Vos|Els Vos' -and $twijfels[0].vraag -ceq 'Bedoel je Vos of Els Vos?' -and $twijfels[0].soort -ceq 'klant') ($twijfels | ConvertTo-Json -Compress -Depth 5)
 $z = Get-Zoek 'klant' 'Jan Vos'
 Test-That 'NAM-05 the list gives the same result as zoek for one name' (($z | ConvertTo-Json -Compress -Depth 5) -ceq ($twijfels[0] | ConvertTo-Json -Compress -Depth 5)) ($z | ConvertTo-Json -Compress -Depth 5)
+$r = Invoke-Werkmap 'zoeklijst' @('-Soort', 'klant', '-Lijst', "Jan Vos`n`nPauwels`nTer Beke - Lef${eGrave}vre")
+$inline = @(); try { $inline = @(($r.out | ConvertFrom-Json) | ForEach-Object { $_ }) } catch { }
+Test-That 'NAM-05, ARC-14 the names can come inline with -Lijst, one per line (a helper without a write tool)' ($r.code -eq 0 -and
+    (@($inline | ForEach-Object { "$($_.invoer)=$($_.uitkomst)" }) -join ';') -ceq "Jan Vos=twijfel;Pauwels=nieuw;Ter Beke - Lef${eGrave}vre=gevonden") "code=$($r.code) out=$($r.out)"
+$r = Invoke-Werkmap 'zoeklijst' @('-Soort', 'klant', '-Lijst', 'Vos', '-Bestand', $f)
+Test-That 'NAM-05 -Lijst and -Bestand together are refused' ($r.code -eq 1 -and $r.out -match 'Niet gedaan' -and $r.out -notmatch 'gevonden') "code=$($r.code) out=$($r.out)"
+$r = Invoke-Werkmap 'zoeklijst' @('-Soort', 'klant', '-Lijst', ' - ')
+Test-That 'NAM-05 an inline name without letters or digits is refused' ($r.code -eq 1 -and $r.out -match 'naam 1') "code=$($r.code) out=$($r.out)"
 $got = @(Find-Lijst 'klant' @('Jan Vos'))
 Test-That 'NAM-05 a JSON list of one name works' ($got.Count -eq 1 -and $got[0] -ceq 'twijfel: Vos | Els Vos') ($got -join ' / ')
 foreach ($bad in @(@{ t = '["Maes", " - "]'; why = 'a name without letters or digits'; m = 'naam 2' }, @{ t = '["Maes", 3]'; why = 'a JSON item that is no text'; m = 'alleen teksten' },

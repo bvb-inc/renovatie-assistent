@@ -9,6 +9,8 @@
 # gevonden (exact only), twijfel (with candidates, never picked) or nieuw, as one JSON line; zoeklijst does many at once.
 # Calculator (EXP-03): reken and totalen give every amount in whole cents, from the values of waarden (the user's
 # Correctie wins); nooitaangerekend lists the Posten never charged (EXP-14); tel sizes a reading job (DLG-01).
+# Archivaris (plan section 7): hoofdmap stores the Hoofdmap; zoekronde copies nothing and returns the inventory;
+# kopieer copies an approved list, one row per copy; opruimen removes the unpack folder of a search run.
 # Use: assistent.ps1 <verb> -Werkmap <werkmap> [options]
 # Windows PowerShell 5.1 compatible; ASCII only.
 param(
@@ -56,6 +58,8 @@ param(
     [string]$Btw,
     [string]$TeltMee,
     [string]$NieuwNummer,
+    [string]$Lijst,
+    [string]$Map,
     [switch]$Geen
 )
 $ErrorActionPreference = 'Stop'
@@ -65,7 +69,7 @@ $ErrorActionPreference = 'Stop'
 try { if ([Console]::InputEncoding.GetPreamble().Length -gt 0) { [Console]::InputEncoding = New-Object Text.UTF8Encoding $false } } catch { }
 $usage = "Gebruik: assistent.ps1 <opdracht> -Werkmap '<werkmap>' ...; opdrachten: aanmaken; " +
     "klant -Naam; firma -Naam; categorie -Naam; zoek -Soort klant|project|firma|categorie -Naam; " +
-    "zoeklijst -Soort klant|project|firma|categorie -Bestand <lijst: JSON-lijst of een naam per regel>; " +
+    "zoeklijst -Soort klant|project|firma|categorie -Bestand <lijst: JSON-lijst of een naam per regel> | -Lijst <een naam per regel>;" +
     "alias -Soort klant|project|firma|categorie -Id <nummer> -Naam <spelling>; projectcode -Adres; " +
     "project -Klant <nummer> -Naam [-Code] [-Adres] [-Aandeel <honderdsten %> -Telt <wat telt mee>]; " +
     "projectgegevens -Code; coordinatiefee -Code -Aandeel <honderdsten %> -Telt <wat telt mee>; " +
@@ -82,6 +86,8 @@ $usage = "Gebruik: assistent.ps1 <opdracht> -Werkmap '<werkmap>' ...; opdrachten
     "reken -Bedrag <cent[;cent...]> [-Aandeel <honderdsten %> | -Aantal <hoeveelheid, punt, max 3 decimalen> | -Project <code: zijn coordinatiefee>]; totalen -Project; " +
     "nooitaangerekend -Vingerafdruk <getekende offerte> -Datum <handtekening jjjj-mm-dd>; " +
     "tel -Bestand <lijst: JSON-lijst of een pad per regel>; excel -Project <code> [-Bestand <volledig pad .xlsx>]; " +
+    "hoofdmap -Map <volledig pad>; zoekronde -Project <code> (kopieert niets); opruimen -Project <code>; " +
+    "kopieer -Project <code> -Lijst <een bestand per regel: bron|Categorie|type|nr|opmerking|datum|foto ja|firma>; " +
     "start (de startcontrole); leegmaken -Bestand <lijst van de startcontrole>; herstel (een beschadigde database, na ja)."
 
 function Stop-Assistent([string]$message) {
@@ -100,8 +106,38 @@ function Test-FullPath([string]$path) {
     return $true
 }
 
+# A link: a reparse point whose tag is a name surrogate (a symbolic link or a junction; Windows' own test,
+# IsReparseTagNameSurrogate). A file or folder of OneDrive carries a cloud reparse point too, but it is the item itself,
+# not a way to another place (review 1 of TASK-20). When the tag cannot be read, it counts as a link.
+$reparseTag = @'
+using System;
+using System.Runtime.InteropServices;
+public static class AssistentReparse {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct FindData {
+        public uint Attributes, C1, C2, A1, A2, W1, W2, SizeHigh, SizeLow, Tag, Reserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string ShortName;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr FindFirstFileW(string name, out FindData data);
+    [DllImport("kernel32.dll")]
+    static extern bool FindClose(IntPtr handle);
+    public static uint Tag(string path) {
+        FindData d;
+        IntPtr h = FindFirstFileW(path, out d);
+        if (h == new IntPtr(-1)) { throw new System.ComponentModel.Win32Exception(); }
+        FindClose(h);
+        return d.Tag;
+    }
+}
+'@
 function Test-Link([string]$path) {
-    try { return [bool]([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) } catch { return $true }
+    try {
+        if (-not ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+        if (-not ('AssistentReparse' -as [type])) { Add-Type -TypeDefinition $reparseTag }
+        return ([AssistentReparse]::Tag($path.TrimEnd('\')) -band 0x20000000) -ne 0
+    } catch { return $true }
 }
 
 # The rule of Get-WorkProblem in schrijf.ps1 (GRD-04, GRD-08, GRD-11), kept here as well: that script sits in the
@@ -1307,9 +1343,11 @@ function Read-Lijst([string]$path) {
     return $items
 }
 
-# NAM-05: a list of names (Read-Lijst), each with letters or digits.
-function Read-Invoerlijst([string]$path) {
-    $items = @(Read-Lijst $path)
+# NAM-05: a list of names, each with letters or digits: a list file (Read-Lijst), or the names inline, one per line
+# (ARC-14: the Archivaris has no tool that writes a file).
+function Read-Invoerlijst([string]$path, [string]$inline) {
+    if ($inline -and $path) { Stop-Assistent "Niet gedaan: geef de namen met -Lijst of met -Bestand, niet allebei. Er is niets gezocht." }
+    if ($inline) { $items = @($inline -split "`r?`n" | Where-Object { $_.Trim() }) } else { $items = @(Read-Lijst $path) }
     for ($i = 0; $i -lt $items.Count; $i++) {
         if (-not (ConvertTo-Zoeksleutel $items[$i])) { Stop-Assistent "Niet gedaan: naam $($i + 1) van de lijst ('$($items[$i])') heeft geen letters of cijfers. Er is niets gezocht." }
     }
@@ -2234,6 +2272,450 @@ function Clear-TeVerwijderen([string[]]$names) {
     foreach ($k in $kept) { [Console]::Out.WriteLine("Niet weggedaan: $k.") }
 }
 
+# ---- the Archivaris (ARC-01 to ARC-14, plan section 7): the search run (zoekronde) copies nothing and returns the
+# inventory; the copy run (kopieer) copies only the approved list. An Origineel is only read, never changed: a file
+# (in the Hoofdmap, or any file the user named), or a file inside a zip, written "<zip>><name in the zip>" (">" is in
+# no Windows path). Copies go to klanten\<Klant>\<Project>\<Categorie>\ in the work folder (plan section 4).
+
+# STA-02: the folder of a new Klant (klanten\<Klant>) or Project (klanten\<Klant>\<Project>) in the work folder.
+# Returns '' when it is there, else one line why not; the row stays (the copy run makes the folder later).
+function New-Klantenmap([string[]]$names) {
+    $folder = $Werkmap + '\klanten\' + (@($names | ForEach-Object { ConvertTo-Bestandsnaam $_ }) -join '\')
+    $problem = Get-WorkProblem $folder
+    if (-not $problem) { try { [void][IO.Directory]::CreateDirectory($folder) } catch { $problem = $_.Exception.Message } }
+    if ($problem) { return " De map '$folder' kon ik niet maken: $problem." }
+    return ''
+}
+
+# One Origineel: @{ bron; pad; zip; entry }, or a refusal. Never a link, never inside the work folder.
+function Get-Bron([string]$bron) {
+    $bron = $bron.Trim()
+    $pad = $bron; $entry = $null
+    if ($bron.Contains('>')) { $at = $bron.IndexOf('>'); $pad = $bron.Substring(0, $at).Trim(); $entry = $bron.Substring($at + 1).Trim().Replace('\', '/') }
+    if (-not (Test-FullPath $pad) -or -not [IO.File]::Exists($pad) -or (Test-Link $pad)) {
+        Stop-Assistent "Niet gedaan: '$bron' is geen bestaand, gewoon bestand met een volledig lokaal pad. Er is niets gekopieerd."
+    }
+    if ($pad.StartsWith($Werkmap + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        Stop-Assistent "Niet gedaan: '$bron' ligt in de werkmap; een Origineel komt van buiten de werkmap. Er is niets gekopieerd."
+    }
+    if ($null -ne $entry) {
+        if ($pad -notmatch '(?i)\.zip\z' -or -not $entry) { Stop-Assistent "Niet gedaan: '$bron' is geen '<zip>><naam in de zip>'. Er is niets gekopieerd." }
+        Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+        $z = $null
+        # A zip of Windows PowerShell 5.1 (Compress-Archive) stores a subfolder with \, others with /: both match, and
+        # the name as the zip stores it is kept for reading.
+        $found = $null
+        try {
+            $z = [IO.Compression.ZipFile]::OpenRead($pad)
+            $found = @($z.Entries | Where-Object { $_.FullName.Replace('\', '/') -ceq $entry }) | Select-Object -First 1
+            if ($found) { $entry = $found.FullName }
+        } catch { $found = $null } finally { if ($z) { $z.Dispose() } }
+        if (-not $found) { Stop-Assistent "Niet gedaan: '$entry' staat niet in de zip '$pad'. Er is niets gekopieerd." }
+    }
+    return @{ bron = $bron; pad = $pad; entry = $entry }
+}
+
+# Runs $action with a read-only stream of the Origineel (others may go on reading and writing it).
+function Use-BronStream($b, [scriptblock]$action) {
+    if ($null -eq $b.entry) {
+        $fs = New-Object IO.FileStream $b.pad, ([IO.FileMode]::Open), ([IO.FileAccess]::Read), ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+        try { return & $action $fs } finally { $fs.Dispose() }
+    }
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $z = [IO.Compression.ZipFile]::OpenRead($b.pad)
+    try { $s = $z.GetEntry($b.entry).Open(); try { return & $action $s } finally { $s.Dispose() } } finally { $z.Dispose() }
+}
+
+function Get-StreamSha($stream) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    return -join ($sha.ComputeHash($stream) | ForEach-Object { $_.ToString('x2') })
+}
+
+# A name for a folder or file from a text: characters Windows forbids, and ~ and ` that Test-FullPath refuses (a ~
+# can make a short 8.3 name), become "-", no dot or space at the end.
+function ConvertTo-Bestandsnaam([string]$text) {
+    $clean = [regex]::Replace($text, '[\x00-\x1f\\/:*?"<>|~`]', '-')
+    $clean = [regex]::Replace($clean, '\s+', ' ').Trim().TrimEnd('.', ' ')
+    if (-not $clean) { return '_' }
+    return $clean
+}
+
+# ARC-04: JJJJ-MM-DD - CODE - Type nr (opmerking).ext; without a date or an opmerking that part is left out. A clash
+# (a file there, or a name given earlier in this run) adds " (2)", " (3)", ... A full path over 259 characters (the
+# Windows limit is 260 with its end mark) first loses the opmerking, then the end of the type. $null when even that
+# does not fit.
+function Get-KopieNaam([string]$folder, [string]$datum, [string]$type, [string]$opmerking, [string]$ext, $taken) {
+    $head = (@(@($datum, $Project) | Where-Object { $_ }) -join ' - ') + ' - '
+    $bodies = @($type)
+    if ($opmerking) { $bodies = @("$type ($opmerking)", $type) }
+    for ($n = 1; $n -lt 1000; $n++) {
+        $suffix = if ($n -gt 1) { " ($n)" } else { '' }
+        $room = 259 - ($folder.Length + 1 + $head.Length + $suffix.Length + $ext.Length)
+        if ($room -lt 1) { return $null }
+        $body = @($bodies | Where-Object { $_.Length -le $room })[0]
+        if (-not $body) { $body = $type.Substring(0, $room).TrimEnd('.', ' ', '-') }
+        if (-not $body) { return $null }
+        $path = $folder + '\' + $head + $body + $suffix + $ext
+        if (-not $taken.Contains($path) -and -not [IO.File]::Exists($path) -and -not [IO.Directory]::Exists($path)) { return $path }
+    }
+    return $null
+}
+
+# The approved list of a copy run: one Origineel per line, fields split by |:
+# bron|Categorie|type|nr|opmerking|datum|foto|firma. bron, Categorie and type are required; datum JJJJ-MM-DD or JJJJ-MM;
+# foto ja when the Document is a photo or scan (ARC-11); firma the number of the company it comes from (ARC-05).
+function Read-Kopielijst([string]$text) {
+    $lines = @(([string]$text) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($lines.Count -eq 0) { Stop-Assistent "Niet gedaan: geef met -Lijst de goedgekeurde bestanden, een per regel: bron|Categorie|type|nr|opmerking|datum|foto|firma. $usage" }
+    $items = @()
+    $i = 0
+    foreach ($line in $lines) {
+        $i++
+        $f = @($line.Split('|') | ForEach-Object { $_.Trim() })
+        if ($f.Count -lt 3 -or $f.Count -gt 8) { Stop-Assistent "Niet gedaan: regel $i van de lijst heeft $($f.Count) delen; verwacht: bron|Categorie|type|nr|opmerking|datum|foto|firma. Er is niets gekopieerd." }
+        while ($f.Count -lt 8) { $f += '' }
+        $item = [ordered]@{ regel = $i; bron = $f[0]; categorie = $f[1]; type = $f[2]; nr = $f[3]; opmerking = $f[4]; datum = $f[5]; foto = $f[6]; firma = $f[7] }
+        if (-not (ConvertTo-Zoeksleutel $item.categorie)) { Stop-Assistent "Niet gedaan: regel $i van de lijst heeft geen Categorie. Er is niets gekopieerd." }
+        if (-not (ConvertTo-Zoeksleutel $item.type)) { Stop-Assistent "Niet gedaan: regel $i van de lijst heeft geen type (Offerte, Vordering, Factuur, ...). Er is niets gekopieerd." }
+        if ($item.datum -and $item.datum -notmatch '^[0-9]{4}-(0[1-9]|1[0-2])(-(0[1-9]|[12][0-9]|3[01]))?\z') { Stop-Assistent "Niet gedaan: regel $i van de lijst: datum '$($item.datum)' is niet jjjj-mm-dd of jjjj-mm. Er is niets gekopieerd." }
+        if (@('', 'ja', 'nee') -cnotcontains $item.foto.ToLowerInvariant()) { Stop-Assistent "Niet gedaan: regel $i van de lijst: foto is ja, nee of leeg, niet '$($item.foto)'. Er is niets gekopieerd." }
+        if ($item.firma -and $item.firma -notmatch '^[1-9][0-9]{0,9}\z') { Stop-Assistent "Niet gedaan: regel $i van de lijst: firma '$($item.firma)' is geen Firmanummer. Er is niets gekopieerd." }
+        $items += [pscustomobject]$item
+    }
+    return $items
+}
+
+# The copy run (ARC-04, ARC-05, ARC-11): copies each line of the approved list and gives it one row, in one
+# transaction. A fingerprint the database knows (or an earlier line of the list) is not copied again. An Origineel
+# whose active Document has another fingerprint changed: the new copy gets a new row and the old row is Vervangen,
+# with the date and a link to the new one; the old copy stays. Checks every line first; a refusal changes nothing.
+function Invoke-Kopieer {
+    $projectId = Get-ProjectId $Project
+    $p = (Invoke-Change "SELECT json_object('naam', p.naam, 'klant', k.naam) FROM projecten p JOIN klanten k ON k.id = p.klant_id WHERE p.id = $projectId;").Trim() | ConvertFrom-Json
+    $items = @(Read-Kopielijst $Lijst)
+    $catDingen = @(Get-Dingen 'categorie')
+    $newCats = [ordered]@{}
+    $firmas = @((Invoke-Change 'SELECT id FROM firmas;') -split "`r?`n" | Where-Object { $_ })
+    foreach ($it in $items) {
+        $b = Get-Bron $it.bron
+        $it | Add-Member -NotePropertyName b -NotePropertyValue $b
+        $ext = [IO.Path]::GetExtension($(if ($b.entry) { $b.entry } else { $b.pad })).ToLowerInvariant()
+        if ($ext -notmatch $copyTypes) { Stop-Assistent "Niet gedaan: regel $($it.regel) van de lijst: '$($it.bron)' is geen soort bestand dat een Document kan zijn (wel: pdf, xlsx, xls, docx, doc, jpg, jpeg, png, heic, eml, msg, txt). Er is niets gekopieerd." }
+        $it | Add-Member -NotePropertyName ext -NotePropertyValue $ext
+        if ($it.firma -and $firmas -notcontains $it.firma) { Stop-Assistent "Niet gedaan: regel $($it.regel) van de lijst: er is geen Firma $($it.firma). Er is niets gekopieerd." }
+        # A Categorie follows the name rule (NAM-01): exact or an Alias finds it; a new one is made; anything close is
+        # a doubt for the user, never a pick.
+        $key = ConvertTo-Zoeksleutel $it.categorie
+        $c = Find-Een 'categorie' $catDingen $it.categorie
+        if ($c.uitkomst -eq 'gevonden') { $catName = $c.kandidaten[0].naam; $catId = [string]$c.kandidaten[0].id }
+        elseif ($newCats.Contains($key)) { $catName = $newCats[$key]; $catId = $null }
+        elseif ($c.uitkomst -eq 'nieuw') { $newCats[$key] = $it.categorie; $catName = $it.categorie; $catId = $null }
+        else { Stop-Assistent "Niet gedaan: regel $($it.regel) van de lijst: Categorie '$($it.categorie)' is niet exact. $($c.vraag) Er is niets gekopieerd." }
+        $it | Add-Member -NotePropertyName catNaam -NotePropertyValue $catName
+        $it | Add-Member -NotePropertyName catId -NotePropertyValue $catId
+        $it | Add-Member -NotePropertyName fp -NotePropertyValue (Use-BronStream $b { param($s) Get-StreamSha $s })
+    }
+    $docs = @(((Invoke-Change "SELECT json_group_array(json_object('id', id, 'project', project_id, 'fp', vingerafdruk, 'origineel', origineel_pad, 'kopie', kopie_pad, 'staat', staat)) FROM documenten;").Trim() | ConvertFrom-Json) | ForEach-Object { $_ })
+    $taken = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $seen = @{}
+    $made = @()
+    $result = @()
+    $projectFolder = $Werkmap + '\klanten\' + (ConvertTo-Bestandsnaam $p.klant) + '\' + (ConvertTo-Bestandsnaam $p.naam)
+    try {
+        foreach ($it in $items) {
+            $known = @($docs | Where-Object { $_.fp -eq $it.fp })[0]
+            if ($known -or $seen.ContainsKey($it.fp)) {
+                $where = if ($known) { $known.kopie } else { $seen[$it.fp] }
+                $result += [pscustomobject][ordered]@{ bron = $it.bron; staat = 'bekend'; vingerafdruk = $it.fp; kopie = $where }
+                continue
+            }
+            $old = @($docs | Where-Object { $_.project -eq $projectId -and $_.staat -eq 'actief' -and $_.origineel -and [string]::Equals($_.origineel, $it.bron, [StringComparison]::OrdinalIgnoreCase) })[0]
+            $folder = $projectFolder + '\' + (ConvertTo-Bestandsnaam $it.catNaam)
+            $problem = Get-WorkProblem $folder
+            if ($problem) { throw "de map '$folder': $problem" }
+            $type = (ConvertTo-Bestandsnaam ((@($it.type, $it.nr) | Where-Object { $_ }) -join ' '))
+            $note = if ($it.opmerking) { ConvertTo-Bestandsnaam $it.opmerking } else { '' }
+            $target = Get-KopieNaam $folder $it.datum $type $note $it.ext $taken
+            if (-not $target) { throw "voor '$($it.bron)' is geen naam kort genoeg: het pad van de werkmap is te lang" }
+            [void][IO.Directory]::CreateDirectory($folder)
+            $problem = Get-WorkProblem $target
+            if ($problem) { throw "'$target': $problem" }
+            $out = New-Object IO.FileStream $target, ([IO.FileMode]::CreateNew), ([IO.FileAccess]::Write), ([IO.FileShare]::None)
+            $made += $target
+            try { [void](Use-BronStream $it.b { param($s) $s.CopyTo($out) }) } finally { $out.Dispose() }
+            $check = New-Object IO.FileStream $target, ([IO.FileMode]::Open), ([IO.FileAccess]::Read), ([IO.FileShare]::Read)
+            try { $copied = Get-StreamSha $check } finally { $check.Dispose() }
+            if ($copied -ne $it.fp) { throw "de kopie van '$($it.bron)' verschilt van het Origineel (het veranderde tijdens het kopieren)" }
+            [void]$taken.Add($target)
+            $relative = $target.Substring($Werkmap.Length + 1)
+            $seen[$it.fp] = $relative
+            $row = [ordered]@{ bron = $it.bron; staat = $(if ($old) { 'vervangen' } else { 'gekopieerd' }); vingerafdruk = $it.fp; kopie = $relative }
+            if ($old) { $row.vervangt = $old.kopie }
+            $it | Add-Member -NotePropertyName kopie -NotePropertyValue $relative
+            $it | Add-Member -NotePropertyName oud -NotePropertyValue $(if ($old) { $old.id } else { $null })
+            $result += [pscustomobject]$row
+        }
+        $today = (Get-Date).ToString('yyyy-MM-dd')
+        $sql = New-Object Text.StringBuilder
+        [void]$sql.AppendLine('BEGIN IMMEDIATE;')
+        foreach ($k in $newCats.Keys) {
+            $n = ConvertTo-SqlText $newCats[$k]
+            [void]$sql.AppendLine("INSERT INTO categorieen (naam) VALUES ($n);")
+            [void]$sql.AppendLine("INSERT OR IGNORE INTO namen (soort, zoeksleutel, ding_id) SELECT 'categorie', " + (ConvertTo-SqlText $k) + ", id FROM categorieen WHERE naam = $n;")
+        }
+        foreach ($it in @($items | Where-Object { $_.PSObject.Properties['kopie'] })) {
+            $cat = if ($it.catId) { $it.catId } else { "(SELECT id FROM categorieen WHERE naam = $(ConvertTo-SqlText $it.catNaam))" }
+            $firma = if ($it.firma) { $it.firma } else { 'NULL' }
+            $foto = if ($it.foto -ieq 'ja') { '1' } else { '0' }
+            $datum = if ($it.datum) { ConvertTo-SqlText $it.datum } else { 'NULL' }
+            [void]$sql.AppendLine("INSERT INTO documenten (project_id, categorie_id, firma_id, vingerafdruk, origineel_pad, kopie_pad, datum, uit_foto) VALUES ($projectId, $cat, $firma, " +
+                (ConvertTo-SqlText $it.fp) + ', ' + (ConvertTo-SqlText $it.bron) + ', ' + (ConvertTo-SqlText $it.kopie) + ", $datum, $foto);")
+            if ($it.oud) {
+                [void]$sql.AppendLine("UPDATE documenten SET staat = 'vervangen', vervangen_door_id = (SELECT id FROM documenten WHERE vingerafdruk = " + (ConvertTo-SqlText $it.fp) +
+                    "), vervangen_op = '$today' WHERE id = $($it.oud);")
+            }
+        }
+        [void]$sql.AppendLine('COMMIT;')
+        $r = Invoke-Sql $sql.ToString()
+        if ($r.code -ne 0) { throw "de database weigerde: $($r.err)" }
+    } catch {
+        Remove-Kopieen $made
+        Stop-Assistent "Niet gedaan: $($_.Exception.Message). Er is niets vastgelegd; de kopieen van deze ronde staan in _te_verwijderen."
+    }
+    # The run is over: the unpack folder of its search run goes (ARC-01); a failure here changes no copy or row.
+    try { Clear-Uitpak ((Get-UitpakMap) + '\' + (ConvertTo-Bestandsnaam $Project)) } catch { }
+    $count = { param($s) @($result | Where-Object { $_.staat -eq $s }).Count }
+    [Console]::Out.WriteLine((ConvertTo-Json ([pscustomobject][ordered]@{ project = $Project; gekopieerd = (& $count 'gekopieerd'); vervangen = (& $count 'vervangen')
+                bekend = (& $count 'bekend'); kopieen = @($result) }) -Depth 4 -Compress))
+}
+
+# The folder in Windows temp where a search run unpacks zips (ARC-01), and its part for one Project.
+function Get-UitpakMap {
+    $sb = New-Object Text.StringBuilder 1024
+    if (-not ('AssistentPaden' -as [type])) {
+        Add-Type -TypeDefinition 'using System.Runtime.InteropServices; using System.Text; public static class AssistentPaden { [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern uint GetLongPathName(string s, StringBuilder l, uint n); }'
+    }
+    $temp = [IO.Path]::GetTempPath()
+    if ([AssistentPaden]::GetLongPathName($temp, $sb, 1024) -gt 0) { $temp = $sb.ToString() }
+    return $temp.TrimEnd('\') + '\assistent-uitpak'
+}
+
+# ARC-02: stores the Hoofdmap (instellingen, key hoofdmap) and makes it, with the unpack folder of ARC-01, an extra
+# folder in the work folder's .claude\settings.local.json (permissions.additionalDirectories), so Claude Code reads
+# there without a question. A moved Hoofdmap replaces its line; the rest of the file stays. A Hoofdmap inside the work
+# folder, or a work folder inside the Hoofdmap, is refused: the write script must never reach an Origineel.
+function Set-Hoofdmap {
+    $m = ([string]$Map).TrimEnd('\')
+    if (-not (Test-FullPath $m) -or -not [IO.Directory]::Exists($m)) { Stop-Assistent "Niet gedaan: '$Map' is geen bestaande map met een volledig lokaal pad." }
+    $walk = $m.Substring(0, 2)
+    foreach ($part in $m.Substring(3).Split('\')) { $walk += '\' + $part; if (Test-Link $walk) { Stop-Assistent "Niet gedaan: '$Map' loopt via een koppeling naar een andere map; kies de map zelf." } }
+    $a = $m + '\'; $b = $Werkmap + '\'
+    if ($a.StartsWith($b, [StringComparison]::OrdinalIgnoreCase) -or $b.StartsWith($a, [StringComparison]::OrdinalIgnoreCase)) {
+        Stop-Assistent "Niet gedaan: de hoofdmap en de werkmap mogen niet in elkaar liggen; kies de map met je eigen bestanden, buiten '$Werkmap'."
+    }
+    $old = (Invoke-Change "SELECT waarde FROM instellingen WHERE sleutel = 'hoofdmap';").Trim()
+    $claudeDir = $Werkmap + '\.claude'
+    $path = $claudeDir + '\settings.local.json'
+    if ((Test-Link $claudeDir) -or ([IO.File]::Exists($path) -and (Test-Link $path))) { Stop-Assistent "Niet gedaan: '$path' is een koppeling, geen gewoon bestand." }
+    try {
+        $settings = if ([IO.File]::Exists($path)) { [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json } else { $null }
+    } catch { Stop-Assistent "Niet gedaan: '$path' is geen geldige JSON; herstel de installatie." }
+    if ($null -eq $settings) { $settings = New-Object PSObject }
+    if (-not $settings.PSObject.Properties['permissions']) { $settings | Add-Member -NotePropertyName permissions -NotePropertyValue (New-Object PSObject) }
+    $uitpak = Get-UitpakMap
+    $dirs = @(@($settings.permissions.additionalDirectories) | Where-Object { $_ -is [string] -and $_ -and
+            -not ($old -and [string]::Equals($_.TrimEnd('\'), $old, [StringComparison]::OrdinalIgnoreCase)) -and
+            -not [string]::Equals($_.TrimEnd('\'), $m, [StringComparison]::OrdinalIgnoreCase) -and
+            -not [string]::Equals($_.TrimEnd('\'), $uitpak, [StringComparison]::OrdinalIgnoreCase) })
+    $dirs = [object[]]($dirs + @($m, $uitpak))
+    $settings.permissions | Add-Member -NotePropertyName additionalDirectories -NotePropertyValue $dirs -Force
+    [void](Invoke-Change ("INSERT INTO instellingen (sleutel, waarde) VALUES ('hoofdmap', " + (ConvertTo-SqlText $m) + ") ON CONFLICT (sleutel) DO UPDATE SET waarde = excluded.waarde;"))
+    [void][IO.Directory]::CreateDirectory($claudeDir)
+    [IO.File]::WriteAllText($path, (ConvertTo-Json $settings -Depth 20), (New-Object Text.UTF8Encoding $false))
+    [Console]::Out.WriteLine("Hoofdmap opgeslagen: '$m'. Claude leest er voortaan zonder vraag.")
+}
+
+# The street and house number of an address as a search key ("Testhoekdijk 12, 9999 Teststad" -> "testhoekdijk 12"),
+# or '' when it has none: a file name holds the street, seldom the town.
+function Get-AdresSleutel([string]$adres) {
+    $t = Get-Tokens $adres
+    for ($i = 1; $i -lt $t.w.Count; $i++) {
+        if ($t.w[$i] -match '^[0-9]{1,4}[a-z]?$') {
+            $last = $i
+            if ($i + 1 -lt $t.w.Count -and -not $t.open[$i] -and $t.w[$i + 1] -match '^[0-9]{1,4}[a-z]?$') { $last = $i + 1 }
+            $key = $t.w[0]
+            for ($k = 1; $k -le $last; $k++) { $key += $t.s[$k - 1] + $t.w[$k] }
+            return $key
+        }
+    }
+    return ''
+}
+
+# What the name parts of one file (its folders, a zip's name, its own name) say about this Project (ARC-14, NAM-01,
+# NAM-02, NAM-05), in this order: gevonden when a part holds an exact name, Projectcode or approved Alias of this
+# Project; ander when it holds one of another Project of this Klant; for a Project of another Klant: twijfel when this
+# Klant's name is there too, else ander; gevonden when it holds one of this Klant (a doubt when the Klant has more
+# Projects); ander when it holds one of another Klant; twijfel when it holds the street and house
+# number of this Project's address, or a word close to one of its names (a typo, other spacing); else geen (only its
+# first page can tell). A doubt is never a pick: the user approves it in the inventory.
+function Get-Treffer([string[]]$parts, $z) {
+    $tokens = @($parts | ForEach-Object { Get-Tokens $_ })
+    $find = { param($keys) for ($i = 0; $i -lt $parts.Count; $i++) { foreach ($k in $keys) { if (Test-InTekst $tokens[$i] $k) { return $parts[$i] } } }; return $null }
+    $hit = & $find $z.project
+    if ($null -ne $hit) { return @{ match = 'gevonden'; reden = "naam van het project in '$hit'" } }
+    if ($null -ne (& $find $z.zusterProjecten)) { return @{ match = 'ander'; reden = '' } }
+    $hit = & $find $z.klant
+    # The own Klant beside a Project of another Klant: neither may win alone, so the user decides (review 1 of TASK-20).
+    $other = & $find $z.andereProjecten
+    if ($null -ne $other) {
+        if ($null -ne $hit) { return @{ match = 'twijfel'; reden = "naam van de klant in '$hit', maar ook van een ander project in '$other'" } }
+        return @{ match = 'ander'; reden = '' }
+    }
+    if ($null -ne $hit) {
+        if ($z.meerProjecten) { return @{ match = 'twijfel'; reden = "alleen de klantnaam in '$hit'; de klant heeft meer projecten" } }
+        return @{ match = 'gevonden'; reden = "naam van de klant in '$hit'" }
+    }
+    if ($null -ne (& $find $z.andereKlanten)) { return @{ match = 'ander'; reden = '' } }
+    if ($z.adres) {
+        for ($i = 0; $i -lt $parts.Count; $i++) { if (Test-InTekst $tokens[$i] $z.adres) { return @{ match = 'twijfel'; reden = "adres in '$($parts[$i])'" } } }
+    }
+    foreach ($part in $parts) {
+        foreach ($piece in @(Get-Stukken $part | Where-Object { $script:tussenwoorden -cnotcontains $_ -and $_ -notmatch '^[0-9]+$' })) {
+            if (@($z.stukken | Where-Object { Test-Lijkt $piece $_ }).Count -gt 0) { return @{ match = 'twijfel'; reden = "schrijfwijze '$part'" } }
+        }
+    }
+    return @{ match = 'geen'; reden = '' }
+}
+
+# The Hoofdmap from instellingen, or the question to ask (ARC-02, error state 10 of plan section 7).
+function Get-Hoofdmap {
+    $m = (Invoke-Change "SELECT waarde FROM instellingen WHERE sleutel = 'hoofdmap';").Trim()
+    if (-not $m) { Stop-Assistent 'Niet gedaan: er is nog geen hoofdmap. Kies je hoofdmap (het mapvenster, of plak het pad) en bewaar ze met: hoofdmap -Map.' }
+    if (-not [IO.Directory]::Exists($m)) { Stop-Assistent "Niet gedaan: je hoofdmap '$m' bestaat niet meer. Kies je hoofdmap opnieuw en bewaar ze met: hoofdmap -Map." }
+    return $m
+}
+
+# Removes the unpack folder of one Project in Windows temp, without following a link (ARC-01).
+function Clear-Uitpak([string]$folder) {
+    if ([IO.Directory]::Exists($folder)) { Remove-Boom (New-Object IO.DirectoryInfo $folder) }
+}
+
+# The files of a folder and its subfolders; a link is never followed. Lock files of Office and Windows' own files
+# are left out.
+function Get-Bestanden([string]$root) {
+    $todo = New-Object Collections.Stack
+    $todo.Push((New-Object IO.DirectoryInfo $root))
+    while ($todo.Count -gt 0) {
+        $d = $todo.Pop()
+        try { $entries = $d.GetFileSystemInfos() } catch { [pscustomobject]@{ onleesbaar = $d.FullName }; continue }
+        foreach ($e in $entries) {
+            if (($e.Attributes -band [IO.FileAttributes]::ReparsePoint) -and (Test-Link $e.FullName)) { continue }
+            if ($e -is [IO.DirectoryInfo]) { $todo.Push($e); continue }
+            if ($e.Name -match '^(~\$|desktop\.ini$|thumbs\.db$)') { continue }
+            $e
+        }
+    }
+}
+
+# The search run (ARC-14, ARC-01, ARC-07): copies nothing. Lists the files of the Hoofdmap and of the zips in it, each
+# with what its name parts say (Get-Treffer), its fingerprint and, when the database knows it, its copy. Zips are
+# unpacked in Windows temp, so their files can be read; the copy run takes them from the zip itself. The files of
+# another Klant or Project are counted, never listed. Stores the date of the search on the Project (ARC-09).
+function Invoke-Zoekronde {
+    $projectId = Get-ProjectId $Project
+    $hoofdmap = Get-Hoofdmap
+    $klantId = (Invoke-Change "SELECT klant_id FROM projecten WHERE id = $projectId;").Trim()
+    $klanten = @(Get-Dingen 'klant'); $projecten = @(Get-Dingen 'project')
+    $eigenKlant = @($klanten | Where-Object { [string]$_.id -eq $klantId })
+    $eigenProject = @($projecten | Where-Object { $_.id -eq $projectId })
+    $keys = { param($things) @($things | ForEach-Object { @($_.sleutels) } | Where-Object { $_ } | Select-Object -Unique) }
+    $own = @((& $keys $eigenKlant) + (& $keys $eigenProject))
+    $adres = $eigenProject[0].adres
+    # The Projects of the own Klant (this one too), by Projectcode.
+    $zusterCodes = @(@($eigenKlant[0].projecten) | ForEach-Object { $_.code } | Where-Object { $_ })
+    $z = @{ project = @(& $keys $eigenProject); klant = @(& $keys $eigenKlant)
+        zusterProjecten = @(& $keys @($projecten | Where-Object { $_.id -ne $projectId -and $zusterCodes -ccontains $_.code }) | Where-Object { $own -cnotcontains $_ })
+        andereProjecten = @(& $keys @($projecten | Where-Object { $zusterCodes -cnotcontains $_.code }) | Where-Object { $own -cnotcontains $_ })
+        andereKlanten = @(& $keys @($klanten | Where-Object { [string]$_.id -ne $klantId }) | Where-Object { $own -cnotcontains $_ })
+        meerProjecten = @($eigenKlant[0].projecten).Count -gt 1
+        adres = $(if ($adres) { Get-AdresSleutel $adres } else { '' })
+        stukken = @(@($eigenKlant + $eigenProject) | ForEach-Object { $_.stukken } | Where-Object { $_ -and $script:tussenwoorden -cnotcontains $_ -and $_ -notmatch '^[0-9]+$' } | Select-Object -Unique) }
+    $known = @{}
+    foreach ($d in @(((Invoke-Change "SELECT json_group_array(json_object('fp', vingerafdruk, 'kopie', kopie_pad)) FROM documenten;").Trim() | ConvertFrom-Json) | ForEach-Object { $_ })) {
+        if ($d) { $known[$d.fp] = $d.kopie }
+    }
+    $uitpak = (Get-UitpakMap) + '\' + (ConvertTo-Bestandsnaam $Project)
+    try { Clear-Uitpak $uitpak } catch { Stop-Assistent "Niet gedaan: de uitpakmap '$uitpak' van een vorige ronde kan niet weg ($($_.Exception.Message))." }
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $list = @(); $tellers = [ordered]@{ gevonden = 0; twijfel = 0; geen = 0; ander = 0; bekend = 0; ander_soort = 0 }; $onleesbaar = @()
+    $add = {
+        param([string]$bron, [string]$pad, [string[]]$parts)
+        $t = Get-Treffer $parts $z
+        if ($t.match -eq 'ander') { $tellers.ander++; return }
+        try {
+            $fs = New-Object IO.FileStream $pad, ([IO.FileMode]::Open), ([IO.FileAccess]::Read), ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+            try { $fp = Get-StreamSha $fs } finally { $fs.Dispose() }
+        } catch { $script:zoekOnleesbaar += $bron; return }
+        $kopie = $known[$fp]
+        if ($kopie) { $tellers.bekend++ } else { $tellers[$t.match]++ }
+        $script:zoekLijst += [pscustomobject][ordered]@{ bron = $bron; pad = $pad; match = $t.match; reden = $t.reden; vingerafdruk = $fp; bekend = $kopie }
+    }
+    $script:zoekLijst = @(); $script:zoekOnleesbaar = @(); $overgeslagen = @()
+    foreach ($f in @(Get-Bestanden $hoofdmap)) {
+        if ($f.onleesbaar) { $script:zoekOnleesbaar += $f.onleesbaar; continue }
+        # The copy run refuses such a path (Test-FullPath), and one refused line stops the whole run: name it apart.
+        if (-not (Test-FullPath $f.FullName)) {
+            $overgeslagen += [pscustomobject][ordered]@{ bron = $f.FullName; reden = 'het pad heeft een ~ of `, of een map- of bestandsnaam die op een punt of spatie eindigt; zo een pad kopieert de assistent niet' }
+            continue
+        }
+        $rel = $f.FullName.Substring($hoofdmap.Length + 1)
+        $dirs = @($rel.Split('\') | Select-Object -SkipLast 1)
+        $stem = [IO.Path]::GetFileNameWithoutExtension($f.Name)
+        if ($f.Extension -ieq '.zip') {
+            if ((Get-Treffer (@($dirs) + $stem) $z).match -eq 'ander') { $tellers.ander++; continue }
+            $zipDir = $uitpak + '\' + (ConvertTo-Bestandsnaam $stem); $n = 1
+            while ([IO.Directory]::Exists($zipDir + $(if ($n -gt 1) { " ($n)" } else { '' }))) { $n++ }
+            if ($n -gt 1) { $zipDir += " ($n)" }
+            $zip = $null
+            try {
+                $zip = [IO.Compression.ZipFile]::OpenRead($f.FullName)
+                foreach ($e in @($zip.Entries)) {
+                    if (-not $e.Name) { continue }
+                    $inner = @($e.FullName.Replace('\', '/').Split('/') | Where-Object { $_ -and $_ -ne '.' -and $_ -ne '..' } | ForEach-Object { ConvertTo-Bestandsnaam $_ })
+                    if ($inner.Count -eq 0 -or $e.Name -notmatch $copyTypes) { $tellers.ander_soort++; continue }
+                    $target = $zipDir + '\' + ($inner -join '\')
+                    if (-not $target.StartsWith($zipDir + '\', [StringComparison]::OrdinalIgnoreCase) -or [IO.File]::Exists($target)) { $tellers.ander_soort++; continue }
+                    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+                    $in = $e.Open(); $out = New-Object IO.FileStream $target, ([IO.FileMode]::CreateNew), ([IO.FileAccess]::Write)
+                    try { $in.CopyTo($out) } finally { $out.Dispose(); $in.Dispose() }
+                    $entryDirs = @($inner | Select-Object -SkipLast 1)
+                    & $add ($f.FullName + '>' + $e.FullName) $target (@($dirs) + $stem + $entryDirs + [IO.Path]::GetFileNameWithoutExtension($e.Name))
+                }
+            } catch { $script:zoekOnleesbaar += $f.FullName } finally { if ($zip) { $zip.Dispose() } }
+            continue
+        }
+        if ($f.Name -notmatch $copyTypes) { $tellers.ander_soort++; continue }
+        & $add $f.FullName $f.FullName (@($dirs) + $stem)
+    }
+    [void](Invoke-Change ("UPDATE projecten SET laatste_zoektocht = '" + (Get-Date).ToString('yyyy-MM-dd') + "' WHERE id = $projectId;"))
+    [Console]::Out.WriteLine((ConvertTo-Json ([pscustomobject][ordered]@{ project = $Project; hoofdmap = $hoofdmap; uitpakmap = $uitpak; tellers = [pscustomobject]$tellers
+                onleesbaar = @($script:zoekOnleesbaar); overgeslagen = @($overgeslagen); bestanden = @($script:zoekLijst) }) -Depth 4 -Compress))
+}
+
+# After a refused copy run its own new copies go to _te_verwijderen (never deleted), so a next run starts clean.
+function Remove-Kopieen([string[]]$paths) {
+    $bin = $Werkmap + '\_te_verwijderen'
+    foreach ($path in $paths) {
+        try {
+            if (-not [IO.File]::Exists($path)) { continue }
+            [void][IO.Directory]::CreateDirectory($bin)
+            $name = [IO.Path]::GetFileNameWithoutExtension($path); $ext = [IO.Path]::GetExtension($path); $n = 1
+            do { $target = $bin + '\' + $name + $(if ($n -gt 1) { " ($n)" } else { '' }) + $ext; $n++ } while ([IO.File]::Exists($target) -or [IO.Directory]::Exists($target))
+            [IO.File]::Move($path, $target)
+        } catch { }
+    }
+}
+
 # A new, empty database in the current layout, hidden (DB-01): for aanmaken and after a repair.
 function New-Database([string]$failure = 'Niet gedaan: de database weigerde: {0}') {
     $r = Invoke-Sql ("BEGIN IMMEDIATE;`n" + $schema + "`nPRAGMA user_version = $layoutVersion;`nCOMMIT;")
@@ -2327,7 +2809,7 @@ switch ($Verb) {
     'klant' {
         if (-not (ConvertTo-Zoeksleutel $Naam)) { Stop-Assistent "Niet gedaan: geef de naam van de Klant met -Naam (letters of cijfers). $usage" }
         $id = New-Ding 'klant' ("INSERT INTO klanten (naam) VALUES (" + (ConvertTo-SqlText $Naam) + ");") @($Naam)
-        [Console]::Out.WriteLine("Klant $id gemaakt: '$Naam'.")
+        [Console]::Out.WriteLine("Klant $id gemaakt: '$Naam'." + (New-Klantenmap @($Naam)))
     }
     { $_ -cin 'firma', 'categorie' } {
         # One company or Categorie per search key: "vandoren" is the same company as "Vandoren".
@@ -2347,9 +2829,10 @@ switch ($Verb) {
     'zoeklijst' {
         # NAM-05: many names in one call, one JSON list back, so all doubts go to the user in one question block.
         Test-Soort
-        $lijst = @(Read-Invoerlijst $Bestand)
+        # Not $lijst: that is the -Lijst option (a text), and PowerShell names ignore case.
+        $namen = @(Read-Invoerlijst $Bestand $Lijst)
         $dingen = Get-Dingen $Soort
-        $uit = @(foreach ($invoer in $lijst) { Find-Een $Soort $dingen $invoer })
+        $uit = @(foreach ($invoer in $namen) { Find-Een $Soort $dingen $invoer })
         [Console]::Out.WriteLine((ConvertTo-Json -InputObject $uit -Depth 7 -Compress))
     }
     'alias' {
@@ -2383,7 +2866,8 @@ switch ($Verb) {
         $id = New-Ding 'project' ("INSERT INTO projecten (klant_id, naam, code, adres, coordinatiefee_bp, coordinatiefee_telt) VALUES ($klantId, " +
             (ConvertTo-SqlText $Naam) + ', ' + (ConvertTo-SqlText $Code) + ', ' + (ConvertTo-SqlText $(if ($Adres) { $Adres })) +
             ", $fee);") @($Naam, $Code)
-        [Console]::Out.WriteLine("Project $id gemaakt: '$Naam', Projectcode '$Code'.")
+        $klantNaam = (Invoke-Change "SELECT naam FROM klanten WHERE id = $klantId;").Trim()
+        [Console]::Out.WriteLine("Project $id gemaakt: '$Naam', Projectcode '$Code'." + (New-Klantenmap @($klantNaam, $Naam)))
     }
     'projectcode' {
         $c = Get-Projectcode @($Adres)
@@ -2401,7 +2885,10 @@ switch ($Verb) {
         $projectId = Get-ProjectId $Code
         $json = (Invoke-Change @"
 SELECT json_object('code', p.code, 'naam', p.naam, 'klant', k.naam, 'klant_id', k.id, 'adres', p.adres,
-  'laatste_zoektocht', p.laatste_zoektocht, 'coordinatiefee_bp', p.coordinatiefee_bp, 'coordinatiefee_telt', p.coordinatiefee_telt)
+  'laatste_zoektocht', p.laatste_zoektocht, 'coordinatiefee_bp', p.coordinatiefee_bp, 'coordinatiefee_telt', p.coordinatiefee_telt,
+  'hoofdmap', (SELECT waarde FROM instellingen WHERE sleutel = 'hoofdmap'),
+  'categorieen', json((SELECT json_group_array(naam) FROM (SELECT naam FROM categorieen ORDER BY naam))),
+  'firmas', json((SELECT json_group_array(json_object('id', id, 'naam', naam)) FROM (SELECT id, naam FROM firmas ORDER BY id))))
 FROM projecten p JOIN klanten k ON k.id = p.klant_id WHERE p.id = $projectId;
 "@).Trim()
         [Console]::Out.WriteLine($json)
@@ -2433,6 +2920,16 @@ FROM projecten p JOIN klanten k ON k.id = p.klant_id WHERE p.id = $projectId;
             (ConvertTo-SqlText $(if ($Datum) { $Datum }))) -join ', '
         $id = (Invoke-Change ("INSERT INTO documenten (project_id, vingerafdruk, origineel_pad, kopie_pad, datum) VALUES ($values); SELECT last_insert_rowid();")).Trim()
         [Console]::Out.WriteLine("Document $id geregistreerd bij Project '$Project'.")
+    }
+    'kopieer' { Invoke-Kopieer }
+    'hoofdmap' { Set-Hoofdmap }
+    'zoekronde' { Invoke-Zoekronde }
+    'opruimen' {
+        # ARC-01: the end of a search run that copies nothing (nee, or questions only): its unpack folder goes.
+        [void](Get-ProjectId $Project)
+        $folder = (Get-UitpakMap) + '\' + (ConvertTo-Bestandsnaam $Project)
+        try { Clear-Uitpak $folder } catch { Stop-Assistent "Niet gedaan: de uitpakmap '$folder' kan niet weg ($($_.Exception.Message))." }
+        [Console]::Out.WriteLine("Opgeruimd: de uitpakmap van Project '$Project' is weg.")
     }
     'rol' {
         # ARC-05: a company has one role per Project (eigen bedrijf, onderaannemer or derde); a new role replaces the

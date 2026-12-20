@@ -160,7 +160,7 @@ function Test-WriteArguments($list) {
 # without data loss, DB-11). Every other verb asks: they store, change or delete. start asks too: it makes the folder
 # _te_verwijderen, writes a list file in .claude\onderhoud and deletes older list files.
 $storeReads = @{
-    'zoek' = @('soort', 'naam'); 'zoeklijst' = @('soort', 'bestand'); 'waarden' = @('project'); 'totalen' = @('project')
+    'zoek' = @('soort', 'naam'); 'zoeklijst' = @('soort', 'bestand', 'lijst'); 'waarden' = @('project'); 'totalen' = @('project')
     'controle' = @('project'); 'fouten' = @('project'); 'vragen' = @('project')
     'reken' = @('bedrag', 'aandeel', 'aantal', 'project'); 'tel' = @('bestand'); 'nooitaangerekend' = @('vingerafdruk', 'datum')
     'lezing' = @('vingerafdruk'); 'projectgegevens' = @('code'); 'projectcode' = @('adres'); 'gelijkend' = @('project')
