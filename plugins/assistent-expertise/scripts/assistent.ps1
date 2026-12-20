@@ -4,6 +4,8 @@
 # Shares and rates are whole hundredths of a percent (_bp): 9000 = 90%, 600 = 6%.
 # sqlite3.exe: the official tool, pinned in ..\sqlite3.json; any other file is refused (INS-06).
 # Every text value goes to SQLite as hex bytes, so no text can change a statement.
+# Names (plan section 11, ADR 0011): every name, Projectcode and approved Alias is a search key in namen; zoek answers
+# gevonden (exact only), twijfel (with candidates, never picked) or nieuw, as one JSON line; zoeklijst does many at once.
 # Use: assistent.ps1 <verb> -Werkmap <werkmap> [options]
 # Windows PowerShell 5.1 compatible; ASCII only.
 param(
@@ -41,7 +43,9 @@ param(
     [string]$Bedrag,
     [string]$Waarom,
     [string]$Afhandeling,
-    [string]$Nieuw
+    [string]$Nieuw,
+    [string]$Soort,
+    [string]$Id
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
@@ -49,7 +53,10 @@ $ErrorActionPreference = 'Stop'
 # byte order mark first, and sqlite3 refuses that line. The same code page without the mark changes nothing else.
 try { if ([Console]::InputEncoding.GetPreamble().Length -gt 0) { [Console]::InputEncoding = New-Object Text.UTF8Encoding $false } } catch { }
 $usage = "Gebruik: assistent.ps1 <opdracht> -Werkmap '<werkmap>' ...; opdrachten: aanmaken; " +
-    "klant -Naam; project -Klant <nummer> -Naam -Code [-Adres] [-Aandeel <honderdsten %> -Telt <wat telt mee>]; " +
+    "klant -Naam; firma -Naam; categorie -Naam; zoek -Soort klant|project|firma|categorie -Naam; " +
+    "zoeklijst -Soort klant|project|firma|categorie -Bestand <lijst: JSON-lijst of een naam per regel>; " +
+    "alias -Soort klant|project|firma|categorie -Id <nummer> -Naam <spelling>; projectcode -Adres; " +
+    "project -Klant <nummer> -Naam [-Code] [-Adres] [-Aandeel <honderdsten %> -Telt <wat telt mee>]; " +
     "projectgegevens -Code; coordinatiefee -Code -Aandeel <honderdsten %> -Telt <wat telt mee>; " +
     "document -Project <code> -Vingerafdruk [-Origineel] [-Kopie] [-Datum jjjj-mm-dd]; " +
     "opslaan -Bestand <lezing.json> [-TeltNietOp]; lezing -Vingerafdruk; waarden -Project; " +
@@ -650,6 +657,286 @@ UPDATE vragen SET antwoord = 'vervallen: de regel is opnieuw gelezen', beantwoor
     [Console]::Out.WriteLine($message)
 }
 
+# ---- names (NAM-01 to NAM-05, plan section 11, ADR 0011): pick only on an exact name, Projectcode or approved Alias
+# A text in lower case without accents.
+function ConvertTo-Plat([string]$text) {
+    if (-not $text) { return '' }
+    $plain = -join ($text.Normalize([Text.NormalizationForm]::FormD).ToCharArray() |
+        Where-Object { [Globalization.CharUnicodeInfo]::GetUnicodeCategory($_) -ne [Globalization.UnicodeCategory]::NonSpacingMark })
+    return $plain.ToLowerInvariant()
+}
+
+# The words of a text (letters and digits) and what stands between them: s = ' ' for only spaces or _, '-' for any
+# other mark (- & , / . ...; one class, so "&" and "-" between the same words are the same); open = the gap holds a
+# space or _, so a name inside longer text may start or end there (house number "1" is not in "1-3").
+function Get-Tokens([string]$text) {
+    $t = @{ w = @(); s = @(); open = @() }
+    $gap = ''
+    foreach ($part in [regex]::Split((ConvertTo-Plat $text), '([^a-z0-9]+)')) {
+        if (-not $part) { continue }
+        if ($part -notmatch '^[a-z0-9]') { $gap = $part; continue }
+        if ($t.w.Count -gt 0) { $t.s += $(if ($gap -match '[^\s_]') { '-' } else { ' ' }); $t.open += ($gap -match '[\s_]') }
+        $t.w += $part
+    }
+    return $t
+}
+
+# The search key of a text (NAM-01): its words with ' ' or '-' between them. Case, accents and the kind of mark do not
+# count; words, word order, spacing and digits do: "Ter Beke & Co" -> "ter beke-co", "Nr. 1-3" -> "nr-1-3", not "nr 13".
+function ConvertTo-Zoeksleutel([string]$text) {
+    $t = Get-Tokens $text
+    if ($t.w.Count -eq 0) { return '' }
+    $key = $t.w[0]
+    for ($i = 1; $i -lt $t.w.Count; $i++) { $key += $t.s[$i - 1] + $t.w[$i] }
+    return $key
+}
+
+# The words of a text, in order.
+function Get-Woorden([string]$text) { return @((Get-Tokens $text).w) }
+
+# True when a name (its search key) stands inside the input as whole words: the same words with the same marks between
+# them, and a space or an end of the input on both sides. Such a name is the first candidate of a doubt, never a pick.
+function Test-InTekst($in, [string]$key) {
+    $n = Get-Tokens $key
+    $k = $n.w.Count
+    for ($i = 0; $i + $k -le $in.w.Count; $i++) {
+        if (($i -gt 0 -and -not $in.open[$i - 1]) -or ($i + $k -lt $in.w.Count -and -not $in.open[$i + $k - 1])) { continue }
+        $ok = $true
+        for ($j = 0; $j -lt $k -and $ok; $j++) { $ok = $in.w[$i + $j] -ceq $n.w[$j] -and ($j -eq 0 -or $in.s[$i + $j - 1] -ceq $n.s[$j - 1]) }
+        if ($ok) { return $true }
+    }
+    return $false
+}
+
+# The number of letters to add, remove or change to turn a into b; stops counting above the limit.
+function Get-Afstand([string]$a, [string]$b, [int]$limiet = 2) {
+    if ([Math]::Abs($a.Length - $b.Length) -gt $limiet) { return $limiet + 1 }
+    $vorige = 0..$b.Length
+    for ($i = 1; $i -le $a.Length; $i++) {
+        $rij = @($i) + (@(0) * $b.Length)
+        for ($j = 1; $j -le $b.Length; $j++) {
+            $kost = if ($a[$i - 1] -ceq $b[$j - 1]) { 0 } else { 1 }
+            $rij[$j] = [Math]::Min([Math]::Min($vorige[$j] + 1, $rij[$j - 1] + 1), $vorige[$j - 1] + $kost)
+        }
+        $vorige = $rij
+    }
+    return $vorige[$b.Length]
+}
+
+# Short words of Flemish names and company forms: a word of the input like "van" alone never makes a thing close
+# ("Jan Van Acker" is not close to "Van Hoe"), unless the input has no other word; and such a word is close only to
+# itself, never as a part or a typo ("vanden" is not close to "Vandenberghe").
+$script:tussenwoorden = @('de', 'den', 'der', 'van', 'vande', 'vanden', 'vander', 'het', 't', 'te', 'ter', 'en', 'bv', 'nv', 'bvba', 'vzw', 'co')
+
+# The pieces of a text that closeness compares (NAM-02): each word, each two adjacent words joined, and all words
+# joined, so other spacing still comes close ("Van den Berghe", "Vandenberghe").
+function Get-Stukken([string]$text) {
+    $w = @(Get-Woorden $text)
+    $stukken = @($w)
+    for ($i = 0; $i + 1 -lt $w.Count; $i++) { $stukken += $w[$i] + $w[$i + 1] }
+    if ($w.Count -gt 2) { $stukken += -join $w }
+    return @($stukken | Select-Object -Unique)
+}
+
+# True when two pieces are close: the same (short ones too: "Vos"); one inside the other, 4 letters or more ("Smet"
+# in "desmet"); another ending: the shorter one without its last 2 letters, 5 letters or more, starts the other
+# ("Factuur", "Facturen"); or a typo: 1 letter off at 3 or 4 letters ("Vos", "Voss"; letters only at 3), 2 letters
+# off at 5 letters or more ("Verhaege").
+function Test-Lijkt([string]$a, [string]$b) {
+    if ($a -ceq $b) { return $true }
+    $kort = [Math]::Min($a.Length, $b.Length)
+    if ($kort -lt 3 -or $script:tussenwoorden -ccontains $a -or $script:tussenwoorden -ccontains $b) { return $false }
+    if ($kort -eq 3) { return ($a + $b) -match '^[a-z]+$' -and (Get-Afstand $a $b 1) -le 1 }
+    if ($a.Contains($b) -or $b.Contains($a)) { return $true }
+    if ($kort -ge 7 -and $a.Substring(0, $kort - 2) -ceq $b.Substring(0, $kort - 2)) { return $true }
+    $limiet = if ($kort -ge 5) { 2 } else { 1 }
+    return (Get-Afstand $a $b $limiet) -le $limiet
+}
+
+# ---- the Projectcode (STA-03): street initials + house number + "-" + the first 3 letters of the town (THD12-TES)
+# A street word is split into the known parts of Flemish street names, from the end: "Test-hoek-dijk" gives THD.
+$script:straatdelen = @('steenweg', 'straat', 'dreef', 'laan', 'plein', 'kaai', 'weg', 'lei', 'baan', 'dijk', 'pad', 'hof',
+    'markt', 'singel', 'vest', 'dam', 'brug', 'berg', 'burg', 'hoek', 'veld', 'kouter', 'meers', 'wijk', 'kerk', 'molen', 'dorp')
+
+function Get-Initialen([string]$woord) {
+    $letters = ''
+    while ($woord) {
+        $deel = $script:straatdelen | Where-Object { $woord.Length - $_.Length -ge 3 -and $woord.EndsWith($_) } | Select-Object -First 1
+        if (-not $deel) { break }
+        $letters = $deel.Substring(0, 1) + $letters
+        $woord = $woord.Substring(0, $woord.Length - $deel.Length)
+    }
+    return ($woord.Substring(0, 1) + $letters).ToUpperInvariant()
+}
+
+# The Projectcode in a text (a Project name or the address of the first Document), or '' when it lacks a street,
+# a house number or a town. A house number range keeps both numbers: "Beukenpad 1-3" or "1/3" gives BP1-3.
+function Get-Basiscode([string]$tekst) {
+    $t = Get-Tokens $tekst
+    $woorden = @($t.w)
+    $nr = -1
+    for ($i = 0; $i -lt $woorden.Count; $i++) { if ($woorden[$i] -match '^[0-9]{1,4}[a-z]?$') { $nr = $i; break } }
+    if ($nr -lt 1) { return '' }
+    $straat = @($woorden[0..($nr - 1)] | Where-Object { $_ -match '^[a-z]' })
+    if ($straat.Count -eq 0) { return '' }
+    $huis = $woorden[$nr]; $na = $nr + 1
+    if ($na -lt $woorden.Count -and -not $t.open[$nr] -and $woorden[$na] -match '^[0-9]{1,4}[a-z]?$') { $huis += '-' + $woorden[$na]; $na++ }
+    $rest = @(); if ($na -lt $woorden.Count) { $rest = @($woorden[$na..($woorden.Count - 1)]) }
+    $post = [array]::FindIndex([string[]]$rest, [Predicate[string]] { param($x) $x -match '^[0-9]{4}$' })
+    $kandidaten = if ($post -ge 0) { @($rest | Select-Object -Skip ($post + 1)) } else { @($rest | Where-Object { $_ -cne 'bus' }) }
+    $gemeente = $kandidaten | Where-Object { $_ -match '^[a-z]{3}' } | Select-Object -First 1
+    if (-not $gemeente) { return '' }
+    $initialen = -join ($straat | ForEach-Object { Get-Initialen $_ })
+    return $initialen + $huis.ToUpperInvariant() + '-' + $gemeente.Substring(0, 3).ToUpperInvariant()
+}
+
+# True when a Project name reads as an address: a postcode after the house number, or a street word with a known
+# part ("Verbouwing 2024 Teststad" is no address; a street word ending in "straat" is).
+function Test-Adres([string]$tekst) {
+    $woorden = @(Get-Woorden $tekst)
+    for ($i = 0; $i -lt $woorden.Count; $i++) {
+        if ($woorden[$i] -match '^[0-9]{1,4}[a-z]?$') {
+            if (@($woorden | Select-Object -Skip ($i + 1) | Where-Object { $_ -match '^[0-9]{4}$' }).Count -gt 0) { return $true }
+            foreach ($w in @($woorden | Select-Object -First $i)) { foreach ($d in $script:straatdelen) { if ($w.EndsWith($d)) { return $true } } }
+            return $false
+        }
+    }
+    return $false
+}
+
+# The first free Projectcode for a text: the code itself, else with -2, -3, ... (STA-03).
+function Get-Projectcode([string[]]$teksten) {
+    $basis = ''
+    foreach ($t in $teksten) { if (-not $basis) { $basis = Get-Basiscode $t } }
+    if (-not $basis) { return '' }
+    $bestaand = @((Invoke-Change ("SELECT code FROM projecten WHERE code = " + (ConvertTo-SqlText $basis) + " OR code LIKE " +
+        (ConvertTo-SqlText "$basis-%") + ";")) -split "`r?`n" | Where-Object { $_ })
+    $code = $basis; $n = 1
+    while ($bestaand -ccontains $code) { $n++; $code = "$basis-$n" }
+    return $code
+}
+
+$script:soorten = [ordered]@{
+    klant = @{ tabel = 'klanten'; woord = 'Klant'; nieuw = 'Nieuwe klant aanmaken?' }
+    project = @{ tabel = 'projecten'; woord = 'Project'; nieuw = 'Nieuw project aanmaken?' }
+    firma = @{ tabel = 'firmas'; woord = 'Firma'; nieuw = 'Nieuwe firma aanmaken?' }
+    categorie = @{ tabel = 'categorieen'; woord = 'Categorie'; nieuw = 'Nieuwe categorie aanmaken?' }
+}
+
+function Test-Soort {
+    if (@($script:soorten.Keys) -cnotcontains $Soort) { Stop-Assistent "Niet gedaan: -Soort '$Soort' kan niet; kies klant, project, firma of categorie." }
+}
+
+# SQL that stores the search keys of texts for the thing whose id is in the temp table nieuw.
+function Get-NamenSql([string]$soort, [string[]]$teksten) {
+    $sql = ''
+    foreach ($t in $teksten) {
+        $key = ConvertTo-Zoeksleutel $t
+        if ($key) { $sql += "INSERT OR IGNORE INTO namen (soort, zoeksleutel, ding_id) SELECT '$soort', " + (ConvertTo-SqlText $key) + ", id FROM nieuw;`n" }
+    }
+    return $sql
+}
+
+# Makes one thing and stores its names, in one transaction; returns its id.
+function New-Ding([string]$soort, [string]$insert, [string[]]$teksten) {
+    $sql = "BEGIN IMMEDIATE;`n$insert`nCREATE TEMP TABLE nieuw AS SELECT last_insert_rowid() AS id;`n" +
+        (Get-NamenSql $soort $teksten) + "SELECT id FROM nieuw;`nCOMMIT;"
+    return (Invoke-Change $sql).Trim()
+}
+
+# All things of one kind, each with its search keys (names, Projectcode and approved Aliases, from namen) and the
+# pieces that closeness compares (also the address).
+function Get-Dingen([string]$soort) {
+    $s = $script:soorten[$soort]
+    $keys = "json((SELECT json_group_array(zoeksleutel) FROM namen WHERE soort = '$soort' AND ding_id = t.id))"
+    $extra = switch ($soort) {
+        'klant' { ", 'projecten', json((SELECT json_group_array(json_object('code', p.code, 'naam', p.naam) ORDER BY p.id) FROM projecten p WHERE p.klant_id = t.id))" }
+        'project' { ", 'code', t.code, 'adres', t.adres, 'klant', (SELECT naam FROM klanten WHERE id = t.klant_id)" }
+        default { '' }
+    }
+    $json = (Invoke-Change "SELECT json_group_array(json_object('id', t.id, 'naam', t.naam, 'sleutels', $keys$extra) ORDER BY t.id) FROM $($s.tabel) t;").Trim()
+    # Windows PowerShell 5.1 gives a JSON list as one object; the extra pipeline step makes it a list of things.
+    $dingen = @(($json | ConvertFrom-Json) | ForEach-Object { $_ })
+    foreach ($d in $dingen) {
+        $d | Add-Member -NotePropertyName stukken -NotePropertyValue @(@($d.naam, $d.code, $d.adres) + @($d.sleutels) |
+            Where-Object { $_ } | ForEach-Object { Get-Stukken $_ } | Select-Object -Unique)
+    }
+    return $dingen
+}
+
+# Finds one input among the things of one kind (NAM-01, NAM-02). Returns one result:
+# - gevonden: the whole input is exactly the name, Projectcode or approved Alias of one thing.
+# - twijfel: every other match, with its candidates: the exact ones; then the things whose name, Projectcode or Alias
+#   stands inside the input, the longest such key first ("Jan De Vos": De Vos before Vos); then the close ones, the
+#   closest first. A name inside longer text and two things with one exact name (DB-02) are doubts too.
+# - nieuw: nothing is close.
+function Find-Een([string]$soort, $dingen, [string]$invoer) {
+    $q = ConvertTo-Zoeksleutel $invoer
+    $in = Get-Tokens $invoer
+    $exact = @($dingen | Where-Object { @($_.sleutels) -ccontains $q })
+    $inTekst = @()
+    if ($exact.Count -eq 0) {
+        $inTekst = @($dingen | ForEach-Object {
+            $d = $_
+            $lang = (@(@($d.sleutels) | Where-Object { Test-InTekst $in $_ } | ForEach-Object { $_.Length }) + 0 | Measure-Object -Maximum).Maximum
+            if ($lang -gt 0) { [pscustomobject]@{ ding = $d; lang = $lang } }
+        } | Sort-Object -Property @{ Expression = 'lang'; Descending = $true }, @{ Expression = { $_.ding.id } } | ForEach-Object { $_.ding })
+    }
+    $al = @($exact + $inTekst | ForEach-Object { $_.id })
+    $stukken = @(Get-Stukken $invoer | Where-Object { $script:tussenwoorden -cnotcontains $_ })
+    if ($stukken.Count -eq 0) { $stukken = @(Get-Stukken $invoer) }
+    $dicht = @($dingen | Where-Object { $al -notcontains $_.id } | ForEach-Object {
+        $d = $_
+        $score = @($stukken | Where-Object { $p = $_; @($d.stukken | Where-Object { Test-Lijkt $p $_ }).Count -gt 0 }).Count
+        if ($score -gt 0) { [pscustomobject]@{ ding = $d; score = $score } }
+    } | Sort-Object -Property @{ Expression = 'score'; Descending = $true }, @{ Expression = { $_.ding.id } } | ForEach-Object { $_.ding })
+    $lijst = @($exact + $inTekst + $dicht)
+    $uitkomst = 'twijfel'
+    if ($exact.Count -eq 1) { $uitkomst = 'gevonden'; $lijst = @($exact[0]) }
+    elseif ($lijst.Count -eq 0) { $uitkomst = 'nieuw' }
+    # A doubt names each thing; a Klant with its Projectcodes and a Project with its code, so two with one name differ.
+    $label = {
+        param($d)
+        if ($soort -eq 'klant' -and @($d.projecten).Count -gt 0) { return "$($d.naam) (" + (@($d.projecten | ForEach-Object { $_.code }) -join ', ') + ')' }
+        if ($soort -eq 'project') { return "$($d.naam) ($($d.code))" }
+        return $d.naam
+    }
+    $vraag = switch ($uitkomst) {
+        'gevonden' { $null }
+        'nieuw' { $script:soorten[$soort].nieuw }
+        default { 'Bedoel je ' + (($lijst | ForEach-Object { & $label $_ }) -join ' of ') + '?' }
+    }
+    $kandidaten = @($lijst | ForEach-Object {
+        $k = [ordered]@{ id = $_.id; naam = $_.naam }
+        if ($soort -eq 'klant') { $k.projecten = @($_.projecten) }
+        if ($soort -eq 'project') { $k.code = $_.code; $k.adres = $_.adres; $k.klant = $_.klant }
+        $k
+    })
+    return [ordered]@{ soort = $soort; invoer = $invoer; uitkomst = $uitkomst; vraag = $vraag; kandidaten = $kandidaten }
+}
+
+# The inputs of the bulk verb (NAM-05): a JSON list of texts, or one text per line; empty lines are left out. The
+# answer has one result per input, in the same order, so each file of an inventory keeps its own result.
+function Read-Invoerlijst([string]$path) {
+    if (-not $path -or -not (Test-FullPath $path) -or -not [IO.File]::Exists($path)) { Stop-Assistent "Niet gedaan: geef met -Bestand het volledige pad van een bestaande lijst. $usage" }
+    $text = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8).Trim([char]0xFEFF).Trim()
+    if ($text.StartsWith('{')) { Stop-Assistent "Niet gedaan: '$path' is een JSON-object, geen lijst. Geef een JSON-lijst of een naam per regel." }
+    if ($text.StartsWith('[')) {
+        # Read the list without the pipeline, so a list inside the list is not flattened into names.
+        try { $lijst = ConvertFrom-Json -InputObject $text } catch { Stop-Assistent "Niet gedaan: '$path' is geen geldige JSON-lijst." }
+        $items = @()
+        foreach ($x in @($lijst)) {
+            if ($x -isnot [string]) { Stop-Assistent "Niet gedaan: de JSON-lijst in '$path' mag alleen teksten bevatten." }
+            $items += $x
+        }
+    } else { $items = @($text -split "`r?`n" | Where-Object { $_.Trim() }) }
+    if ($items.Count -eq 0) { Stop-Assistent "Niet gedaan: de lijst in '$path' is leeg." }
+    for ($i = 0; $i -lt $items.Count; $i++) {
+        if (-not (ConvertTo-Zoeksleutel $items[$i])) { Stop-Assistent "Niet gedaan: naam $($i + 1) van de lijst ('$($items[$i])') heeft geen letters of cijfers. Er is niets gezocht." }
+    }
+    return $items
+}
+
 $schema = @'
 CREATE TABLE IF NOT EXISTS instellingen (
   sleutel TEXT PRIMARY KEY,
@@ -850,19 +1137,70 @@ if ($Verb -ne 'aanmaken' -and -not [IO.File]::Exists($script:db)) {
 
 switch ($Verb) {
     'klant' {
-        if (-not $Naam) { Stop-Assistent "Niet gedaan: geef de naam van de Klant met -Naam. $usage" }
-        $id = (Invoke-Change ("INSERT INTO klanten (naam) VALUES (" + (ConvertTo-SqlText $Naam) + "); SELECT last_insert_rowid();")).Trim()
+        if (-not (ConvertTo-Zoeksleutel $Naam)) { Stop-Assistent "Niet gedaan: geef de naam van de Klant met -Naam (letters of cijfers). $usage" }
+        $id = New-Ding 'klant' ("INSERT INTO klanten (naam) VALUES (" + (ConvertTo-SqlText $Naam) + ");") @($Naam)
         [Console]::Out.WriteLine("Klant $id gemaakt: '$Naam'.")
     }
+    { $_ -cin 'firma', 'categorie' } {
+        # One company or Categorie per search key: "vandoren" is the same company as "Vandoren".
+        $s = $script:soorten[$Verb]
+        $key = ConvertTo-Zoeksleutel $Naam
+        if (-not $key) { Stop-Assistent "Niet gedaan: geef de naam met -Naam (letters of cijfers). $usage" }
+        $bestaand = (Invoke-Change ("SELECT t.id || ' ''' || t.naam || '''' FROM namen n JOIN $($s.tabel) t ON t.id = n.ding_id WHERE n.soort = '$Verb' AND n.zoeksleutel = " + (ConvertTo-SqlText $key) + " LIMIT 1;")).Trim()
+        if ($bestaand) { Stop-Assistent "Niet gedaan: deze $($s.woord) bestaat al: $($s.woord) $bestaand. Er is niets veranderd." }
+        $id = New-Ding $Verb ("INSERT INTO $($s.tabel) (naam) VALUES (" + (ConvertTo-SqlText $Naam) + ");") @($Naam)
+        [Console]::Out.WriteLine("$($s.woord) $id gemaakt: '$Naam'.")
+    }
+    'zoek' {
+        Test-Soort
+        if (-not (ConvertTo-Zoeksleutel $Naam)) { Stop-Assistent "Niet gedaan: geef met -Naam een naam met letters of cijfers. $usage" }
+        [Console]::Out.WriteLine((ConvertTo-Json (Find-Een $Soort (Get-Dingen $Soort) $Naam) -Depth 6 -Compress))
+    }
+    'zoeklijst' {
+        # NAM-05: many names in one call, one JSON list back, so all doubts go to the user in one question block.
+        Test-Soort
+        $lijst = @(Read-Invoerlijst $Bestand)
+        $dingen = Get-Dingen $Soort
+        $uit = @(foreach ($invoer in $lijst) { Find-Een $Soort $dingen $invoer })
+        [Console]::Out.WriteLine((ConvertTo-Json -InputObject $uit -Depth 7 -Compress))
+    }
+    'alias' {
+        # NAM-03: only the user's pick or correction becomes an Alias; then the same input finds it without a question.
+        Test-Soort
+        $s = $script:soorten[$Soort]
+        $dingId = ConvertTo-Whole $Id $s.woord
+        $key = ConvertTo-Zoeksleutel $Naam
+        if (-not $key) { Stop-Assistent "Niet gedaan: geef met -Naam de spelling, met letters of cijfers. $usage" }
+        $naamVanDing = (Invoke-Change "SELECT naam FROM $($s.tabel) WHERE id = $dingId;").Trim()
+        if (-not $naamVanDing) { Stop-Assistent "Niet gedaan: er is geen $($s.woord) $dingId." }
+        if ($Soort -cin 'firma', 'categorie') {
+            # One company or Categorie per search key, as the firma and categorie verbs keep it.
+            $ander = (Invoke-Change ("SELECT t.id || ' ''' || t.naam || '''' FROM namen n JOIN $($s.tabel) t ON t.id = n.ding_id WHERE n.soort = '$Soort' AND n.zoeksleutel = " +
+                (ConvertTo-SqlText $key) + " AND n.ding_id <> $dingId LIMIT 1;")).Trim()
+            if ($ander) { Stop-Assistent "Niet gedaan: '$Naam' is al een naam van $($s.woord) $ander. Er is niets veranderd." }
+        }
+        $stored = (Invoke-Change ("INSERT OR IGNORE INTO namen (soort, zoeksleutel, ding_id) VALUES ('$Soort', " + (ConvertTo-SqlText $key) + ", $dingId); SELECT changes();")).Trim()
+        if ($stored -eq '1') { [Console]::Out.WriteLine("Alias '$Naam' bewaard voor $($s.woord) ${dingId}: '$naamVanDing'.") }
+        else { [Console]::Out.WriteLine("'$Naam' was al een naam van $($s.woord) ${dingId}: '$naamVanDing'. Er is niets veranderd.") }
+    }
     'project' {
-        if (-not $Naam -or -not $Code) { Stop-Assistent "Niet gedaan: geef -Naam en -Code van het Project. $usage" }
+        if (-not (ConvertTo-Zoeksleutel $Naam)) { Stop-Assistent "Niet gedaan: geef -Naam van het Project. $usage" }
         $klantId = ConvertTo-Whole $Klant 'Klant'
         $fee = 'NULL, NULL'
         if ($Aandeel -or $Telt) { $fee = (Get-Fee) -join ', ' }
-        $id = (Invoke-Change ("INSERT INTO projecten (klant_id, naam, code, adres, coordinatiefee_bp, coordinatiefee_telt) VALUES ($klantId, " +
+        # STA-03: the code is never asked; it comes from the address of the first Document, else from a Project name
+        # that reads as an address.
+        if (-not $Code) { $Code = Get-Projectcode @($Adres, $(if (Test-Adres $Naam) { $Naam })) }
+        if (-not $Code) { Stop-Assistent "Niet gedaan: uit '$Naam' $(if ($Adres) { "en '$Adres' " })kan ik geen Projectcode maken: straat, huisnummer en gemeente nodig. Geef -Adres uit het eerste Document. $usage" }
+        $id = New-Ding 'project' ("INSERT INTO projecten (klant_id, naam, code, adres, coordinatiefee_bp, coordinatiefee_telt) VALUES ($klantId, " +
             (ConvertTo-SqlText $Naam) + ', ' + (ConvertTo-SqlText $Code) + ', ' + (ConvertTo-SqlText $(if ($Adres) { $Adres })) +
-            ", $fee); SELECT last_insert_rowid();")).Trim()
+            ", $fee);") @($Naam, $Code)
         [Console]::Out.WriteLine("Project $id gemaakt: '$Naam', Projectcode '$Code'.")
+    }
+    'projectcode' {
+        $c = Get-Projectcode @($Adres)
+        if (-not $c) { Stop-Assistent "Niet gedaan: uit '$Adres' kan ik geen Projectcode maken: straat, huisnummer en gemeente nodig." }
+        [Console]::Out.WriteLine("Projectcode: $c")
     }
     'coordinatiefee' {
         # EXP-15: the fee differs per Project; its share and what counts live on the Project's row.
