@@ -143,7 +143,7 @@ try {
     $savedPath = $env:Path; $savedProfile = $env:USERPROFILE
     $env:Path = (($env:Path -split ';') | Where-Object { $_ -and ($_.TrimEnd('\') -ne (Split-Path -Parent $realClaude)) }) -join ';'
     $env:USERPROFILE = $home2
-    try { $r = Invoke-Script $undo @('-Werkmap', $werkmap, '-Bureaublad', $desk) }
+    try { $r = Invoke-Script $undo @('-Werkmap', $werkmap, '-Bureaublad', $desk, '-Wat', 'alles', '-Ja') }
     finally { $env:Path = $savedPath; $env:USERPROFILE = $savedProfile; $lock.Close() }
     Test-That 'undo ends with the two lists' ($r.code -eq 0 -and $r.out -match 'Bewaard')
     Test-That 'undo says it removed the icon' ($r.out -match 'icoon')
@@ -173,7 +173,7 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $half '.claude') | Out-Null
     [IO.File]::WriteAllText((Join-Path $half '.claude\settings.json'), '{"enabledPlugins":{"assistent-basis@renovatie-assistent":true}}')
     [IO.File]::WriteAllText((Join-Path $half '.claude\settings.local.json'), '{"permissions":{"allow":["PowerShell(Get-Date)","PowerShell","Edit(./**)"]}}')
-    $r = Invoke-Script $undo @('-Werkmap', $half, '-Bureaublad', $desk)
+    $r = Invoke-Script $undo @('-Werkmap', $half, '-Bureaublad', $desk, '-Wat', 'alles', '-Ja')
     $l = [IO.File]::ReadAllText((Join-Path $half '.claude\settings.local.json')) | ConvertFrom-Json
     Test-That 'undo that fails halfway: the allow rules are already gone (UND-03)' ($r.code -eq 1 -and (@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date)')
     # GRD-13: a switched-off package is still ours: undo must remove its allow rules, not stop with "Geen werkmap".
@@ -181,7 +181,7 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $off '.claude') | Out-Null
     [IO.File]::WriteAllText((Join-Path $off '.claude\settings.json'), '{"enabledPlugins":{"assistent-basis@renovatie-assistent":false}}')
     [IO.File]::WriteAllText((Join-Path $off '.claude\settings.local.json'), '{"permissions":{"allow":["PowerShell","Edit(./**)"]}}')
-    $r = Invoke-Script $undo @('-Werkmap', $off, '-Bureaublad', $desk)
+    $r = Invoke-Script $undo @('-Werkmap', $off, '-Bureaublad', $desk, '-Wat', 'alles', '-Ja')
     Test-That 'undo of a switched-off package removes the allow rules' (-not (Test-Path (Join-Path $off '.claude\settings.local.json')) -and
         -not ($r.out -match 'Geen werkmap'))
 

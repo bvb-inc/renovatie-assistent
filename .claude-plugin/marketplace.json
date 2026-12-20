@@ -7,6 +7,11 @@
       "name": "assistent-basis",
       "source": "./plugins/assistent-basis",
       "description": "Werkregels, bewaking en een proefrit."
+    },
+    {
+      "name": "assistent-expertise",
+      "source": "./plugins/assistent-expertise",
+      "description": "Documenten per project, nakijken en de database (vraagt assistent-basis)."
     }
   ]
 }

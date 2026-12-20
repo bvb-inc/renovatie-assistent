@@ -1,15 +1,22 @@
-# Install of the renovation assistant (trial: package assistent-basis only).
-# Runs twice safely: a second run repairs and never touches CLAUDE.md or the user's data.
+# Install of the renovation assistant: the module utilities (assistent-basis), or utilities + expertise
+# (also assistent-expertise, sqlite3.exe and an empty database). Expertise alone is never installed.
+# Runs twice safely: a second run repairs, lists what it did, and never touches CLAUDE.md or the user's data.
 # Windows PowerShell 5.1 compatible; ASCII only. Messages to the user are Dutch.
 param(
     [string]$Werkmap = (Join-Path $env:USERPROFILE 'Claude-Werkmap'),
     [string]$Catalogus = 'bvb-inc/renovatie-assistent',
     [string]$Bureaublad = [Environment]::GetFolderPath('Desktop'),
-    [string]$IcoonNaam = 'Renovatie-assistent'
+    [string]$IcoonNaam = 'Renovatie-assistent',
+    # The modules the user picked (INS-02): utilities, or utilities + expertise; expertise alone is never offered.
+    [string]$Modules = 'utilities'
 )
 $ErrorActionPreference = 'Stop'
 $plugin = 'assistent-basis@renovatie-assistent'
+$pluginX = 'assistent-expertise@renovatie-assistent'
 function Stop-Install([string]$message) { Write-Output $message; exit 1 }
+if (@('utilities', 'utilities+expertise') -notcontains $Modules) {
+    Stop-Install 'Kies de modules utilities of utilities+expertise. Expertise kan niet alleen.'
+}
 # Text on stderr must not stop the script (Windows PowerShell 5.1 throws on it under 'Stop'); the exit code decides.
 function Invoke-Claude([string[]]$arguments) {
     $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
@@ -19,12 +26,39 @@ function Invoke-Claude([string[]]$arguments) {
 function Write-Utf8([string]$path, [string]$text) {
     [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding $false))
 }
+function Get-Sha256([string]$path) {
+    $stream = [IO.File]::OpenRead($path)
+    try { return -join ([Security.Cryptography.SHA256]::Create().ComputeHash($stream) | ForEach-Object { $_.ToString('x2') }) }
+    finally { $stream.Dispose() }
+}
 
-# 1. Room and internet, before any change (INS-09)
+# 1. Room and internet, before any change (INS-09). The tests set the free space (ASSISTENT_VRIJ, bytes) and the
+# internet probe (ASSISTENT_INTERNETPROEF), and give sqlite3's zip as a local file (ASSISTENT_SQLITE3_ZIP).
 $free = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($Werkmap))).AvailableFreeSpace
+if ($env:ASSISTENT_VRIJ) { $free = [long]$env:ASSISTENT_VRIJ }
 if ($free -lt 1GB) { Stop-Install ("Te weinig ruimte: {0:N1} GB vrij, 1 GB nodig." -f ($free / 1GB)) }
-if ($Catalogus -match '^[\w.-]+/[\w.-]+$') {
-    try { Invoke-WebRequest -Uri 'https://github.com' -Method Head -UseBasicParsing -TimeoutSec 15 | Out-Null }
+$expertise = $Modules -eq 'utilities+expertise'
+# A module that is already there stays: only undo removes one (INS-05, INS-11). Reading changes nothing.
+$settingsPath = Join-Path $Werkmap '.claude\settings.json'
+$hadExpertise = $false; $wasOn = $false; $wasOnX = $false
+# A second run (INS-05) lists what it repaired: what was missing or changed and is now back.
+$repairRun = Test-Path -LiteralPath $settingsPath
+$done = New-Object Collections.ArrayList
+function Add-Done([string]$what) { if (-not $done.Contains($what)) { [void]$done.Add($what) } }
+if ($repairRun) {
+    try { $old = [IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json } catch { $old = $null }
+    if ($old -and $old.enabledPlugins) {
+        $hadExpertise = [bool]$old.enabledPlugins.PSObject.Properties[$pluginX]
+        $wasOn = $old.enabledPlugins.$plugin -eq $true
+        $wasOnX = $old.enabledPlugins.$pluginX -eq $true
+    }
+}
+if ($hadExpertise) { $expertise = $true }
+$probe = 'https://github.com'
+if ($env:ASSISTENT_INTERNETPROEF) { $probe = $env:ASSISTENT_INTERNETPROEF }
+# Expertise downloads sqlite3.exe from its official site (INS-06), so it needs internet also with a local catalogue.
+if ($Catalogus -match '^[\w.-]+/[\w.-]+$' -or ($expertise -and -not $env:ASSISTENT_SQLITE3_ZIP)) {
+    try { Invoke-WebRequest -Uri $probe -Method Head -UseBasicParsing -TimeoutSec 15 | Out-Null }
     catch { Stop-Install 'Geen internet. Probeer later opnieuw.' }
 }
 
@@ -40,9 +74,11 @@ if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
 }
 
 # 3. Work folder; CLAUDE.md only when it is missing (LRN-02)
+if (-not (Test-Path -LiteralPath (Join-Path $Werkmap '_te_verwijderen'))) { Add-Done 'map _te_verwijderen' }
 New-Item -ItemType Directory -Force -Path $Werkmap, (Join-Path $Werkmap '_te_verwijderen') | Out-Null
 $memory = Join-Path $Werkmap 'CLAUDE.md'
 if (-not (Test-Path -LiteralPath $memory)) {
+    Add-Done 'CLAUDE.md'
     Write-Utf8 $memory ("# Afspraken`r`n`r`nClaude zet hier een regel met de datum als je " + [char]0x201C + 'Onthouden? ja' + [char]0x201D + " kiest.`r`n")
 }
 
@@ -51,10 +87,10 @@ Push-Location -LiteralPath $Werkmap
 try {
     Invoke-Claude @('plugin', 'marketplace', 'add', $Catalogus, '--scope', 'project')
     Invoke-Claude @('plugin', 'install', $plugin, '--scope', 'project')
+    if ($expertise) { Invoke-Claude @('plugin', 'install', $pluginX, '--scope', 'project') }
 } finally { Pop-Location }
 
 # 5. Update switch on, Claude Code's own memory off (INS-04)
-$settingsPath = Join-Path $Werkmap '.claude\settings.json'
 $settings = [IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json
 $entry = $settings.extraKnownMarketplaces.'renovatie-assistent'
 if (-not $entry) { Stop-Install 'Installatie mislukt: de catalogus staat niet in de instellingen.' }
@@ -62,6 +98,10 @@ $entry | Add-Member -NotePropertyName autoUpdate -NotePropertyValue $true -Force
 $settings | Add-Member -NotePropertyName autoMemoryEnabled -NotePropertyValue $false -Force
 # A second run switches the package on again if it was switched off (INS-05).
 $settings.enabledPlugins | Add-Member -NotePropertyName $plugin -NotePropertyValue $true -Force
+if ($expertise) { $settings.enabledPlugins | Add-Member -NotePropertyName $pluginX -NotePropertyValue $true -Force }
+if (-not $wasOn) { Add-Done 'module utilities aangezet' }
+if ($expertise -and -not $hadExpertise) { Add-Done 'module expertise toegevoegd' }
+elseif ($expertise -and -not $wasOnX) { Add-Done 'module expertise aangezet' }
 Write-Utf8 $settingsPath ($settings | ConvertTo-Json -Depth 20)
 
 # 5b. The reserve guard (GRD-13): a copy in the work folder, outside the package. If the package is ever switched off
@@ -81,15 +121,19 @@ function Test-SameFolder([string]$other) {
     [IO.File]::WriteAllText($probe, '')
     try { return [IO.File]::Exists((Join-Path $other ('.claude\' + $name))) } finally { Remove-Item -LiteralPath $probe }
 }
-$ours = @()
-if ($installed -and $installed.plugins) {
-    $ours = @(@($installed.plugins.PSObject.Properties | Where-Object { $_.Name -ceq $plugin } | ForEach-Object { @($_.Value) }) |
+# The entries of one of our modules installed for this work folder.
+function Get-Ours([string]$name) {
+    if (-not ($installed -and $installed.plugins)) { return @() }
+    return @(@($installed.plugins.PSObject.Properties | Where-Object { $_.Name -ceq $name } | ForEach-Object { @($_.Value) }) |
         Where-Object { $_.projectPath -is [string] -and $_.installPath -is [string] -and (Test-SameFolder $_.projectPath) })
 }
+$ours = @(Get-Ours $plugin)
 if (-not $ours) { Stop-Install 'Installatie mislukt: het pakket staat niet bij de geinstalleerde pakketten.' }
 # The copy is named by the folder as Claude Code knows it, which is also the folder the reserve guard compares.
 $reserve = Join-Path ([IO.Path]::GetFullPath($ours[0].projectPath).TrimEnd('\')) '.claude\reservebewaking.ps1'
-Copy-Item -LiteralPath (Join-Path $ours[0].installPath 'hooks\reservebewaking.ps1') -Destination $reserve -Force
+$reserveSource = Join-Path $ours[0].installPath 'hooks\reservebewaking.ps1'
+if (-not (Test-Path -LiteralPath $reserve) -or (Get-Sha256 $reserve) -ne (Get-Sha256 $reserveSource)) { Add-Done 'reservebewaking' }
+Copy-Item -LiteralPath $reserveSource -Destination $reserve -Force
 
 # 5c. Allow all PowerShell (Q1) and Claude's own edit tool in the work folder (Q4): without them Claude Code asks
 # before every Excel/Word read, dossier read, note and Onthouden line. Our guard is then the only check for both.
@@ -100,23 +144,28 @@ $local = [pscustomobject]@{}
 if (Test-Path -LiteralPath $localPath) { $local = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json }
 if (-not $local.permissions) { $local | Add-Member -NotePropertyName permissions -NotePropertyValue ([pscustomobject]@{}) -Force }
 $allow = @($local.permissions.allow | Where-Object { $_ })
-foreach ($rule in @('PowerShell', 'Edit(./**)')) { if ($allow -cnotcontains $rule) { $allow += $rule } }
+foreach ($rule in @('PowerShell', 'Edit(./**)')) { if ($allow -cnotcontains $rule) { $allow += $rule; Add-Done 'toelatingsregels' } }
 $local.permissions | Add-Member -NotePropertyName allow -NotePropertyValue $allow -Force
 # A switch-off of the package in the local file would win over the project file: a second run removes it (INS-05).
 if ($local.enabledPlugins) {
-    foreach ($p in @($local.enabledPlugins.PSObject.Properties | Where-Object { $_.Name -ceq $plugin })) { $local.enabledPlugins.PSObject.Properties.Remove($p.Name) }
+    foreach ($p in @($local.enabledPlugins.PSObject.Properties | Where-Object { $_.Name -ceq $plugin -or ($expertise -and $_.Name -ceq $pluginX) })) {
+        $local.enabledPlugins.PSObject.Properties.Remove($p.Name)
+        if ($p.Name -ceq $plugin) { Add-Done 'module utilities aangezet' } else { Add-Done 'module expertise aangezet' }
+    }
     if (@($local.enabledPlugins.PSObject.Properties).Count -eq 0) { $local.PSObject.Properties.Remove('enabledPlugins') }
 }
 if (-not $local.hooks) { $local | Add-Member -NotePropertyName hooks -NotePropertyValue ([pscustomobject]@{}) -Force }
 # A second run replaces our hook and never adds it twice (INS-05). Only our own hook object goes, found by its exact
 # path; the user's hooks stay, also in the same group, and so does another work folder's entry.
-$pre = @()
+$pre = @(); $found = $false
 foreach ($group in @($local.hooks.PreToolUse | Where-Object { $_ })) {
     $all = @($group.hooks)
     $rest = @($all | Where-Object { -not (@($_.args) | Where-Object { [string]::Equals([string]$_, $reserve, [StringComparison]::OrdinalIgnoreCase) }) })
     if ($rest.Count -eq $all.Count) { $pre += $group; continue }
+    $found = $true
     if ($rest.Count) { $group.hooks = $rest; $pre += $group }
 }
+if (-not $found) { Add-Done 'reservebewaking' }
 $pre += [pscustomobject]@{
     matcher = 'PowerShell|Edit|Write|MultiEdit|NotebookEdit'
     hooks = @([pscustomobject]@{ type = 'command'; command = 'powershell'
@@ -125,9 +174,116 @@ $pre += [pscustomobject]@{
 $local.hooks | Add-Member -NotePropertyName PreToolUse -NotePropertyValue $pre -Force
 Write-Utf8 $localPath ($local | ConvertTo-Json -Depth 20)
 
+# 5d. Expertise (INS-06): the official sqlite3.exe and an empty database. The exe sits in the work folder's .claude,
+# outside the package: each package version gets a folder of its own, so a copy inside it would be gone after every
+# update. Its pin is the package's own sqlite3.json, the one assistent.ps1 checks at every call. A download with
+# another fingerprint is never placed; it stops with one line and leaves nothing: no exe, no database, no download,
+# and the expertise module is taken away again when this run added it.
+if ($expertise) {
+    $oursX = @(Get-Ours $pluginX)
+    if (-not $oursX) { Stop-Install 'Installatie mislukt: de module expertise staat niet bij de geinstalleerde pakketten.' }
+    try { $pin = [IO.File]::ReadAllText((Join-Path $oursX[0].installPath 'sqlite3.json')) | ConvertFrom-Json }
+    catch { Stop-Install 'Installatie mislukt: sqlite3.json van de module expertise is niet te lezen.' }
+    $sqlite = Join-Path $Werkmap ('.claude\' + $pin.exe)
+    if (-not ((Test-Path -LiteralPath $sqlite) -and (Get-Sha256 $sqlite) -eq $pin.exe_sha256)) {
+        $tmp = Join-Path ([IO.Path]::GetTempPath()) ('ra-sqlite-' + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmp | Out-Null
+        $state = 'download'
+        try {
+            $zip = Join-Path $tmp 'sqlite.zip'
+            if ($env:ASSISTENT_SQLITE3_ZIP) { Copy-Item -LiteralPath $env:ASSISTENT_SQLITE3_ZIP -Destination $zip }
+            else {
+                [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+                # Windows PowerShell 5.1 slows a download down a lot while it draws its progress bar.
+                $ProgressPreference = 'SilentlyContinue'
+                Invoke-WebRequest -Uri $pin.url -OutFile $zip -UseBasicParsing -TimeoutSec 300
+            }
+            $state = 'vingerafdruk'
+            if ((Get-Sha256 $zip) -eq $pin.zip_sha256) {
+                Add-Type -AssemblyName System.IO.Compression.FileSystem
+                $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+                try {
+                    $item = @($archive.Entries | Where-Object { $_.FullName -ceq $pin.exe })
+                    if ($item.Count -eq 1) { [IO.Compression.ZipFileExtensions]::ExtractToFile($item[0], (Join-Path $tmp $pin.exe)) }
+                } finally { $archive.Dispose() }
+                $exe = Join-Path $tmp $pin.exe
+                if ((Test-Path -LiteralPath $exe) -and (Get-Sha256 $exe) -eq $pin.exe_sha256) {
+                    Move-Item -LiteralPath $exe -Destination $sqlite -Force
+                    $state = 'klaar'; Add-Done 'sqlite3.exe'
+                }
+            }
+        } catch { } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($state -ne 'klaar') {
+            if (-not $hadExpertise) {
+                Push-Location -LiteralPath $Werkmap
+                try { Invoke-Claude @('plugin', 'uninstall', $pluginX, '--scope', 'project') } finally { Pop-Location }
+            }
+            if ($state -eq 'download') { Stop-Install 'sqlite3.exe kon ik niet downloaden. Expertise is niet toegevoegd; probeer later opnieuw.' }
+            Stop-Install 'sqlite3.exe klopt niet (vingerafdruk). Expertise is niet toegevoegd; er is niets geplaatst.'
+        }
+    }
+    # The database only when it is missing: an existing one is never touched (INS-05, INS-11).
+    if (-not (Test-Path -LiteralPath (Join-Path $Werkmap 'assistent.db'))) {
+        $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try { $out = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $oursX[0].installPath 'scripts\assistent.ps1') aanmaken -Werkmap $Werkmap 2>&1 | Out-String }
+        finally { $ErrorActionPreference = $saved }
+        if ($LASTEXITCODE -ne 0) { Stop-Install ('Installatie mislukt bij de database: ' + $out.Trim()) }
+        Add-Done 'database'
+    }
+}
+
 # 6. Desktop icon (INS-08); the app asks to confirm the folder (support article 14729294)
 $icon = Join-Path $Bureaublad ($IcoonNaam + '.url')
-[IO.File]::WriteAllText($icon, "[InternetShortcut]`r`nURL=claude://code/new?folder=" + [Uri]::EscapeDataString($Werkmap) + "`r`n", [Text.Encoding]::ASCII)
+$iconText = "[InternetShortcut]`r`nURL=claude://code/new?folder=" + [Uri]::EscapeDataString($Werkmap) + "`r`n"
+if (-not (Test-Path -LiteralPath $icon) -or [IO.File]::ReadAllText($icon) -cne $iconText) { Add-Done 'icoon' }
+[IO.File]::WriteAllText($icon, $iconText, [Text.Encoding]::ASCII)
+
+if ($repairRun) {
+    if ($done.Count) { Write-Output ('Hersteld: ' + ($done -join ', ') + '.') }
+    else { Write-Output 'Niets hersteld: alles was in orde.' }
+}
+
+# 7. Self-test (INS-10): the installed pieces each answer once, as they will in a session. Silent when all pass; the
+# first failure is one line to send on, and the install ends without Klaar, so it is not complete.
+function Invoke-Check([string]$file, [string[]]$arguments, [string]$stdin) {
+    $psi = New-Object Diagnostics.ProcessStartInfo 'powershell', ((@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $file) + $arguments |
+        ForEach-Object { '"' + $_ + '"' }) -join ' ')
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.EnvironmentVariables['CLAUDE_PROJECT_DIR'] = $Werkmap
+    $p = [Diagnostics.Process]::Start($psi)
+    $errTask = $p.StandardError.ReadToEndAsync()
+    $p.StandardInput.Write($stdin); $p.StandardInput.Close()
+    $out = $p.StandardOutput.ReadToEnd(); $p.WaitForExit()
+    return @{ code = $p.ExitCode; out = ($out + $errTask.Result).Trim() }
+}
+function Get-FailedCheck {
+    $s = [IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json
+    if ($s.enabledPlugins.$plugin -ne $true -or $s.autoMemoryEnabled -ne $false -or ($expertise -and $s.enabledPlugins.$pluginX -ne $true)) {
+        return @('instellingen', 'een module staat uit of het eigen geheugen staat aan')
+    }
+    if (-not (Test-Path -LiteralPath $memory)) { return @('afspraken', 'CLAUDE.md ontbreekt') }
+    if ((Get-Sha256 $reserve) -ne (Get-Sha256 $reserveSource)) { return @('reservebewaking', 'de kopie wijkt af van het pakket') }
+    # The guard must ask before a delete.
+    $call = '{"session_id":"zelftest","hook_event_name":"PreToolUse","tool_name":"PowerShell","tool_input":{"command":"Remove-Item proef.txt"}}'
+    $r = Invoke-Check (Join-Path $ours[0].installPath 'hooks\guard.ps1') @() $call
+    if ($r.out -notmatch '"ask"') { return @('bewaking', ('de bewaking vroeg niets bij verwijderen: ' + $r.out)) }
+    if ($expertise) {
+        # A read that changes nothing: the script, sqlite3.exe and the database answer together.
+        $r = Invoke-Check (Join-Path $oursX[0].installPath 'scripts\assistent.ps1') @('zoek', '-Soort', 'klant', '-Naam', 'zelftest', '-Werkmap', $Werkmap) ''
+        if ($r.code -ne 0) { return @('database', $r.out) }
+    }
+    return $null
+}
+$failed = Get-FailedCheck
+if ($failed) { Stop-Install ('Controle ' + $failed[0] + ' mislukt. Stuur deze regel naar wie je de installatielink stuurde: ' + ($failed[1] -replace '\s+', ' ')) }
+
+# 8. Outlook (INS-07), only when expertise is new: the steps to connect it. Claude shows them and then runs one
+# search (install page request); when that fails it says the Archivaris works without inbox and goes on.
+if ($expertise -and -not $hadExpertise) {
+    Write-Output ('Outlook koppelen: open in de Claude-app Instellingen > Connectors, kies Microsoft 365 en klik op Verbinden. ' +
+        'Meld je aan met je werkaccount en sta de toegang toe.')
+}
 
 Write-Output ("Klaar. Klik op het icoon '" + $IcoonNaam + "' op je bureaublad.")
 exit 0

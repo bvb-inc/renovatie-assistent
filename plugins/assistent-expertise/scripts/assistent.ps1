@@ -2,7 +2,7 @@
 # Every fact lives in a Document first; the database links each row to its Document (ADR 0002). Amounts are whole
 # cents; no column holds a total, a sum per Post or an amount incl. VAT: scripts compute those (DB-01).
 # Shares and rates are whole hundredths of a percent (_bp): 9000 = 90%, 600 = 6%.
-# sqlite3.exe: the official tool, pinned in ..\sqlite3.json; any other file is refused (INS-06).
+# sqlite3.exe: the official tool in the work folder's .claude, pinned in ..\sqlite3.json; any other file is refused (INS-06).
 # Every text value goes to SQLite as hex bytes, so no text can change a statement.
 # A database in an older layout is upgraded at the first verb, in one transaction (DB-11, Update-Database).
 # Names (plan section 11, ADR 0011): every name, Projectcode and approved Alias is a search key in namen; zoek answers
@@ -145,7 +145,8 @@ function Get-Sqlite {
     try { $pin = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\sqlite3.json')) | ConvertFrom-Json }
     catch { Stop-Assistent 'Niet gedaan: sqlite3.json ontbreekt of is stuk. Herstel de installatie.' }
     $exe = $env:ASSISTENT_SQLITE3
-    if (-not $exe) { $exe = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\bin\$($pin.exe)")) }
+    # The install puts it in the work folder's .claude, outside the package: a package update starts in a new folder.
+    if (-not $exe) { $exe = $Werkmap + '\.claude\' + $pin.exe }
     if (-not (Test-FullPath $exe) -or -not [IO.File]::Exists($exe)) {
         Stop-Assistent "Niet gedaan: sqlite3.exe ontbreekt ('$exe'). Herstel de installatie."
     }
