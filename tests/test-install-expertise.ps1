@@ -120,6 +120,35 @@ try {
     Test-That 'INS-06: a failed download stops with one line and leaves no expertise' ($r.code -eq 1 -and $r.out -match 'niet downloaden' -and
         @($r.out.Trim() -split "`n").Count -eq 1 -and -not ($sg.enabledPlugins.PSObject.Properties.Name -contains 'assistent-expertise@renovatie-assistent') -and
         -not (Test-Path -LiteralPath (Join-Path $wg 'assistent.db'))) $r.out
+    # Review fix 4: an exe that cannot be placed (the old file is held open by another program) names the real reason,
+    # not the fingerprint, and still leaves no expertise behind.
+    $wp = Join-Path $root 'home\Bezet'
+    New-Item -ItemType Directory -Force -Path (Join-Path $wp '.claude') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $wp '.claude\sqlite3.exe'), 'oud')
+    $held = [IO.File]::Open((Join-Path $wp '.claude\sqlite3.exe'), 'Open', 'Read', 'None')
+    try { $r = Invoke-Script $install (Get-InstallArgs $wp 'utilities+expertise') } finally { $held.Close() }
+    $sp = [IO.File]::ReadAllText((Join-Path $wp '.claude\settings.json')) | ConvertFrom-Json
+    Test-That 'INS-06: an exe that cannot be placed names the reason, not the fingerprint' ($r.code -eq 1 -and $r.out -match 'niet plaatsen' -and
+        -not ($r.out -match 'vingerafdruk') -and @($r.out.Trim() -split "`n").Count -eq 1 -and
+        -not ($sp.enabledPlugins.PSObject.Properties.Name -contains 'assistent-expertise@renovatie-assistent')) $r.out
+
+    # Review fix 1 (INS-07): a first expertise install that fails after the module is on (here the database cannot be
+    # made) shows the Outlook steps at the rerun that ends with Klaar; the repair after that does not.
+    $wo = Join-Path $root 'home\Outlook'
+    $env:ASSISTENT_SQLITE3 = Join-Path $root 'vals\sqlite3.exe'
+    try { $r = Invoke-Script $install (Get-InstallArgs $wo 'utilities+expertise') } finally { Remove-Item Env:ASSISTENT_SQLITE3 }
+    Test-That 'INS-07: a failed first expertise install shows no Outlook steps' ($r.code -eq 1 -and -not ($r.out -match 'Outlook|Klaar')) $r.out
+    $r = Invoke-Script $install (Get-InstallArgs $wo 'utilities+expertise')
+    Test-That 'INS-07: the rerun that ends with Klaar shows the Outlook steps' ($r.code -eq 0 -and $r.out -match '(?m)^Outlook koppelen: ' -and $r.out -match 'Klaar') $r.out
+    $r = Invoke-Script $install (Get-InstallArgs $wo 'utilities+expertise')
+    Test-That 'INS-07: the repair after that does not show them again' ($r.code -eq 0 -and -not ($r.out -match 'Outlook')) $r.out
+
+    # Review fix 7: a run is a repair only when our module is in the settings; a settings file of the user's own is not.
+    $wn = Join-Path $root 'home\EigenInstelling'
+    New-Item -ItemType Directory -Force -Path (Join-Path $wn '.claude') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $wn '.claude\settings.json'), '{"enabledPlugins":{"ander@elders":true}}')
+    $r = Invoke-Script $install (Get-InstallArgs $wn 'utilities')
+    Test-That 'INS-05: a first install next to the user''s own settings is no repair' ($r.code -eq 0 -and -not ($r.out -match 'Hersteld|Niets hersteld')) $r.out
 
     # INS-05, LRN-02: a second run repairs what is missing and lists what it did. A module that is there stays, also
     # when the run names only utilities. CLAUDE.md, the database and the copies stay byte for byte.
@@ -142,6 +171,12 @@ try {
     $r = Invoke-Script $install (Get-InstallArgs $w 'utilities+expertise')
     Test-That 'INS-05: a run with nothing to repair says so' ($r.code -eq 0 -and $r.out -match 'Niets hersteld') $r.out
     Test-That 'INS-07: a repair run does not show the Outlook steps again' (-not ($r.out -match 'Outlook')) $r.out
+    # Review fix 7: a repair of an expertise folder whose sqlite3.exe matches the pin needs no internet.
+    $env:ASSISTENT_INTERNETPROEF = 'http://localhost:9/'
+    Remove-Item Env:ASSISTENT_SQLITE3_ZIP
+    try { $r = Invoke-Script $install (Get-InstallArgs $w 'utilities+expertise') }
+    finally { Remove-Item Env:ASSISTENT_INTERNETPROEF; $env:ASSISTENT_SQLITE3_ZIP = $zip }
+    Test-That 'INS-09: a repair with a sound sqlite3.exe needs no internet' ($r.code -eq 0 -and $r.out -match 'Niets hersteld') $r.out
     # INS-10: a failing check gives one line to send on, and no Klaar: the install is not complete. Here the expertise
     # script is pointed at a sqlite3.exe that is not the pinned one, so the database check fails.
     $bad = Join-Path $root 'vals\sqlite3.exe'
@@ -239,7 +274,7 @@ try {
     Test-That 'UND-03: undo of expertise ends with the two lists' ($r.code -eq 0 -and $r.out -match 'Verwijderd:' -and $r.out -match 'Bewaard:') $r.out
     Test-That 'UND-03: undo of expertise removes the module and sqlite3.exe' (-not ($s.enabledPlugins.PSObject.Properties.Name -contains 'assistent-expertise@renovatie-assistent') -and
         @(@($listed.plugins.'assistent-expertise@renovatie-assistent') | Where-Object { $_ -and $_.projectPath -eq $w }).Count -eq 0 -and
-        -not (Test-Path -LiteralPath (Join-Path $w '.claude\sqlite3.exe')))
+        -not (Test-Path -LiteralPath (Join-Path $w '.claude\sqlite3.exe')) -and -not (Test-Path -LiteralPath (Join-Path $w '.claude\outlook-stappen-getoond')))
     Test-That 'UND-03: undo of expertise keeps utilities, its allow rules and its guard' ($s.enabledPlugins.'assistent-basis@renovatie-assistent' -eq $true -and
         (@($l.permissions.allow) -join ',') -eq 'PowerShell,Edit(./**)' -and (Test-Path -LiteralPath (Join-Path $w '.claude\reservebewaking.ps1')))
     Test-That 'UND-03, LRN-02: undo of expertise keeps CLAUDE.md, the database, the copies and the Excel file' ((Test-Same $dataBefore (Get-DataPrints $w)))
@@ -253,14 +288,53 @@ try {
     Test-That 'UND-03: undo of everything removes both modules, sqlite3.exe and our settings' ($r.code -eq 0 -and $left.Count -eq 0 -and
         -not (Test-Path -LiteralPath (Join-Path $wl '.claude\sqlite3.exe')) -and -not (Test-Path -LiteralPath (Join-Path $wl '.claude'))) $r.out
     Test-That 'UND-03, LRN-02: undo of everything keeps CLAUDE.md, the database, the copies and the Excel file' ((Test-Same $dataBefore (Get-DataPrints $wl)))
-    # UND-03: the allow rules go first, also when removing the expertise module fails later on.
-    $half = Join-Path $root 'home\Halfweg'
-    New-Item -ItemType Directory -Force -Path (Join-Path $half '.claude') | Out-Null
-    [IO.File]::WriteAllText((Join-Path $half '.claude\settings.json'), '{"enabledPlugins":{"assistent-basis@renovatie-assistent":true,"assistent-expertise@renovatie-assistent":true}}')
-    [IO.File]::WriteAllText((Join-Path $half '.claude\settings.local.json'), '{"permissions":{"allow":["PowerShell","Edit(./**)"]}}')
-    $r = Invoke-Script $undo @('-Werkmap', $half, '-Bureaublad', $desk, '-Wat', 'alles', '-Ja')
-    Test-That 'UND-03: undo that fails at the expertise module: the allow rules are already gone' ($r.code -eq 1 -and
-        -not (Test-Path -LiteralPath (Join-Path $half '.claude\settings.local.json'))) $r.out
+    # With a stand-in claude command (first on the PATH) whose uninstall of expertise always fails, and a list of
+    # installed plugins of its own: steers which module Claude Code still has for a folder.
+    $stub = Join-Path $root 'stub'; $stubConfig = Join-Path $root 'stubconfig'
+    New-Item -ItemType Directory -Force -Path $stub, (Join-Path $stubConfig 'plugins') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $stub 'claude.cmd'), "@powershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0stub.ps1`" %*`r`n")
+    [IO.File]::WriteAllText((Join-Path $stub 'stub.ps1'), "if (`$args[1] -eq 'uninstall' -and `$args[2] -like 'assistent-expertise*') { 'uninstall mislukt'; exit 1 }`r`nexit 0`r`n")
+    function New-StubFolder([string]$name, [string[]]$listed) {
+        $folder = Join-Path $root "home\$name"
+        New-Item -ItemType Directory -Force -Path (Join-Path $folder '.claude') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $folder '.claude\settings.json'), '{"enabledPlugins":{"assistent-basis@renovatie-assistent":true,"assistent-expertise@renovatie-assistent":true}}')
+        [IO.File]::WriteAllText((Join-Path $folder '.claude\settings.local.json'), '{"permissions":{"allow":["PowerShell","Edit(./**)"]}}')
+        [IO.File]::WriteAllText((Join-Path $folder '.claude\sqlite3.exe'), 'exe')
+        $plugins = @{}
+        foreach ($p in $listed) { $plugins["$p@renovatie-assistent"] = @(@{ scope = 'project'; installPath = 'x'; projectPath = $folder }) }
+        [IO.File]::WriteAllText((Join-Path $stubConfig 'plugins\installed_plugins.json'), (@{ version = 2; plugins = $plugins } | ConvertTo-Json -Depth 6))
+        return $folder
+    }
+    $savedPath = $env:Path
+    $env:Path = $stub + ';' + $env:Path; $env:CLAUDE_CONFIG_DIR = $stubConfig
+    try {
+        # UND-03: the allow rules go first, also when removing the expertise module fails later on; sqlite3.exe goes
+        # only after the module is gone (review fix 5).
+        $half = New-StubFolder 'Halfweg' @('assistent-basis', 'assistent-expertise')
+        $r = Invoke-Script $undo @('-Werkmap', $half, '-Bureaublad', $desk, '-Wat', 'alles', '-Ja')
+        Test-That 'UND-03: undo that fails at the expertise module: the allow rules are already gone' ($r.code -eq 1 -and
+            -not (Test-Path -LiteralPath (Join-Path $half '.claude\settings.local.json'))) $r.out
+        Test-That 'UND-03: undo that fails at the expertise module keeps sqlite3.exe' (Test-Path -LiteralPath (Join-Path $half '.claude\sqlite3.exe'))
+        # Review fix 3: an uninstall that fails for a module Claude Code no longer lists counts as removed.
+        $gone = New-StubFolder 'AlWeg' @('assistent-basis')
+        $r = Invoke-Script $undo @('-Werkmap', $gone, '-Bureaublad', $desk, '-Wat', 'alles', '-Ja')
+        Test-That 'UND-03: a module that is already gone does not stop undo' ($r.code -eq 0 -and $r.out -match 'Bewaard' -and
+            -not (Test-Path -LiteralPath (Join-Path $gone '.claude\sqlite3.exe')) -and -not (Test-Path -LiteralPath (Join-Path $gone '.claude\settings.json'))) $r.out
+    } finally { $env:Path = $savedPath; $env:CLAUDE_CONFIG_DIR = $config }
+
+    # Review fix 2 (UND-02): the "after ja" line stays one valid command when a folder name holds a single quote,
+    # straight or curly.
+    $odd = Join-Path $root ("home\D'Hondt" + [char]0x2019 + 's map')
+    New-Item -ItemType Directory -Force -Path (Join-Path $odd '.claude') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $odd '.claude\settings.json'), '{"enabledPlugins":{"assistent-basis@renovatie-assistent":true}}')
+    $r = Invoke-Script $undo @('-Werkmap', $odd, '-Bureaublad', $desk)
+    $line = @($r.out -split "`r?`n" | Where-Object { $_ -match '^Er is niets veranderd\. Na ja: ' })[0]
+    $tokens = $null; $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseInput(($line -replace '^Er is niets veranderd\. Na ja: ', '' -replace '<keuze>', 'alles'), [ref]$tokens, [ref]$errors)
+    $parts = @($ast.EndBlock.Statements[0].PipelineElements[0].CommandElements)
+    $values = @{}
+    for ($i = 0; $i -lt $parts.Count - 1; $i++) { if ($parts[$i] -is [Management.Automation.Language.CommandParameterAst]) { $values[$parts[$i].ParameterName] = $parts[$i + 1].Value } }
+    Test-That 'UND-02: the after-ja line parses with a quote in the folder name' ($errors.Count -eq 0 -and $values['Werkmap'] -eq $odd -and $values['File'] -eq $undo) $line
 } catch {
     # An error stops the run: it must count as a failure, never as "0 failed".
     $fail++; "FAIL  error: $_"

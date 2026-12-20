@@ -41,23 +41,42 @@ $expertise = $Modules -eq 'utilities+expertise'
 # A module that is already there stays: only undo removes one (INS-05, INS-11). Reading changes nothing.
 $settingsPath = Join-Path $Werkmap '.claude\settings.json'
 $hadExpertise = $false; $wasOn = $false; $wasOnX = $false
-# A second run (INS-05) lists what it repaired: what was missing or changed and is now back.
-$repairRun = Test-Path -LiteralPath $settingsPath
+# A second run (INS-05) lists what it repaired: what was missing or changed and is now back. It is a second run only
+# when our own module is in the work folder's settings; a settings file of the user's own does not count.
+$repairRun = $false
 $done = New-Object Collections.ArrayList
 function Add-Done([string]$what) { if (-not $done.Contains($what)) { [void]$done.Add($what) } }
-if ($repairRun) {
+if (Test-Path -LiteralPath $settingsPath) {
     try { $old = [IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json } catch { $old = $null }
     if ($old -and $old.enabledPlugins) {
+        $repairRun = [bool]$old.enabledPlugins.PSObject.Properties[$plugin]
         $hadExpertise = [bool]$old.enabledPlugins.PSObject.Properties[$pluginX]
         $wasOn = $old.enabledPlugins.$plugin -eq $true
         $wasOnX = $old.enabledPlugins.$pluginX -eq $true
     }
 }
 if ($hadExpertise) { $expertise = $true }
+$config = $env:CLAUDE_CONFIG_DIR
+if (-not $config) { $config = Join-Path $env:USERPROFILE '.claude' }
+# True when the expertise module installed for this work folder pins exactly the sqlite3.exe that is there: then
+# nothing needs a download. Only reads; a folder written in another form is not found and counts as false.
+function Test-SoundSqlite {
+    try {
+        $list = [IO.File]::ReadAllText((Join-Path $config 'plugins\installed_plugins.json')) | ConvertFrom-Json
+        $full = [IO.Path]::GetFullPath($Werkmap).TrimEnd('\')
+        $entry = @(@($list.plugins.$pluginX) | Where-Object { $_ -and $_.projectPath -is [string] -and $_.installPath -is [string] -and
+            [string]::Equals([IO.Path]::GetFullPath($_.projectPath).TrimEnd('\'), $full, [StringComparison]::OrdinalIgnoreCase) })
+        if (-not $entry) { return $false }
+        $pin = [IO.File]::ReadAllText((Join-Path $entry[0].installPath 'sqlite3.json')) | ConvertFrom-Json
+        $exe = Join-Path $Werkmap ('.claude\' + $pin.exe)
+        return (Test-Path -LiteralPath $exe) -and (Get-Sha256 $exe) -eq $pin.exe_sha256
+    } catch { return $false }
+}
 $probe = 'https://github.com'
 if ($env:ASSISTENT_INTERNETPROEF) { $probe = $env:ASSISTENT_INTERNETPROEF }
-# Expertise downloads sqlite3.exe from its official site (INS-06), so it needs internet also with a local catalogue.
-if ($Catalogus -match '^[\w.-]+/[\w.-]+$' -or ($expertise -and -not $env:ASSISTENT_SQLITE3_ZIP)) {
+# Expertise downloads sqlite3.exe from its official site (INS-06), so it needs internet also with a local catalogue,
+# unless a repair finds the pinned sqlite3.exe already in place.
+if ($Catalogus -match '^[\w.-]+/[\w.-]+$' -or ($expertise -and -not $env:ASSISTENT_SQLITE3_ZIP -and -not ($hadExpertise -and (Test-SoundSqlite)))) {
     try { Invoke-WebRequest -Uri $probe -Method Head -UseBasicParsing -TimeoutSec 15 | Out-Null }
     catch { Stop-Install 'Geen internet. Probeer later opnieuw.' }
 }
@@ -106,8 +125,6 @@ Write-Utf8 $settingsPath ($settings | ConvertTo-Json -Depth 20)
 
 # 5b. The reserve guard (GRD-13): a copy in the work folder, outside the package. If the package is ever switched off
 # or removed, its guard stops, but the allow rules below would stay; then the reserve guard asks before each call.
-$config = $env:CLAUDE_CONFIG_DIR
-if (-not $config) { $config = Join-Path $env:USERPROFILE '.claude' }
 $full = [IO.Path]::GetFullPath($Werkmap).TrimEnd('\')
 try { $installed = [IO.File]::ReadAllText((Join-Path $config 'plugins\installed_plugins.json')) | ConvertFrom-Json }
 catch { Stop-Install 'Installatie mislukt: de lijst met geinstalleerde pakketten is niet te lezen.' }
@@ -185,10 +202,14 @@ if ($expertise) {
     try { $pin = [IO.File]::ReadAllText((Join-Path $oursX[0].installPath 'sqlite3.json')) | ConvertFrom-Json }
     catch { Stop-Install 'Installatie mislukt: sqlite3.json van de module expertise is niet te lezen.' }
     $sqlite = Join-Path $Werkmap ('.claude\' + $pin.exe)
-    if (-not ((Test-Path -LiteralPath $sqlite) -and (Get-Sha256 $sqlite) -eq $pin.exe_sha256)) {
+    # A file that cannot be read (held open by another program) counts as not the pinned one.
+    $sound = $false
+    try { $sound = (Test-Path -LiteralPath $sqlite) -and (Get-Sha256 $sqlite) -eq $pin.exe_sha256 } catch { }
+    if (-not $sound) {
         $tmp = Join-Path ([IO.Path]::GetTempPath()) ('ra-sqlite-' + [Guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $tmp | Out-Null
-        $state = 'download'
+        # The step that was running when it stopped, and why: a download, the fingerprint, or placing the exe.
+        $state = 'download'; $reason = ''
         try {
             $zip = Join-Path $tmp 'sqlite.zip'
             if ($env:ASSISTENT_SQLITE3_ZIP) { Copy-Item -LiteralPath $env:ASSISTENT_SQLITE3_ZIP -Destination $zip }
@@ -198,8 +219,9 @@ if ($expertise) {
                 $ProgressPreference = 'SilentlyContinue'
                 Invoke-WebRequest -Uri $pin.url -OutFile $zip -UseBasicParsing -TimeoutSec 300
             }
-            $state = 'vingerafdruk'
-            if ((Get-Sha256 $zip) -eq $pin.zip_sha256) {
+            $state = 'plaatsen'
+            if ((Get-Sha256 $zip) -ne $pin.zip_sha256) { $state = 'vingerafdruk' }
+            else {
                 Add-Type -AssemblyName System.IO.Compression.FileSystem
                 $archive = [IO.Compression.ZipFile]::OpenRead($zip)
                 try {
@@ -207,19 +229,24 @@ if ($expertise) {
                     if ($item.Count -eq 1) { [IO.Compression.ZipFileExtensions]::ExtractToFile($item[0], (Join-Path $tmp $pin.exe)) }
                 } finally { $archive.Dispose() }
                 $exe = Join-Path $tmp $pin.exe
-                if ((Test-Path -LiteralPath $exe) -and (Get-Sha256 $exe) -eq $pin.exe_sha256) {
+                if (-not ((Test-Path -LiteralPath $exe) -and (Get-Sha256 $exe) -eq $pin.exe_sha256)) { $state = 'vingerafdruk' }
+                else {
                     Move-Item -LiteralPath $exe -Destination $sqlite -Force
                     $state = 'klaar'; Add-Done 'sqlite3.exe'
                 }
             }
-        } catch { } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+        } catch { $reason = ($_.Exception.Message -replace '\s+', ' ').Trim() }
+        finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
         if ($state -ne 'klaar') {
             if (-not $hadExpertise) {
                 Push-Location -LiteralPath $Werkmap
                 try { Invoke-Claude @('plugin', 'uninstall', $pluginX, '--scope', 'project') } finally { Pop-Location }
             }
-            if ($state -eq 'download') { Stop-Install 'sqlite3.exe kon ik niet downloaden. Expertise is niet toegevoegd; probeer later opnieuw.' }
-            Stop-Install 'sqlite3.exe klopt niet (vingerafdruk). Expertise is niet toegevoegd; er is niets geplaatst.'
+            $added = 'Expertise is niet toegevoegd'
+            if ($hadExpertise) { $added = 'Expertise heeft nog geen werkende sqlite3.exe' }
+            if ($state -eq 'download') { Stop-Install "sqlite3.exe kon ik niet downloaden ($reason). $added; probeer later opnieuw." }
+            if ($state -eq 'plaatsen') { Stop-Install "sqlite3.exe kon ik niet plaatsen ($reason). $added; sluit andere programma's en probeer opnieuw." }
+            Stop-Install "sqlite3.exe klopt niet (vingerafdruk). $added; er is niets geplaatst."
         }
     }
     # The database only when it is missing: an existing one is never touched (INS-05, INS-11).
@@ -269,7 +296,8 @@ function Get-FailedCheck {
     $r = Invoke-Check (Join-Path $ours[0].installPath 'hooks\guard.ps1') @() $call
     if ($r.out -notmatch '"ask"') { return @('bewaking', ('de bewaking vroeg niets bij verwijderen: ' + $r.out)) }
     if ($expertise) {
-        # A read that changes nothing: the script, sqlite3.exe and the database answer together.
+        # A search: the script, sqlite3.exe and the database answer together. It changes no data; like every verb it
+        # may first upgrade a database in an older layout, in one transaction and without data loss (DB-11, 20 Dec).
         $r = Invoke-Check (Join-Path $oursX[0].installPath 'scripts\assistent.ps1') @('zoek', '-Soort', 'klant', '-Naam', 'zelftest', '-Werkmap', $Werkmap) ''
         if ($r.code -ne 0) { return @('database', $r.out) }
     }
@@ -278,12 +306,16 @@ function Get-FailedCheck {
 $failed = Get-FailedCheck
 if ($failed) { Stop-Install ('Controle ' + $failed[0] + ' mislukt. Stuur deze regel naar wie je de installatielink stuurde: ' + ($failed[1] -replace '\s+', ' ')) }
 
-# 8. Outlook (INS-07), only when expertise is new: the steps to connect it. Claude shows them and then runs one
-# search (install page request); when that fails it says the Archivaris works without inbox and goes on.
-if ($expertise -and -not $hadExpertise) {
+# 8. Outlook (INS-07): the steps to connect it, until one run with expertise ended with Klaar. A mark in the work
+# folder's .claude says that run happened, so a first install that stopped halfway shows them at the rerun. Claude
+# shows them and then runs one search (install page request); when that fails it says the Archivaris works without
+# inbox and goes on.
+$outlookMark = Join-Path $Werkmap '.claude\outlook-stappen-getoond'
+if ($expertise -and -not (Test-Path -LiteralPath $outlookMark)) {
     Write-Output ('Outlook koppelen: open in de Claude-app Instellingen > Connectors, kies Microsoft 365 en klik op Verbinden. ' +
         'Meld je aan met je werkaccount en sta de toegang toe.')
 }
 
 Write-Output ("Klaar. Klik op het icoon '" + $IcoonNaam + "' op je bureaublad.")
+if ($expertise -and -not (Test-Path -LiteralPath $outlookMark)) { [IO.File]::WriteAllText($outlookMark, '') }
 exit 0

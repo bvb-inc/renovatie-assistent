@@ -34,8 +34,13 @@ if (-not $Ja) {
     }
     Write-Output "Bij alles gaat weg: $goAll."
     Write-Output "Bij alles blijft: $keep."
-    Write-Output ("Er is niets veranderd. Na ja: powershell -NoProfile -ExecutionPolicy Bypass -File '" + $PSCommandPath +
-        "' -Werkmap '" + $Werkmap + "' -Wat <keuze> -Ja")
+    # Each path in single quotes, every single quote in it doubled, the curly ones (U+2018 to U+201B) too: PowerShell
+    # reads those as single quotes as well. So the line stays one valid command whatever a folder is named.
+    $quotes = "['" + [char]0x2018 + [char]0x2019 + [char]0x201A + [char]0x201B + ']'
+    $file = "'" + [regex]::Replace($PSCommandPath, $quotes, '$0$0') + "'"
+    $folder = "'" + [regex]::Replace($Werkmap, $quotes, '$0$0') + "'"
+    Write-Output ("Er is niets veranderd. Na ja: powershell -NoProfile -ExecutionPolicy Bypass -File " + $file +
+        " -Werkmap " + $folder + " -Wat <keuze> -Ja")
     exit 0
 }
 if (@('expertise', 'alles') -notcontains $Wat) { Stop-Undo 'Kies wat weg mag met -Wat expertise of -Wat alles. Er is niets veranderd.' }
@@ -91,10 +96,6 @@ if ($Wat -eq 'alles') {
     $marks = Join-Path $Werkmap '.claude\bewaking-sessies'
     if (Test-Path -LiteralPath $marks) { Remove-Item -LiteralPath $marks -Recurse }
 }
-# sqlite3.exe goes with the expertise module (UND-03); the database stays.
-$sqlite = Join-Path $Werkmap '.claude\sqlite3.exe'
-if (Test-Path -LiteralPath $sqlite) { Remove-Item -LiteralPath $sqlite }
-
 # Right after the install the app still has the old PATH: then use the official install folder.
 $claude = (Get-Command claude -ErrorAction SilentlyContinue).Source
 if (-not $claude) {
@@ -109,12 +110,47 @@ function Invoke-Claude([string[]]$arguments) {
     try { $out = & $claude @arguments 2>&1 | Out-String } finally { $ErrorActionPreference = $saved }
     if ($LASTEXITCODE -ne 0) { Stop-Undo ('Verwijderen mislukt: ' + $out.Trim()) }
 }
+# True while Claude Code lists a module as installed for this work folder (also when written through a link or a
+# short name: a test file made here shows up there). A list that cannot be read counts as listed, so undo stops.
+function Test-Listed([string]$name) {
+    $config = $env:CLAUDE_CONFIG_DIR
+    if (-not $config) { $config = Join-Path $env:USERPROFILE '.claude' }
+    $path = Join-Path $config 'plugins\installed_plugins.json'
+    if (-not (Test-Path -LiteralPath $path)) { return $false }
+    try { $list = [IO.File]::ReadAllText($path) | ConvertFrom-Json } catch { return $true }
+    $mine = [IO.Path]::GetFullPath($Werkmap).TrimEnd('\')
+    foreach ($entry in @($list.plugins.$name | Where-Object { $_ })) {
+        if ($entry.projectPath -isnot [string]) { continue }
+        if ([string]::Equals([IO.Path]::GetFullPath($entry.projectPath).TrimEnd('\'), $mine, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        $probeName = 'ra-proef-' + [Guid]::NewGuid().ToString('N')
+        $probe = Join-Path $mine ('.claude\' + $probeName)
+        try {
+            [IO.File]::WriteAllText($probe, '')
+            if ([IO.File]::Exists((Join-Path $entry.projectPath ('.claude\' + $probeName)))) { return $true }
+        } catch { return $true } finally { if ([IO.File]::Exists($probe)) { [IO.File]::Delete($probe) } }
+    }
+    return $false
+}
+# An uninstall that fails for a module Claude Code no longer lists for this folder counts as done, so undo never
+# gets stuck on a module that is already gone.
+function Remove-Module([string]$name) {
+    $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $out = & $claude plugin uninstall $name --scope project 2>&1 | Out-String } finally { $ErrorActionPreference = $saved }
+    if ($LASTEXITCODE -ne 0 -and (Test-Listed $name)) { Stop-Undo ('Verwijderen mislukt: ' + $out.Trim()) }
+}
 Push-Location -LiteralPath $Werkmap
 try {
-    # Expertise needs utilities, so it goes first.
-    if ($hasExpertise) { Invoke-Claude @('plugin', 'uninstall', $pluginX, '--scope', 'project') }
+    # Expertise needs utilities, so it goes first. sqlite3.exe and the Outlook mark go only after the module is gone
+    # (UND-03); the database stays.
+    if ($hasExpertise) {
+        Remove-Module $pluginX
+        foreach ($name in @('sqlite3.exe', 'outlook-stappen-getoond')) {
+            $file = Join-Path $Werkmap ('.claude\' + $name)
+            if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
+        }
+    }
     if ($Wat -eq 'alles') {
-        Invoke-Claude @('plugin', 'uninstall', $plugin, '--scope', 'project')
+        Remove-Module $plugin
         Invoke-Claude @('plugin', 'marketplace', 'remove', 'renovatie-assistent', '--scope', 'project')
     }
 } finally { Pop-Location }

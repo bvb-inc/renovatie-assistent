@@ -167,8 +167,9 @@ try {
     $r = Invoke-Script $undo @('-Werkmap', $werkmap, '-Bureaublad', $desk)
     Test-That 'undo outside a work folder stops' ($r.code -eq 1 -and $r.out -match 'Geen werkmap')
 
-    # UND-03 (Q4 review): undo removes the allow rules before the package and its guard. When the package step fails,
-    # PowerShell and edits must not stay allowed without the guard.
+    # UND-03 (Q4 review): undo removes the allow rules before the package and its guard. When a later step fails (here
+    # the catalogue removal: this folder never added it), PowerShell and edits must not stay allowed without the guard.
+    # test-install-expertise.ps1 makes the package step itself fail.
     $half = Join-Path $root 'home\Halfweg'
     New-Item -ItemType Directory -Force -Path (Join-Path $half '.claude') | Out-Null
     [IO.File]::WriteAllText((Join-Path $half '.claude\settings.json'), '{"enabledPlugins":{"assistent-basis@renovatie-assistent":true}}')
