@@ -294,9 +294,9 @@ function Get-Kinds([string]$label) {
 # The printed totals that no sum of the counted lines explains (LZR-03, XLS-05). A total on page p may cover the
 # lines of page p, of pages 1 to p, or of the whole Document. Lines: pagina, bedrag, btw_bp, korting_bp.
 # A label that says incl., excl. or btw is compared only with that kind of sum; another label with any kind.
-# Without counted lines every sum is 0, so a printed total other than 0 is a gap.
-# Up to $roundingCents off the closest sum still adds up; a total that may be incl. VAT also adds up when it is a
-# printed excl. total plus the printed VAT totals of its page (within $roundingCents), as an invoice adds them.
+# Up to $roundingCents off the closest sum of counted lines still adds up, and that distance is the difference
+# reported. The allowance never stacks: each total is held against its own lines only, never against other printed
+# totals. Without counted lines every sum is 0, so a printed total other than 0 is a gap, also 1 or 2 cents.
 # Returns each total that is not exactly a sum: pagina, label, printed, the sum it is held against, the difference
 # (printed minus that sum), and telt ($true when it adds up within $roundingCents).
 function Get-Gaps($lines, $totals) {
@@ -317,34 +317,24 @@ function Get-Gaps($lines, $totals) {
             $sets += , @($scope | Where-Object { $null -ne $_.pagina -and $_.pagina -le $t.pagina })
         }
         $printed = [long]$t.gedrukt
+        $exact = $false
         $closest = $null
         # On a tie the VAT per rate (the calculator's rule, EXP-03) comes before the VAT per line.
         $order = @(0, 2, 4, 1, 3 | Where-Object { $kinds -contains $_ })
         foreach ($set in $sets) {
             $sums = @(Get-Sums $set)
             foreach ($i in $order) {
-                foreach ($s in @($sums[$i], $sums[$i + 5])) { if ($null -eq $closest -or [Math]::Abs($printed - $s) -lt [Math]::Abs($printed - $closest)) { $closest = [long]$s } }
+                foreach ($s in @($sums[$i], $sums[$i + 5])) {
+                    if ($s -eq $printed) { $exact = $true }
+                    # Only a set with counted lines can explain a total by rounding.
+                    if ($set.Count -gt 0 -and ($null -eq $closest -or [Math]::Abs($printed - $s) -lt [Math]::Abs($printed - $closest))) { $closest = [long]$s }
+                }
             }
         }
-        if ($closest -eq $printed) { continue }
-        if ([Math]::Abs($printed - $closest) -le $roundingCents) {
+        if ($exact) { continue }
+        if ($null -ne $closest -and [Math]::Abs($printed - $closest) -le $roundingCents) {
             $gaps += [pscustomobject]@{ pagina = $t.pagina; label = $t.label; gedrukt = $printed; regels = $closest; verschil = $printed - $closest; telt = $true }
             continue
-        }
-        if ($kinds -contains 3) {
-            # An invoice total: a printed excl. total of the same page plus all printed VAT totals of that page.
-            $page = @($totals | Where-Object { $_.pagina -eq $t.pagina })
-            $vat = @($page | Where-Object { (Get-Kinds ([string]$_.label)).Count -eq 2 -and (Get-Kinds ([string]$_.label))[0] -eq 1 })
-            $parts = $null
-            foreach ($x in @($page | Where-Object { $vat.Count -gt 0 -and (Get-Kinds ([string]$_.label)).Count -eq 1 -and (Get-Kinds ([string]$_.label))[0] -eq 0 })) {
-                $sum = [long]$x.gedrukt
-                foreach ($v in $vat) { $sum += [long]$v.gedrukt }
-                if ($null -eq $parts -or [Math]::Abs($printed - $sum) -lt [Math]::Abs($printed - $parts)) { $parts = $sum }
-            }
-            if ($null -ne $parts -and [Math]::Abs($printed - $parts) -le $roundingCents) {
-                if ($parts -ne $printed) { $gaps += [pscustomobject]@{ pagina = $t.pagina; label = $t.label; gedrukt = $printed; regels = $parts; verschil = $printed - $parts; telt = $true; tegen = 'gedrukte totalen' } }
-                continue
-            }
         }
         # The gap is shown against the sum of the label's kind (excl. when any) over its page (or the Document).
         $plain = (Get-Sums $sets[-1])[$kinds[0]]
@@ -364,8 +354,7 @@ function New-Line($pagina, $bedrag, $btw, $korting, [bool]$minwerk) {
 # One Dutch line per gap.
 function Format-Gap($g) {
     $page = if ($null -ne $g.pagina) { "pagina $($g.pagina)" } else { 'zonder pagina' }
-    $against = if ($g.tegen) { $g.tegen } else { 'regels' }
-    return "$page, '$($g.label)': gedrukt $($g.gedrukt), $against $($g.regels), verschil $($g.verschil)"
+    return "$page, '$($g.label)': gedrukt $($g.gedrukt), regels $($g.regels), verschil $($g.verschil)"
 }
 
 # The fields the user can correct (DB-04): the amounts, shares and rates that enter a calculation.
@@ -528,7 +517,8 @@ function Get-Totalen($w) {
                 }
                 $price = $null; $computed = $null
                 if ($null -ne $r.post_id -and $allPosts.ContainsKey([long]$r.post_id)) { $price = $allPosts[[long]$r.post_id].p.prijs_cent }
-                if ($null -ne $price -and $null -ne $r.aandeel_bp) { $computed = Get-Share ([long]$price) ([long]$r.aandeel_bp) }
+                # A Niet meegeteld line charges nothing, so it gets no computed share to differ from (no Fout on it).
+                if ($r.meegeteld -and $null -ne $price -and $null -ne $r.aandeel_bp) { $computed = Get-Share ([long]$price) ([long]$r.aandeel_bp) }
                 $regels += [pscustomobject][ordered]@{ id = $r.id; nummer = $r.nummer; tekst = $r.tekst; aandeel_bp = $r.aandeel_bp; bedrag_cent = $r.bedrag_cent
                     meegeteld = $r.meegeteld; post_id = $r.post_id; prijs_cent = $price; berekend_cent = $computed
                     verschil_cent = $(if ($null -ne $computed -and $null -ne $r.bedrag_cent) { [long]$r.bedrag_cent - $computed } else { $null }) }
@@ -1257,14 +1247,17 @@ function Read-Invoerlijst([string]$path) {
 # leading zero, so each Vordering has one spelling and "7.1" is never read as 7.10 or 7.01. The script checks it with
 # $vorderingnummer, the database with the CHECK below; (Project, number) stays unique.
 $vorderingnummer = '^[1-9][0-9]{0,5}(\.[1-9][0-9]{0,2})?\z'
+# The same rule in SQL for a text {0}: digits and at most one dot, first digit 1-9, sub-number not starting with 0;
+# 1 to 6 digits, then optionally 1 to 3 digits after the dot.
+$nummerRegel = "({0} GLOB '[1-9]*' AND {0} NOT GLOB '*[^0-9.]*' AND {0} NOT GLOB '*.*.*' AND {0} NOT GLOB '*.' AND {0} NOT GLOB '*.0*'" +
+    " AND ((instr({0}, '.') = 0 AND length({0}) <= 6) OR (instr({0}, '.') BETWEEN 2 AND 7 AND length({0}) - instr({0}, '.') <= 3)))"
 # The table vorderingen and its triggers: in the schema, and once more in the upgrade of an older database.
-$vorderingenSql = @'
+$vorderingenSql = (@'
 CREATE TABLE IF NOT EXISTS vorderingen (
   id INTEGER PRIMARY KEY,
   project_id INTEGER NOT NULL REFERENCES projecten (id),
   document_id INTEGER NOT NULL REFERENCES documenten (id),
-  nummer TEXT NOT NULL CHECK (nummer GLOB '[1-9]*' AND nummer NOT GLOB '*[^0-9.]*' AND nummer NOT GLOB '*.*.*'
-    AND nummer NOT GLOB '*.' AND nummer NOT GLOB '*.0*' AND length(nummer) <= 10),
+  nummer TEXT NOT NULL CHECK NUMMERREGEL,
   datum TEXT,
   fase TEXT CHECK (fase IN ('verstuurd', 'goedgekeurd', 'gefactureerd')),
   fase_sinds TEXT,
@@ -1275,7 +1268,7 @@ CREATE TRIGGER IF NOT EXISTS vordering_met_fase BEFORE DELETE ON vorderingen
   WHEN OLD.fase IS NOT NULL BEGIN SELECT RAISE(ABORT, 'vordering_met_fase'); END;
 CREATE TRIGGER IF NOT EXISTS vordering_met_factuur BEFORE DELETE ON vorderingen
   WHEN EXISTS (SELECT 1 FROM facturen WHERE vordering_id = OLD.id) BEGIN SELECT RAISE(ABORT, 'vordering_met_factuur'); END;
-'@
+'@).Replace('NUMMERREGEL', ($nummerRegel -f 'nummer'))
 
 $schema = @'
 CREATE TABLE IF NOT EXISTS instellingen (
@@ -1462,6 +1455,15 @@ function Update-Database {
         "coalesce((SELECT type FROM pragma_table_info('vorderingen') WHERE name = 'nummer'), '');")).Trim()
     $version, $hasFlag, $numberType = $info.Split('|')
     if ([long]$version -ge $layoutVersion -or -not $numberType) { return }
+    if ($numberType -ne 'TEXT') {
+        # A number the new layout refuses would stop the copy: name those Vorderingen first, and change nothing.
+        $refused = (Invoke-Change ("SELECT group_concat(coalesce(p.code, 'Project ' || v.project_id) || ' Vordering ' || v.nummer, ', ') " +
+            "FROM vorderingen v LEFT JOIN projecten p ON p.id = v.project_id WHERE NOT " + ($nummerRegel -f 'CAST(v.nummer AS TEXT)') + ';')).Trim()
+        if ($refused) {
+            Stop-Assistent ("Niet gedaan: de database kan niet naar de nieuwe indeling, want deze Vorderingnummers passen niet (een geheel getal van 1 tot 999999): " +
+                "$refused. Er is niets veranderd.")
+        }
+    }
     $sql = New-Object Text.StringBuilder
     [void]$sql.AppendLine('PRAGMA foreign_keys = OFF;')
     [void]$sql.AppendLine('BEGIN IMMEDIATE;')

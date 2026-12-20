@@ -214,7 +214,7 @@ Test-That 'DB-02 Vordering 7, 7.1 and 7.2 of one Project are stored side by side
 Test-That 'DB-02 each of 7, 7.1 and 7.2 is read back with its own number' ((Get-Lezing $fp7) -match 'vordering TS12-PRO\|7\|' -and (Get-Lezing $fp71) -match 'vordering TS12-PRO\|7\.1\|' -and (Get-Lezing $fp72) -match 'vordering TS12-PRO\|7\.2\|') "$(Get-Lezing $fp7) / $(Get-Lezing $fp71) / $(Get-Lezing $fp72)"
 $r = Save-Lezing $vordering.Replace($fp2, $fp72).Replace('"nummer": 1', '"nummer": "7.1"')
 Test-That 'DB-02 a second Vordering 7.1 of the Project is refused' ($r.code -eq 1 -and $r.out -match 'Vordering met dit nummer' -and (Get-Lezing $fp72) -match '\|7\.2\|') "code=$($r.code) out=$($r.out)"
-$bad = @('"7.01"', '"7."', '"07"', '"7.1.1"', '"7,1"', '"0"', '7.1', '"7.0"', '" 7"', '0', '-7')
+$bad = @('"7.01"', '"7."', '"07"', '"7.1.1"', '"7,1"', '"0"', '7.1', '"7.0"', '" 7"', '0', '-7', '"1234567"', '"7.1000"')
 $taken = @($bad | Where-Object { (Save-Lezing $vordering.Replace($fp2, $fp72).Replace('"nummer": 1', "`"nummer`": $_")).code -ne 1 })
 Test-That 'DB-02 a Vordering number must be a whole number with at most one sub-number, no leading zero, given as text' ($taken.Count -eq 0 -and (Get-Lezing $fp72) -match '\|7\.2\|') "taken: $taken"
 $r = Invoke-Werkmap 'fase' @('-Project', 'TS12-PRO', '-Nummer', '7.1', '-Fase', 'verstuurd')
@@ -254,7 +254,11 @@ Test-That 'EXP-11 the database refuses Fase betaald' ($err -match 'CHECK constra
 # A Factuur that points to the Vordering of fp3 (number 2, no Fase).
 $err = Invoke-RawSql "INSERT INTO facturen (document_id, vordering_id, nummer) SELECT d.id, v.id, 'F-1' FROM documenten d, vorderingen v WHERE d.vingerafdruk = '$fp1' AND v.document_id = (SELECT id FROM documenten WHERE vingerafdruk = '$fp3');"
 $r = Save-Lezing ($herlezing.Replace($fp1, $fp3))
-$bad = @("'7.01'", "'07'", "'7.'", "'7.1.1'", "'7,1'", "'7.0'", "'0'", "''", "'7 '")
+$bad = @("'7.01'", "'07'", "'7.'", "'7.1.1'", "'7,1'", "'7.0'", "'0'", "''", "'7 '", "'1234567'", "'7.1000'", "'1234567.1'")
+# The longest numbers the script takes, 6 digits and 3 digits of sub-number, the database takes too.
+$good = @("'999999'", "'999999.999'", "'7.2'")
+$refused = @($good | Where-Object { (Invoke-RawSql "UPDATE vorderingen SET nummer = $_ WHERE document_id = (SELECT id FROM documenten WHERE vingerafdruk = '$fp72');") })
+Test-That 'DB-02 the database takes every number the script takes' ($refused.Count -eq 0 -and (Get-Lezing $fp72) -match '\|7\.2\|') "refused: $refused"
 $taken = @($bad | Where-Object { (Invoke-RawSql "UPDATE vorderingen SET nummer = $_ WHERE document_id = (SELECT id FROM documenten WHERE vingerafdruk = '$fp72');") -notmatch 'CHECK constraint' })
 Test-That 'DB-02 the database itself refuses a Vordering number in another spelling' ($taken.Count -eq 0 -and (Get-Lezing $fp72) -match '\|7\.2\|') "taken: $taken"
 Test-That 'DB-07 a re-read without its Vordering is refused while a Factuur points to it' (-not $err -and $r.code -eq 1 -and $r.out -match 'Factuur' -and (Get-Lezing $fp3) -match 'vordering TS12-PRO\|2\|') "err=$err code=$($r.code) out=$($r.out)"
@@ -404,12 +408,16 @@ $holder.StandardInput.WriteLine('COMMIT;'); $holder.StandardInput.Close(); $hold
 $jobs | ForEach-Object { $_.WaitForExit() }
 $outs = @(1..2 | ForEach-Object { [IO.File]::ReadAllText((Join-Path $base "samen-$_.out")) }) -join ' / '
 Test-That 'DB-11 two verbs at once on an older database: both work, it is upgraded once, every row stays' (($jobs | Where-Object { $_.ExitCode -ne 0 }).Count -eq 0 -and (Get-AllRows) -ceq $before -and (Invoke-RawOut 'SELECT user_version FROM pragma_user_version;').out -eq '1') $outs
-# An older database whose rows the new layout refuses (Vordering number 0): the upgrade stops and changes nothing.
-$err = New-OldDatabase "INSERT INTO documenten (id, project_id, vingerafdruk) VALUES (9, 1, 'e5e5'); INSERT INTO vorderingen (id, project_id, document_id, nummer) VALUES (9, 1, 9, 0);"
+# An older database whose rows the new layout refuses (Vordering number 0, -3, 1234567): the upgrade stops before it
+# starts, names those Vorderingen in one Dutch line, and changes nothing.
+$err = New-OldDatabase ("INSERT INTO documenten (id, project_id, vingerafdruk) VALUES (9, 1, 'e5e5'), (10, 1, 'f6f6'), (11, 1, 'a7a7'); " +
+    "INSERT INTO vorderingen (id, project_id, document_id, nummer) VALUES (9, 1, 9, 0), (10, 1, 10, -3), (11, 1, 11, 1234567);")
 $before = Get-AllRows
 $r = Invoke-Werkmap 'controle'
 $layout = (Invoke-RawOut "SELECT (SELECT type FROM pragma_table_info('vorderingen') WHERE name = 'nummer') || '|' || (SELECT count(*) FROM pragma_table_info('vorderingsregels') WHERE name = 'meegeteld') || '|' || (SELECT user_version FROM pragma_user_version);").out
+$lines = @($r.out -split "`r?`n" | Where-Object { $_ })
 Test-That 'DB-11 an upgrade that the database refuses stops with a Dutch line and changes nothing' (-not $err -and $r.code -eq 1 -and $r.out -match 'Niet gedaan' -and $layout -eq 'INTEGER|0|0' -and (Get-AllRows) -ceq $before) "err=$err code=$($r.code) out=$($r.out) layout=$layout"
+Test-That 'DB-11 that line names each refused Vordering number with its Project, and no raw database error' ($lines.Count -eq 1 -and $r.out -match "TS25-OUD Vordering 0\b" -and $r.out -match "TS25-OUD Vordering -3\b" -and $r.out -match "TS25-OUD Vordering 1234567\b" -and $r.out -notmatch 'CHECK|constraint' -and $r.out -match 'niets veranderd') $r.out
 
 # INS-06: a sqlite3.exe with another fingerprint never runs
 Reset-Werkmap

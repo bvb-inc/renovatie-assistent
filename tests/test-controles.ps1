@@ -423,9 +423,9 @@ Test-That 'EXP-06 a re-read updates Niet meegeteld on the same line' ($r.code -e
 [void](Save-Lezing $v3)
 
 # ---- LZR-03: a printed total up to 2 cents off the sum of its lines adds up, and the difference is reported; 3 cents
-# or more is "telt niet op" (decision of 20 Dec). Lines 1.500,00 + 1.225,25 = 2.725,25 at 6%: VAT 163,515, so 163,52;
-# incl. 2.888,77. The printed Excl. btw is 2.725,23 (2 cents under); Btw 6% 163,51 (1 cent under); Totaal 2.888,74
-# = 2.725,23 + 163,51, so 3 cents under the lines but equal to the printed totals above it.
+# or more is "telt niet op" (decision of 20 Dec). The allowance never stacks: each total is held against its own lines.
+# Lines 1.500,00 + 1.225,25 = 2.725,25 at 6%: VAT 163,515, so 163,52; incl. 2.888,77. The printed Excl. btw 2.725,23 is
+# 2 cents under; Btw 6% 163,51 1 cent under; Totaal 2.888,75 2 cents under.
 $fpR3 = '77' * 32
 [void](Invoke-Werkmap 'document' @('-Project', 'TS25-DRIE', '-Vingerafdruk', $fpR3))
 function New-Afronding([long]$excl, [long]$btw, [long]$totaal) {
@@ -434,9 +434,10 @@ function New-Afronding([long]$excl, [long]$btw, [long]$totaal) {
         "{ `"pagina`": 1, `"label`": `"Excl. btw`", `"gedrukt_cent`": $excl }, { `"pagina`": 1, `"label`": `"Btw 6%`", `"gedrukt_cent`": $btw }, " +
         "{ `"pagina`": 1, `"label`": `"Totaal`", `"gedrukt_cent`": $totaal } ] }"
 }
+$r = Save-Lezing (New-Afronding 272523 16351 288875)
+Test-That 'LZR-03 totals up to 2 cents off their lines add up, and each difference is reported' ($r.code -eq 0 -and $r.out -match 'telt op' -and $r.out -match "'Excl\. btw': gedrukt 272523, regels 272525, verschil -2\b" -and $r.out -match "'Btw 6%': gedrukt 16351, regels 16352, verschil -1\b" -and $r.out -match "'Totaal': gedrukt 288875, regels 288877, verschil -2\b" -and (Get-Leesstaat $fpR3) -eq 'gelezen') (Show $r)
 $r = Save-Lezing (New-Afronding 272523 16351 288874)
-Test-That 'LZR-03 totals up to 2 cents off their lines add up, and each difference is reported' ($r.code -eq 0 -and $r.out -match 'telt op' -and $r.out -match "'Excl\. btw': gedrukt 272523, regels 272525, verschil -2\b" -and $r.out -match "'Btw 6%': gedrukt 16351, regels 16352, verschil -1\b" -and (Get-Leesstaat $fpR3) -eq 'gelezen') (Show $r)
-Test-That 'LZR-03 a Totaal that equals the printed Excl. btw + Btw adds up, though 3 cents off the lines' ($r.code -eq 0 -and $r.out -notmatch "'Totaal'") (Show $r)
+Test-That 'LZR-03 a Totaal that equals the printed Excl. btw + Btw but is 3 cents off its lines does not add up' ($r.code -eq 1 -and $r.out -match 'telt niet op' -and $r.out -match "'Totaal': gedrukt 288874," -and $r.out -notmatch 'gedrukte totalen') (Show $r)
 $r = Save-Lezing (New-Afronding 272522 16351 288873)
 Test-That 'LZR-03 a total 3 cents off its lines does not add up' ($r.code -eq 1 -and $r.out -match 'telt niet op' -and $r.out -match "'Excl\. btw': gedrukt 272522, regels 272525, verschil -3\b") (Show $r)
 $r = Save-Lezing (New-Afronding 272527 16352 288879)
@@ -444,7 +445,23 @@ Test-That 'LZR-03 2 cents over the lines adds up too; 3 cents over does not' ($r
 $r = Save-Lezing (New-Afronding 272523 16351 288871)
 Test-That 'LZR-03 a Totaal 3 cents off the printed totals above it and further off its lines does not add up' ($r.code -eq 1 -and $r.out -match "'Totaal': gedrukt 288871") (Show $r)
 $r = Save-Lezing (New-Afronding 272523 16351 288872)
-Test-That 'LZR-03 a Totaal 2 cents off the printed totals above it (5 off its lines) adds up, against those totals' ($r.code -eq 0 -and $r.out -match "'Totaal': gedrukt 288872, gedrukte totalen 288874, verschil -2\b") (Show $r)
+Test-That 'LZR-03 a Totaal 2 cents off the printed totals above it but 5 off its lines does not add up' ($r.code -eq 1 -and $r.out -match "'Totaal': gedrukt 288872," -and $r.out -notmatch 'gedrukte totalen') (Show $r)
+# The allowance does not stack over the totals. Lines 100,00 at 21%: Excl. 100,02, Btw 21,02, Totaal 121,06 (each
+# within 2 cents of the one above, 6 cents off the lines); and with 100,00 at 6% too: Excl. 200,02, Btw 6% 6,02,
+# Btw 21% 21,02, Totaal 227,08 (8 cents off the lines 227,00).
+$fpR5 = '99' * 32
+[void](Invoke-Werkmap 'document' @('-Project', 'TS25-DRIE', '-Vingerafdruk', $fpR5))
+$een = "{ `"pagina`": 1, `"nummer`": `"9.1`", `"tekst`": `"Ladder`", `"prijs_cent`": 10000, `"btw_bp`": 2100 }"
+$twee = "{ `"pagina`": 1, `"nummer`": `"9.2`", `"tekst`": `"Emmer`", `"prijs_cent`": 10000, `"btw_bp`": 600 }"
+$r = Save-Lezing "{ `"vingerafdruk`": `"$fpR5`", `"posten`": [ $een ], `"totalen`": [ { `"pagina`": 1, `"label`": `"Excl. btw`", `"gedrukt_cent`": 10002 }, { `"pagina`": 1, `"label`": `"Btw 21%`", `"gedrukt_cent`": 2102 }, { `"pagina`": 1, `"label`": `"Totaal`", `"gedrukt_cent`": 12106 } ] }"
+Test-That 'LZR-03 a Totaal 6 cents off its lines does not add up, though each total is within 2 cents of the one above' ($r.code -eq 1 -and $r.out -match "'Totaal': gedrukt 12106," -and $r.out -notmatch 'gedrukte totalen') (Show $r)
+$r = Save-Lezing "{ `"vingerafdruk`": `"$fpR5`", `"posten`": [ $een, $twee ], `"totalen`": [ { `"pagina`": 1, `"label`": `"Excl. btw`", `"gedrukt_cent`": 20002 }, { `"pagina`": 1, `"label`": `"Btw 6%`", `"gedrukt_cent`": 602 }, { `"pagina`": 1, `"label`": `"Btw 21%`", `"gedrukt_cent`": 2102 }, { `"pagina`": 1, `"label`": `"Totaal`", `"gedrukt_cent`": 22708 } ] }"
+Test-That 'LZR-03 with two rates a Totaal 8 cents off its lines does not add up' ($r.code -eq 1 -and $r.out -match "'Totaal': gedrukt 22708," -and $r.out -notmatch 'gedrukte totalen') (Show $r)
+# Without counted lines every sum is 0: a printed total of 0,02 is a gap, never a rounding difference.
+$r = Save-Lezing "{ `"vingerafdruk`": `"$fpR5`", `"posten`": [], `"totalen`": [ { `"pagina`": 1, `"label`": `"Totaal`", `"gedrukt_cent`": 2 } ] }"
+Test-That 'LZR-03 a total of 2 cents with no lines behind it does not add up' ($r.code -eq 1 -and $r.out -match 'telt niet op' -and $r.out -match 'verschil 2\b') (Show $r)
+$r = Save-Lezing "{ `"vingerafdruk`": `"$fpR5`", `"posten`": [ $een ], `"totalen`": [ { `"pagina`": 1, `"label`": `"Excl. btw`", `"gedrukt_cent`": 10000 }, { `"pagina`": 2, `"label`": `"Totaal`", `"gedrukt_cent`": 1 } ] }"
+Test-That 'LZR-03 a total of 1 cent on a page without lines does not add up' ($r.code -eq 1 -and $r.out -match "pagina 2, 'Totaal'") (Show $r)
 # Five lines of 0,25 at 6%: VAT per line 0,015, so 0,02 each = 0,10; VAT per rate 6% of 1,25 = 0,075, so 0,08. A
 # printed Totaal of 1,34 lies 1 cent from both 1,33 (per rate) and 1,35 (per line): the difference is reported against
 # the VAT per rate, the calculator's rule.
@@ -453,7 +470,7 @@ $fpR4 = '88' * 32
 $kleine = @(1..5 | ForEach-Object { "{ `"pagina`": 1, `"nummer`": `"K$_`", `"tekst`": `"Schroef $_`", `"prijs_cent`": 25, `"btw_bp`": 600 }" }) -join ', '
 $r = Save-Lezing "{ `"vingerafdruk`": `"$fpR4`", `"posten`": [ $kleine ], `"totalen`": [ { `"pagina`": 1, `"label`": `"Totaal`", `"gedrukt_cent`": 134 } ] }"
 Test-That 'LZR-03 between VAT per rate and VAT per line, the difference is reported against the VAT per rate' ($r.code -eq 0 -and $r.out -match "'Totaal': gedrukt 134, regels 133, verschil 1\b") (Show $r)
-[void](Save-Lezing (New-Afronding 272523 16351 288874))
+[void](Save-Lezing (New-Afronding 272523 16351 288875))
 $r = Invoke-Werkmap 'controle' @('-Project', 'TS25-DRIE')
 Test-That 'XLS-05 the check passes a Document whose totals are up to 2 cents off, and names the difference' ($r.code -eq 0 -and $r.out -match 'Geen problemen' -and $r.out -match 'afrondingsverschil' -and $r.out -match 'verschil -2\b') (Show $r)
 

@@ -396,6 +396,8 @@ if ($k.code -ne 0) { "setup koppel failed: $(Show $k)" }
 $t = Get-Totalen
 $v5 = @($t.vorderingen | Where-Object { $_.nummer -eq 5 })[0]
 Test-That 'EXP-06 totalen: a Niet meegeteld Vorderingsregel is in no total of its Vordering' ($v5.excl_cent -eq 10000 -and $v5.btw_cent -eq 600 -and $v5.incl_cent -eq 10600) "$($v5 | ConvertTo-Json -Compress -Depth 5)"
+$kraanClaim = @($v5.regels | Where-Object { $_.nummer -eq '8.1' })[0]
+Test-That 'EXP-06 totalen: a Niet meegeteld Vorderingsregel gets no computed share and no difference' ($kraanClaim.meegeteld -eq $false -and $null -eq $kraanClaim.berekend_cent -and $null -eq $kraanClaim.verschil_cent -and $kraanClaim.bedrag_cent -eq 50000) "$($kraanClaim | ConvertTo-Json -Compress)"
 $d5 = Get-Doc $t $fpV5
 $nm5 = @($d5.niet_meegeteld)
 Test-That 'EXP-06 totalen: the Document lists the Niet meegeteld Vorderingsregel with its reason' ($d5.excl_cent -eq 10000 -and $nm5.Count -eq 1 -and $nm5[0].bedrag_cent -eq 50000 -and $nm5[0].waarom_niet -eq 'niet in het totaal van de Vordering') "$($d5 | ConvertTo-Json -Compress -Depth 5)"
