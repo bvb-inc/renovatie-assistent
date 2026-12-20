@@ -9,7 +9,8 @@ using namespace System.Management.Automation.Language
 # web and mail commands, commands named at run time, methods and types outside the list, writing with >, paths on
 # non-file drives, network paths (GRD-11) and paths with a backtick escape. Read commands take only fixed paths.
 # Two package scripts pass with fixed text only: the Excel/Word reader, and the write script with the project folder
-# as -Werkmap; the write script checks every step itself when it runs (GRD-08). Undo asks.
+# as -Werkmap; the write script checks every step itself when it runs (GRD-08). Undo asks. The store script of the
+# expertise plugin passes only for a reading verb, called alone, with fixed text (GRD-14); its other verbs ask.
 # Claude's own write and edit tools pass only inside the work folder, never through a link or into a file that steers
 # Claude (GRD-09, GRD-10, GRD-04). The web tools and Monitor always ask (GRD-12). Bash: every command asks.
 # Input it cannot read or parse asks (GRD-06); a guard that fails blocks the call (hooks.json). PowerShell 5.1; ASCII.
@@ -125,10 +126,11 @@ function Write-Ask([string]$reason) {
 # Text that reads the same in Windows PowerShell 5.1 and PowerShell 7 (no backtick escape such as `u{5c}), and is
 # no network path (GRD-07, GRD-11).
 # Empty text and a double quote are not clean: Windows PowerShell 5.1 drops an empty argument and splits one at a
-# double quote, so the arguments would shift.
+# double quote, so the arguments would shift. A NUL is not clean either: Windows ends the text there.
 function Test-CleanText($e) {
     $value = [string]$e.Value
-    return -not $e.Extent.Text.Contains('`') -and -not ($value -match $networkPath) -and $value -ne '' -and -not $value.Contains('"')
+    return -not $e.Extent.Text.Contains('`') -and -not ($value -match $networkPath) -and $value -ne '' -and -not $value.Contains('"') -and
+        -not $value.Contains([string][char]0)
 }
 
 # True only for one of our package scripts, written as its full real path.
@@ -151,6 +153,141 @@ function Test-WriteArguments($list) {
     }
     # Character by character: a culture compare treats a soft hyphen as nothing (fifth review).
     return [string]::Equals($list[1].Value, $workRoot, [StringComparison]::OrdinalIgnoreCase)
+}
+
+# GRD-14 (20 Dec): the store script of the expertise plugin. Its reading verbs, each with the only parameters it takes
+# besides -Werkmap, go on without a question; they only read the database (the first call may upgrade its layout
+# without data loss, DB-11). Every other verb asks: they store, change or delete. start asks too: it makes the folder
+# _te_verwijderen, writes a list file in .claude\onderhoud and deletes older list files.
+$storeReads = @{
+    'zoek' = @('soort', 'naam'); 'zoeklijst' = @('soort', 'bestand'); 'waarden' = @('project'); 'totalen' = @('project')
+    'controle' = @('project'); 'fouten' = @('project'); 'vragen' = @('project')
+    'reken' = @('bedrag', 'aandeel', 'aantal', 'project'); 'tel' = @('bestand'); 'nooitaangerekend' = @('vingerafdruk', 'datum')
+    'lezing' = @('vingerafdruk'); 'projectgegevens' = @('code'); 'projectcode' = @('adres'); 'gelijkend' = @('project')
+}
+# PowerShell reads a hyphen, an en dash, an em dash or a horizontal bar in front of a word as a parameter name.
+$dashStart = '^[-' + [char]0x2013 + [char]0x2014 + [char]0x2015 + ']'
+
+# True when a part of the full path $path is a link, or the path does not exist.
+function Test-LinkOnPath([string]$path) {
+    $walk = $path.Substring(0, 2)
+    foreach ($part in $path.Substring(3).Split('\')) {
+        $walk = $walk + '\' + $part
+        if (Test-Link $walk) { return $true }
+    }
+    return $false
+}
+
+# What Windows itself says about a file or folder, without opening its content: the final path (after junctions,
+# links and subst drives) and the number of names (hard links) of a file. Loaded only for a call of the store script.
+$fileFacts = @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+public static class GuardFileFacts {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint mode, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path, uint length, uint flags);
+    [StructLayout(LayoutKind.Sequential)]
+    struct Info { public uint Attributes, C1, C2, A1, A2, W1, W2, Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow; }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle handle, out Info info);
+    // No read or write rights, every share mode, folders too (backup semantics), and a link itself is followed.
+    static SafeFileHandle Open(string path) {
+        SafeFileHandle h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        if (h.IsInvalid) { throw new Win32Exception(); }
+        return h;
+    }
+    public static string FinalPath(string path) {
+        using (SafeFileHandle h = Open(path)) {
+            StringBuilder b = new StringBuilder(2048);
+            uint n = GetFinalPathNameByHandleW(h, b, 2048, 0);
+            if (n == 0 || n >= 2048) { throw new Win32Exception(); }
+            return b.ToString();
+        }
+    }
+    public static uint Links(string path) {
+        using (SafeFileHandle h = Open(path)) {
+            Info i;
+            if (!GetFileInformationByHandle(h, out i)) { throw new Win32Exception(); }
+            return i.Links;
+        }
+    }
+}
+'@
+
+# The store script of the expertise plugin installed for this work folder, or $null. Claude Code lists each install
+# with its folder in plugins\installed_plugins.json of its config folder; install.ps1, start.ps1 and
+# reservebewaking.ps1 read it too. The listed folder counts when it is a full local path whose final folder is the work
+# folder's (another case, a trailing \ or a junction to it count; no probe file is written, as start.ps1 does).
+# The script needs a full path with no link on the way, one name only (no hard link), and a final path outside the
+# work folder (there Claude could change it without a question).
+function Get-StoreScript {
+    if (-not $workRoot) { return $null }
+    $config = $env:CLAUDE_CONFIG_DIR
+    if (-not $config) { $config = Join-Path $env:USERPROFILE '.claude' }
+    $list = Join-Path $config 'plugins\installed_plugins.json'
+    if (-not [IO.File]::Exists($list)) { return $null }
+    $installed = [IO.File]::ReadAllText($list) | ConvertFrom-Json
+    if (-not ('GuardFileFacts' -as [type])) { Add-Type -TypeDefinition $fileFacts }
+    $work = [GuardFileFacts]::FinalPath($workRoot)
+    foreach ($p in @($installed.plugins.PSObject.Properties | Where-Object { $_.Name -ceq 'assistent-expertise@renovatie-assistent' } | ForEach-Object { @($_.Value) })) {
+        if (-not ($p.projectPath -is [string] -and $p.installPath -is [string])) { continue }
+        try {
+            $listed = [IO.Path]::GetFullPath($p.projectPath).TrimEnd('\')
+            if (-not (Test-FullPath $listed) -or -not [string]::Equals([GuardFileFacts]::FinalPath($listed), $work, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        } catch { continue }
+        $script = $p.installPath + '\scripts\assistent.ps1'
+        if (-not (Test-FullPath $script) -or (Test-LinkOnPath $script)) { continue }
+        if ([GuardFileFacts]::FinalPath($script).StartsWith($work + '\', [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ([GuardFileFacts]::Links($script) -ne 1) { continue }
+        return $script
+    }
+    return $null
+}
+
+# The path of a powershell -File call is the installed store script, written as its full real path.
+function Test-StoreScript($e) {
+    if (-not ($e -is [StringConstantExpressionAst]) -or -not (Test-CleanText $e) -or -not (Test-FullPath $e.Value)) { return $false }
+    $script = Get-StoreScript
+    return $script -and [string]::Equals($e.Value, $script, [StringComparison]::OrdinalIgnoreCase)
+}
+
+# The call is the only command of the input, with no redirection, and its arguments are one reading verb, then only
+# that verb's parameters, each once, each with fixed text: -Werkmap equal to the project folder, -Bestand a file in it.
+function Test-StoreRead($c, $list) {
+    $pipe = $c.Parent
+    if (-not ($pipe -is [PipelineAst]) -or $pipe.PipelineElements.Count -ne 1 -or $c.Redirections.Count -ne 0) { return $false }
+    $named = $pipe.Parent
+    if (-not ($named -is [NamedBlockAst]) -or $named.Statements.Count -ne 1 -or $named.Traps) { return $false }
+    $top = $named.Parent
+    if ($top.Parent -or $top.ParamBlock -or $top.BeginBlock -or $top.ProcessBlock -or $top.DynamicParamBlock -or
+        @($top.UsingStatements).Count -ne 0) { return $false }
+    if ($c.Extent.Text.Contains('--%') -or $list.Count -lt 1) { return $false }
+    $verb = $list[0]
+    if (-not ($verb -is [StringConstantExpressionAst]) -or @($storeReads.Keys) -cnotcontains $verb.Value) { return $false }
+    $allowed = @('werkmap') + $storeReads[$verb.Value]
+    $seen = @{}
+    for ($i = 1; $i -lt $list.Count; $i += 2) {
+        $p = $list[$i]
+        if (-not ($p -is [CommandParameterAst]) -or $p.Argument -or ($i + 1) -ge $list.Count) { return $false }
+        $name = $p.ParameterName.ToLowerInvariant()
+        if ($p.Extent.Text -cne ('-' + $p.ParameterName) -or $allowed -cnotcontains $name -or $seen.ContainsKey($name)) { return $false }
+        $seen[$name] = $true
+        # Fixed text, or a plain number written in digits (it reaches the script as written). A value that starts with
+        # a dash would reach the script as a parameter name; one that ends in \ would eat the closing quote that
+        # Windows PowerShell 5.1 puts around it (the arguments would shift).
+        $v = $list[$i + 1]
+        $number = $v -is [ConstantExpressionAst] -and $v.Extent.Text -cmatch '^[0-9]{1,15}(\.[0-9]{1,3})?\z'
+        if (-not ($v -is [StringConstantExpressionAst] -or $number) -or -not (Test-CleanText $v) -or
+            ([string]$v.Value) -match $dashStart -or ([string]$v.Value).EndsWith('\')) { return $false }
+        if ($name -eq 'werkmap' -and -not [string]::Equals($v.Value, $workRoot, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        if ($name -eq 'bestand' -and -not (Test-WorkPath $v.Value)) { return $false }
+    }
+    return $seen.ContainsKey('werkmap')
 }
 
 # 'System.Collections.Generic.List[string]' -> 'collections.generic.list', 'string'
@@ -236,7 +373,8 @@ function Get-CommandRisk($c) {
     if (-not $name) { return $askOther }
     $elements = @($c.CommandElements | Select-Object -Skip 1)
     if ($shells -contains $name) {
-        # Only "powershell [-NoProfile] [-ExecutionPolicy x] -File <our reader or write script> <fixed text>" passes.
+        # Only "powershell [-NoProfile] [-ExecutionPolicy x] -File <script> <fixed text>" passes, for our reader, our
+        # write script, and a reading call of the installed store script (GRD-14).
         $i = 0
         while ($i -lt $elements.Count) {
             $text = $elements[$i].Extent.Text
@@ -252,6 +390,7 @@ function Get-CommandRisk($c) {
                 $rest = @($elements | Select-Object -Skip ($i + 2))
                 if ((Test-PackageScript $elements[$i + 1] 'lees.ps1') -and (Test-FixedArguments $rest)) { return $null }
                 if ((Test-PackageScript $elements[$i + 1] 'schrijf.ps1') -and (Test-WriteArguments $rest)) { return $null }
+                if ((Test-StoreRead $c $rest) -and (Test-StoreScript $elements[$i + 1])) { return $null }
             }
             break
         }

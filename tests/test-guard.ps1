@@ -1,8 +1,19 @@
-# Tests guard.ps1 (TRY-02, GRD-03, GRD-05, GRD-06, GRD-07): feeds tool calls as JSON, checks the decision.
+# Tests guard.ps1 (TRY-02, GRD-03, GRD-05, GRD-06, GRD-07, GRD-14): feeds tool calls as JSON, checks the decision.
 # 'none' = no output: the call goes on to the normal permission check. 'ask' = the user gets a prompt.
 param([string]$Hook = (Join-Path $PSScriptRoot '..\plugins\assistent-basis\hooks\guard.ps1'), [string]$Only = '')
 $root = (Resolve-Path (Join-Path (Split-Path -Parent $Hook) '..')).Path
+# Every folder, link, drive letter and setting the test makes; the finally block at the end removes or restores them.
 $werk = Join-Path ([IO.Path]::GetTempPath()) ('guard-test-' + [guid]::NewGuid().ToString('N'))
+$buiten = Join-Path ([IO.Path]::GetTempPath()) ('guard-hoofdmap-' + [guid]::NewGuid().ToString('N'))
+$xConfig = Join-Path ([IO.Path]::GetTempPath()) ('guard-config-' + [guid]::NewGuid().ToString('N'))
+$koppeling = Join-Path $werk 'koppeling'
+$werkLink = $werk + '-link'
+$xLink = $xConfig + '-link'
+$keepConfig = $env:CLAUDE_CONFIG_DIR
+# A free drive letter for a subst drive (a second name for a folder that is no link); none free: those cases are left out.
+$substDrive = @('R', 'S', 'T', 'U', 'V', 'W') | Where-Object { -not (Test-Path -LiteralPath "${_}:\") } | Select-Object -First 1
+$fail = 0
+try {
 New-Item -ItemType Directory -Path (Join-Path $werk '.claude') -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $werk 'sub') -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $werk 'stage\.claude') -Force | Out-Null
@@ -10,12 +21,9 @@ New-Item -ItemType Directory -Path (Join-Path $werk '_te_verwijderen') -Force | 
 Set-Content -LiteralPath (Join-Path $werk 'a.pdf') -Value 'kopie'
 Set-Content -LiteralPath (Join-Path $werk 'CLAUDE.md') -Value '# Afspraken'
 # A folder outside the work folder plays the Hoofdmap.
-$buiten = Join-Path ([IO.Path]::GetTempPath()) ('guard-hoofdmap-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $buiten -Force | Out-Null
 Set-Content -LiteralPath (Join-Path $buiten 'offerte.pdf') -Value 'origineel'
 # Junctions: one inside the work folder to the Hoofdmap, one that is a second name for the work folder.
-$koppeling = Join-Path $werk 'koppeling'
-$werkLink = $werk + '-link'
 New-Item -ItemType Junction -Path $koppeling -Value $buiten | Out-Null
 New-Item -ItemType Junction -Path $werkLink -Value $werk | Out-Null
 $env:CLAUDE_PROJECT_DIR = $werk
@@ -23,7 +31,161 @@ $env:CLAUDE_PROJECT_DIR = $werk
 $env:GUARD_TEST_EMPTY = $null
 $env:GUARD_TEST_SHARE = '\\server'
 $m = 'mcp__claude_ai_Microsoft_365__'
-$cases = @(
+# GRD-14: a throw-away Claude config folder lists the expertise plugin for the work folder, the way Claude Code lists a
+# project install in plugins\installed_plugins.json; the real user setup is never read.
+$xInstall = Join-Path $xConfig 'plugins\cache\renovatie-assistent\assistent-expertise\0.1.0'
+New-Item -ItemType Directory -Path (Join-Path $xInstall 'scripts') -Force | Out-Null
+$xScript = Join-Path $xInstall 'scripts\assistent.ps1'
+Set-Content -LiteralPath $xScript -Value '# stand-in for the installed store script'
+function Write-InstalledList([string]$config, [string]$installPath, [string]$projectPath) {
+    New-Item -ItemType Directory -Path (Join-Path $config 'plugins') -Force | Out-Null
+    $list = @{ version = 2; plugins = @{ 'assistent-expertise@renovatie-assistent' = @(@{ scope = 'project'; installPath = $installPath; projectPath = $projectPath }) } }
+    [IO.File]::WriteAllText((Join-Path $config 'plugins\installed_plugins.json'), ($list | ConvertTo-Json -Depth 6))
+}
+Write-InstalledList $xConfig $xInstall $werk
+$env:CLAUDE_CONFIG_DIR = $xConfig
+# A second name for the install folder (a junction), and config folders that list it in other ways.
+New-Item -ItemType Junction -Path $xLink -Value $xInstall | Out-Null
+# The same work folder written in other forms in the list: a trailing \, other case, a junction to it.
+$cfgSlash = Join-Path $xConfig 'cfg-slash'; Write-InstalledList $cfgSlash $xInstall ($werk + '\')
+$cfgCase = Join-Path $xConfig 'cfg-case'; Write-InstalledList $cfgCase $xInstall $werk.ToUpperInvariant()
+$cfgWerkLink = Join-Path $xConfig 'cfg-werk-link'; Write-InstalledList $cfgWerkLink $xInstall $werkLink
+# A script with a second name (a hard link) in the work folder: Claude could change it there without a question.
+$xHard = Join-Path $xConfig 'hard\assistent-expertise\0.1.0'
+New-Item -ItemType Directory -Path (Join-Path $xHard 'scripts') -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $xHard 'scripts\assistent.ps1') -Value '# stand-in'
+New-Item -ItemType HardLink -Path (Join-Path $werk 'sub\tweede-naam.ps1') -Value (Join-Path $xHard 'scripts\assistent.ps1') | Out-Null
+$cfgHard = Join-Path $xConfig 'cfg-hard'; Write-InstalledList $cfgHard $xHard $werk
+# An install listed on a subst drive whose folder lies inside the work folder (no link on the way).
+$substCases = @()
+if ($substDrive) {
+    New-Item -ItemType Directory -Path (Join-Path $werk 'sub\inst\scripts') -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $werk 'sub\inst\scripts\assistent.ps1') -Value '# a script Claude could change'
+    & subst.exe "${substDrive}:" (Join-Path $werk 'sub')
+    $cfgSubst = Join-Path $xConfig 'cfg-subst'; Write-InstalledList $cfgSubst "${substDrive}:\inst" $werk
+    $substCases = @(@{ n='expertise: install on a subst drive into the work folder'; t='PowerShell'
+        i=@{ command="powershell -NoProfile -File '${substDrive}:\inst\scripts\assistent.ps1' vragen -Werkmap '$werk'" }; cfg=$cfgSubst; want='ask' })
+}
+$cfgLink = Join-Path $xConfig 'cfg-link'; Write-InstalledList $cfgLink $xLink $werk
+$cfgInWork = Join-Path $xConfig 'cfg-in-werk'; Write-InstalledList $cfgInWork (Join-Path $werk 'sub') $werk
+New-Item -ItemType Directory -Path (Join-Path $werk 'sub\scripts') -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $werk 'sub\scripts\assistent.ps1') -Value '# a script Claude could change'
+$cfgNone = Join-Path $xConfig 'cfg-none'; New-Item -ItemType Directory -Path $cfgNone -Force | Out-Null
+$x = "powershell -NoProfile -ExecutionPolicy Bypass -File `"$xScript`""
+$w = "-Werkmap '$werk'"
+$fp = 'a' * 64
+# Every verb that stores, changes or deletes asks.
+$otherVerbs = @('aanmaken', 'klant', 'firma', 'categorie', 'alias', 'project', 'coordinatiefee',
+    'document', 'opslaan', 'fase', 'correctie', 'koppel', 'vervangen', 'fout', 'afhandeling', 'beantwoord',
+    'verschillend', 'excel', 'start', 'leegmaken', 'herstel')
+$nul = [string][char]0
+$cases = $substCases + @(
+    # Review 1 of TASK-27: lezing, projectgegevens, projectcode and gelijkend only read too
+    @{ n='expertise: lezing passes';          t='PowerShell'; i=@{ command="$x lezing -Vingerafdruk $fp $w" }; want='none' }
+    @{ n='expertise: projectgegevens passes'; t='PowerShell'; i=@{ command="$x projectgegevens -Code 'PROEF12-TES' $w" }; want='none' }
+    @{ n='expertise: projectcode passes';     t='PowerShell'; i=@{ command="$x projectcode -Adres 'Teststad' $w" }; want='none' }
+    @{ n='expertise: gelijkend passes';       t='PowerShell'; i=@{ command="$x gelijkend -Project 'PROEF12-TES' $w" }; want='none' }
+    @{ n='expertise: lezing, then a command'; t='PowerShell'; i=@{ command="$x lezing -Vingerafdruk $fp $w; Get-Date" }; want='ask' }
+    @{ n='expertise: projectgegevens redirected'; t='PowerShell'; i=@{ command="$x projectgegevens -Code 'PROEF12-TES' $w > '$werk\uit.txt'" }; want='ask' }
+    @{ n='expertise: projectcode with -Naam'; t='PowerShell'; i=@{ command="$x projectcode -Adres 'Teststad' -Naam x $w" }; want='ask' }
+    @{ n='expertise: gelijkend piped on';     t='PowerShell'; i=@{ command="$x gelijkend -Project 'PROEF12-TES' $w | Out-String" }; want='ask' }
+    # Review 1: the list may write the work folder in another form; the guard compares the final folders
+    @{ n='expertise: listed with a trailing \ passes'; t='PowerShell'; i=@{ command="$x vragen $w" }; cfg=$cfgSlash; want='none' }
+    @{ n='expertise: listed in other case passes'; t='PowerShell'; i=@{ command="$x vragen $w" }; cfg=$cfgCase; want='none' }
+    @{ n='expertise: listed through a junction passes'; t='PowerShell'; i=@{ command="$x vragen $w" }; cfg=$cfgWerkLink; want='none' }
+    @{ n='expertise: a script with a hard link'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xHard\scripts\assistent.ps1' vragen $w" }; cfg=$cfgHard; want='ask' }
+    # Review 1: a NUL in a value asks, for each package script
+    @{ n='nul: reader';     t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\lees.ps1`" 'C:\x\a${nul}b.xlsx'" }; want='ask' }
+    @{ n='nul: write script'; t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\schrijf.ps1`" -Werkmap '$werk' map '$werk\x${nul}y'" }; want='ask' }
+    @{ n='nul: store script'; t='PowerShell'; i=@{ command="$x zoek -Soort klant -Naam 'a${nul}b' $w" }; want='ask' }
+    # GRD-14 (20 Dec): a reading verb of the installed store script, called alone, goes on without a question
+    @{ n='expertise: zoek passes';          t='PowerShell'; i=@{ command="$x zoek -Soort klant -Naam 'Peeters' $w" }; want='none' }
+    @{ n='expertise: zoeklijst passes';     t='PowerShell'; i=@{ command="$x zoeklijst $w -Soort project -Bestand '$werk\namen.txt'" }; want='none' }
+    @{ n='expertise: waarden passes';       t='PowerShell'; i=@{ command="$x waarden -Project 'PROEF12-TES' $w" }; want='none' }
+    @{ n='expertise: totalen passes';       t='PowerShell'; i=@{ command="$x totalen -Project 'PROEF12-TES' $w" }; want='none' }
+    @{ n='expertise: controle passes';      t='PowerShell'; i=@{ command="$x controle $w" }; want='none' }
+    @{ n='expertise: controle -Project passes'; t='PowerShell'; i=@{ command="$x controle -Project 'PROEF12-TES' $w" }; want='none' }
+    @{ n='expertise: fouten passes';        t='PowerShell'; i=@{ command="$x fouten -Project 'PROEF12-TES' $w" }; want='none' }
+    @{ n='expertise: vragen passes';        t='PowerShell'; i=@{ command="$x vragen $w" }; want='none' }
+    @{ n='expertise: reken passes';         t='PowerShell'; i=@{ command="$x reken -Bedrag '125000;4300' -Aandeel 2000 $w" }; want='none' }
+    @{ n='expertise: reken -Aantal passes'; t='PowerShell'; i=@{ command="$x reken -Bedrag 4300 -Aantal 0.28 $w" }; want='none' }
+    @{ n='expertise: tel passes';           t='PowerShell'; i=@{ command="$x tel -Bestand '$werk\sub\lijst.txt' $w" }; want='none' }
+    @{ n='expertise: nooitaangerekend passes'; t='PowerShell'; i=@{ command="$x nooitaangerekend -Vingerafdruk $fp -Datum 2025-03-01 $w" }; want='none' }
+    @{ n='expertise: work folder in other case passes'; t='PowerShell'; i=@{ command="$x vragen -Werkmap '$($werk.ToUpperInvariant())'" }; want='none' }
+    @{ n='expertise: bare powershell -File passes'; t='PowerShell'; i=@{ command="powershell -File '$xScript' vragen $w" }; want='none' }
+    # GRD-14: chaining, redirection, a second command, code in an argument, or another way to start it asks
+    @{ n='expertise: then a second command'; t='PowerShell'; i=@{ command="$x vragen $w; Get-ChildItem C:\x" }; want='ask' }
+    @{ n='expertise: after a first command'; t='PowerShell'; i=@{ command="Write-Output a; $x vragen $w" }; want='ask' }
+    @{ n='expertise: twice';                 t='PowerShell'; i=@{ command="$x vragen $w; $x vragen $w" }; want='ask' }
+    @{ n='expertise: on a new line';         t='PowerShell'; i=@{ command="$x vragen $w`nGet-Date" }; want='ask' }
+    @{ n='expertise: chained with &&';       t='PowerShell'; i=@{ command="$x vragen $w && Get-Date" }; want='ask' }
+    @{ n='expertise: chained with ||';       t='PowerShell'; i=@{ command="$x vragen $w || Get-Date" }; want='ask' }
+    @{ n='expertise: piped on';              t='PowerShell'; i=@{ command="$x vragen $w | Select-Object -First 1" }; want='ask' }
+    @{ n='expertise: piped in';              t='PowerShell'; i=@{ command="Get-Date | $x vragen $w" }; want='ask' }
+    @{ n='expertise: redirected to a file';  t='PowerShell'; i=@{ command="$x vragen $w > '$werk\uit.txt'" }; want='ask' }
+    @{ n='expertise: errors redirected';     t='PowerShell'; i=@{ command="$x vragen $w 2>`$null" }; want='ask' }
+    @{ n='expertise: in a script block';     t='PowerShell'; i=@{ command="& { $x vragen $w }" }; want='ask' }
+    @{ n='expertise: in a subexpression';    t='PowerShell'; i=@{ command="`$($x vragen $w)" }; want='ask' }
+    @{ n='expertise: in a loop';             t='PowerShell'; i=@{ command="foreach (`$i in 1..2) { $x vragen $w }" }; want='ask' }
+    @{ n='expertise: environment prefix';    t='PowerShell'; i=@{ command="`$env:ASSISTENT_SQLITE3 = 'C:\x\ander.exe'; $x vragen $w" }; want='ask' }
+    @{ n='expertise: a subexpression value'; t='PowerShell'; i=@{ command="$x zoek -Soort klant -Naam `$(Get-Content C:\x\a.txt) $w" }; want='ask' }
+    @{ n='expertise: a subexpression in text'; t='PowerShell'; i=@{ command="$x zoek -Soort klant -Naam `"a`$(Get-Date)`" $w" }; want='ask' }
+    @{ n='expertise: a script block value';  t='PowerShell'; i=@{ command="$x zoek -Soort klant -Naam { Get-Date } $w" }; want='ask' }
+    @{ n='expertise: a variable value';      t='PowerShell'; i=@{ command="$x zoek -Soort klant -Naam `$n $w" }; want='ask' }
+    @{ n='expertise: a list value';          t='PowerShell'; i=@{ command="$x zoek -Soort klant -Naam a,b $w" }; want='ask' }
+    @{ n='expertise: encoded command';       t='PowerShell'; i=@{ command="powershell -NoProfile -EncodedCommand ZQBjAGgAbwA= -File `"$xScript`" vragen $w" }; want='ask' }
+    @{ n='expertise: through -Command';      t='PowerShell'; i=@{ command="powershell -NoProfile -Command `"& '$xScript' vragen $w`"" }; want='ask' }
+    @{ n='expertise: call operator';         t='PowerShell'; i=@{ command="& '$xScript' vragen $w" }; want='ask' }
+    @{ n='expertise: script by path';        t='PowerShell'; i=@{ command="'$xScript' | Out-Null; . '$xScript' vragen $w" }; want='ask' }
+    @{ n='expertise: stop-parsing token';    t='PowerShell'; i=@{ command="$x vragen --% $w" }; want='ask' }
+    # GRD-14: only the verb's own parameters, each once and written out, fixed text, -Werkmap the project folder
+    @{ n='expertise: another work folder';   t='PowerShell'; i=@{ command="$x vragen -Werkmap '$buiten'" }; want='ask' }
+    @{ n='expertise: no -Werkmap';           t='PowerShell'; i=@{ command="$x vragen" }; want='ask' }
+    @{ n='expertise: -Werkmap twice';        t='PowerShell'; i=@{ command="$x vragen $w -Werkmap '$buiten'" }; want='ask' }
+    @{ n='expertise: -Werkmap with a colon'; t='PowerShell'; i=@{ command="$x vragen -Werkmap:'$werk'" }; want='ask' }
+    @{ n='expertise: -Werkmap shortened';    t='PowerShell'; i=@{ command="$x vragen -Werk '$werk'" }; want='ask' }
+    @{ n='expertise: no work folder known';  t='PowerShell'; i=@{ command="$x vragen $w" }; env=''; want='ask' }
+    @{ n='expertise: a parameter of another verb'; t='PowerShell'; i=@{ command="$x zoek -Soort klant -Naam a -Project x $w" }; want='ask' }
+    @{ n='expertise: a parameter twice';     t='PowerShell'; i=@{ command="$x zoek -Soort klant -Naam a -Naam b $w" }; want='ask' }
+    @{ n='expertise: a switch';              t='PowerShell'; i=@{ command="$x vragen $w -TeltNietOp" }; want='ask' }
+    @{ n='expertise: a parameter with no value'; t='PowerShell'; i=@{ command="$x vragen $w -Project" }; want='ask' }
+    @{ n='expertise: a loose extra word';    t='PowerShell'; i=@{ command="$x vragen $w opslaan" }; want='ask' }
+    @{ n='expertise: verb as -Verb';         t='PowerShell'; i=@{ command="$x -Verb vragen $w" }; want='ask' }
+    @{ n='expertise: verb in capitals';      t='PowerShell'; i=@{ command="$x VRAGEN $w" }; want='ask' }
+    @{ n='expertise: a value that is a parameter name'; t='PowerShell'; i=@{ command="$x zoek -Soort klant -Naam '-Werkmap' '$buiten' $w" }; want='ask' }
+    @{ n='expertise: a value with an en dash'; t='PowerShell'; i=@{ command=("$x zoek -Soort klant -Naam '" + [char]0x2013 + "Werkmap' $w") }; want='ask' }
+    @{ n='expertise: an en dash parameter';  t='PowerShell'; i=@{ command=("$x vragen " + [char]0x2013 + "Werkmap '$werk'") }; want='ask' }
+    @{ n='expertise: a value ending in \';   t='PowerShell'; i=@{ command="$x zoek -Soort klant -Naam 'a b\' $w" }; want='ask' }
+    @{ n='expertise: a double quote';        t='PowerShell'; i=@{ command="$x zoek -Soort klant -Naam 'a`" `"b' $w" }; want='ask' }
+    @{ n='expertise: an empty value';        t='PowerShell'; i=@{ command="$x zoek -Soort klant -Naam '' $w" }; want='ask' }
+    @{ n='expertise: a backtick';            t='PowerShell'; i=@{ command="$x zoek -Soort klant -Naam `"a``u{2e}b`" $w" }; want='ask' }
+    @{ n='expertise: a network path value';  t='PowerShell'; i=@{ command="$x zoek -Soort klant -Naam '\\evil\s' $w" }; want='ask' }
+    @{ n='expertise: -Bestand outside the work folder'; t='PowerShell'; i=@{ command="$x tel -Bestand '$buiten\lijst.txt' $w" }; want='ask' }
+    @{ n='expertise: -Bestand in .claude';   t='PowerShell'; i=@{ command="$x zoeklijst -Soort klant -Bestand '$werk\.claude\namen.txt' $w" }; want='ask' }
+    @{ n='expertise: -Bestand through a link'; t='PowerShell'; i=@{ command="$x tel -Bestand '$koppeling\lijst.txt' $w" }; want='ask' }
+    @{ n='expertise: -Bestand relative';     t='PowerShell'; i=@{ command="$x tel -Bestand 'lijst.txt' $w" }; want='ask' }
+    # GRD-14: only the installed script, by its real full path; a look-alike asks
+    @{ n='expertise: relative script path';  t='PowerShell'; i=@{ command="powershell -NoProfile -File '..\scripts\assistent.ps1' vragen $w" }; want='ask' }
+    @{ n='expertise: a dot-dot path';        t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xInstall\scripts\..\scripts\assistent.ps1' vragen $w" }; want='ask' }
+    @{ n='expertise: a copy in the work folder'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$werk\sub\scripts\assistent.ps1' vragen $w" }; want='ask' }
+    @{ n='expertise: same name in the basis plugin'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$root\scripts\assistent.ps1' vragen $w" }; want='ask' }
+    @{ n='expertise: through a junction';    t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xLink\scripts\assistent.ps1' vragen $w" }; want='ask' }
+    @{ n='expertise: forward slashes';       t='PowerShell'; i=@{ command="powershell -NoProfile -File '$($xScript.Replace('\', '/'))' vragen $w" }; want='ask' }
+    @{ n='expertise: a trailing dot';        t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xScript.' vragen $w" }; want='ask' }
+    @{ n='expertise: a soft hyphen';         t='PowerShell'; i=@{ command=("powershell -NoProfile -File '" + $xScript.Insert($xScript.Length - 6, [string][char]0x00AD) + "' vragen $w") }; want='ask' }
+    @{ n='expertise: install listed through a junction'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xLink\scripts\assistent.ps1' vragen $w" }; cfg=$cfgLink; want='ask' }
+    @{ n='expertise: install listed in the work folder'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$werk\sub\scripts\assistent.ps1' vragen $w" }; cfg=$cfgInWork; want='ask' }
+    @{ n='expertise: not installed';         t='PowerShell'; i=@{ command="$x vragen $w" }; cfg=$cfgNone; want='ask' }
+    @{ n='expertise: installed for another work folder'; t='PowerShell'; i=@{ command="$x vragen -Werkmap '$buiten'" }; env=$buiten; want='ask' }
+    @{ n='expertise: undo still asks';       t='PowerShell'; i=@{ command="powershell -NoProfile -ExecutionPolicy Bypass -File `"$root\scripts\undo.ps1`"" }; want='ask' }
+)
+# GRD-14: every verb that stores, changes or deletes asks, called alone in the same form as a reading verb.
+$cases += @($otherVerbs | ForEach-Object { @{ n="expertise: $_ asks"; t='PowerShell'; i=@{ command="$x $_ $w" }; want='ask' } })
+$cases += @(
+    @{ n='expertise: opslaan with a file asks'; t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\lezing.json' $w" }; want='ask' }
+    @{ n='expertise: correctie asks';        t='PowerShell'; i=@{ command="$x correctie -Tabel posten -Rij 3 -Veld prijs_cent -Waarde 100 -Reden 'x' $w" }; want='ask' }
+    @{ n='expertise: excel asks';            t='PowerShell'; i=@{ command="$x excel -Project 'PROEF12-TES' $w" }; want='ask' }
+    @{ n='expertise: leegmaken asks';        t='PowerShell'; i=@{ command="$x leegmaken -Bestand '$werk\.claude\onderhoud\leegmaken-2026-12-20.json' $w" }; want='ask' }
     # GRD-05: reading, searching or downloading mail asks (19 Dec, Q12); other Microsoft 365 reads pass
     @{ n='search mail';        t="${m}outlook_email_search"; i=@{ query='vordering' }; want='ask' }
     @{ n='save attachment';    t="${m}read_resource"; i=@{ uri='mail:///messages/x/attachments/y?as=file' }; want='ask' }
@@ -454,13 +616,15 @@ $cases = @(
     @{ n='tool name is a list'; t='RAW'; i='{"tool_name":["Read"]}'; want='ask' }
     @{ n='command not text';   t='RAW'; i='{"tool_name":"Bash","tool_input":{"command":["rm","a"]}}'; want='ask' }
 )
-$fail = 0
 $cases = @($cases | Where-Object { -not $Only -or $_.n -like "*$Only*" })
 foreach ($c in $cases) {
     $env:CLAUDE_PROJECT_DIR = if ($c.ContainsKey('env')) { $c.env } else { $werk }
+    $env:CLAUDE_CONFIG_DIR = if ($c.ContainsKey('cfg')) { $c.cfg } else { $xConfig }
     if ($c.t -eq 'RAW') { $json = $c.i } else {
         $cwd = if ($c.cwd) { $c.cwd } else { $werk }
         $json = @{ tool_name=$c.t; tool_input=$c.i; hook_event_name='PreToolUse'; cwd=$cwd } | ConvertTo-Json -Compress
+        # The pipe below sends ASCII only: a letter like an en dash or a soft hyphen travels as a JSON \u escape.
+        $json = [regex]::Replace($json, '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
     }
     $out = $json | powershell -NoProfile -ExecutionPolicy Bypass -File $Hook
     $got = 'none'
@@ -503,9 +667,15 @@ foreach ($c in $bytesCases) {
     $reason = Get-HookReason $c.json
     if ($reason -notlike $c.want) { $fail++; "FAIL  $($c.n): $reason" } else { "ok    $($c.n)" }
 }
-# Remove the junctions as links first: a recursive delete in Windows PowerShell 5.1 could follow them.
-[IO.Directory]::Delete($koppeling); [IO.Directory]::Delete($werkLink)
-Remove-Item -LiteralPath $werk, $buiten -Recurse -Force
 $total = $cases.Count + $bytesCases.Count + $routed.Count + 1
 "$($total - $fail)/$total passed"
+} catch {
+    $fail++; "FAIL  test setup or run: $($_.Exception.Message)"
+} finally {
+    # The subst drive and the junctions go first, as links: a recursive delete in Windows PowerShell 5.1 could follow them.
+    if ($substDrive -and (Test-Path -LiteralPath "${substDrive}:\")) { & subst.exe "${substDrive}:" /D }
+    foreach ($link in @($koppeling, $werkLink, $xLink)) { if ([IO.Directory]::Exists($link)) { [IO.Directory]::Delete($link) } }
+    foreach ($dir in @($werk, $buiten, $xConfig)) { if ([IO.Directory]::Exists($dir)) { Remove-Item -LiteralPath $dir -Recurse -Force } }
+    $env:CLAUDE_CONFIG_DIR = $keepConfig
+}
 if ($fail) { exit 1 }
