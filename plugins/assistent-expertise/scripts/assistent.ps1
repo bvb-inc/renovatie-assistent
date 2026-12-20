@@ -26,6 +26,7 @@ param(
     [string]$Nummer,
     [string]$Fase,
     [string]$Aandeel,
+    [string]$Aantal,
     [string]$Telt,
     [switch]$TeltNietOp,
     [string]$Tabel,
@@ -67,7 +68,7 @@ $usage = "Gebruik: assistent.ps1 <opdracht> -Werkmap '<werkmap>' ...; opdrachten
     "vervangen -Vingerafdruk <oud> -Nieuw <nieuw>; fout -Vingerafdruk [-Pagina] -WatErStaat [-Juist] [-Bedrag] -Waarom; " +
     "afhandeling -Fout -Afhandeling; fouten -Project; vragen [-Project]; beantwoord -Vraag -Antwoord [-Rij | -Keuze eigen|document]; " +
     "gelijkend -Project; verschillend -Tabel -Rij -Post -Door; controle [-Project]; " +
-    "reken -Bedrag <cent[;cent...]> [-Aandeel <honderdsten %> | -Project <code: zijn coordinatiefee>]; totalen -Project; " +
+    "reken -Bedrag <cent[;cent...]> [-Aandeel <honderdsten %> | -Aantal <hoeveelheid, punt, max 3 decimalen> | -Project <code: zijn coordinatiefee>]; totalen -Project; " +
     "nooitaangerekend -Vingerafdruk <getekende offerte> -Datum <handtekening jjjj-mm-dd>; " +
     "tel -Bestand <lijst: JSON-lijst of een pad per regel>."
 
@@ -1852,7 +1853,7 @@ ORDER BY pv.code, v.nummer;
         $result = [ordered]@{ bedragen_cent = $amounts; som_cent = $sum }
         if ($Project) {
             # EXP-15: the coordinatiefee share of the Project; never assumed.
-            if ($Aandeel) { Stop-Assistent "Niet gedaan: geef -Aandeel of -Project, niet allebei. $usage" }
+            if ($Aandeel -or $Aantal) { Stop-Assistent "Niet gedaan: geef -Aandeel, -Aantal of -Project, niet samen. $usage" }
             $projectId = Get-ProjectId $Project
             $fee = (Invoke-Change "SELECT coalesce(coordinatiefee_bp, '') || '|' || coalesce(coordinatiefee_telt, '') FROM projecten WHERE id = $projectId;").Trim()
             $feeShare, $feeCounts = $fee.Split([char[]]@('|'), 2)
@@ -1863,10 +1864,21 @@ ORDER BY pv.code, v.nummer;
             $result.coordinatiefee_telt = $feeCounts
             $result.uitkomst_cent = Get-Share $sum ([long]$feeShare)
         } elseif ($Aandeel) {
+            if ($Aantal) { Stop-Assistent "Niet gedaan: geef -Aandeel of -Aantal, niet allebei. $usage" }
             $share = ConvertTo-Whole $Aandeel 'Aandeel (in honderdsten van een procent, 2000 = 20%)'
-            if ($share -lt 0 -or $share -gt 10000) { Stop-Assistent "Niet gedaan: Aandeel $share ligt niet tussen 0 en 10000 (0% en 100%)." }
+            if ($share -lt 0) { Stop-Assistent "Niet gedaan: Aandeel $share is kleiner dan 0." }
             $result.aandeel_bp = $share
             $result.uitkomst_cent = Get-Share $sum $share
+            # More than 100% charged is a point the user must hear (case: 125% grondverzet).
+            if ($share -gt 10000) { $result.let_op = 'meer dan 100%' }
+        } elseif ($Aantal) {
+            # Price x quantity (m3, m2, pieces): a plain decimal with a dot, at most 3 decimals, above 0; [decimal]
+            # throughout, rounded once to whole cents, half away from zero.
+            if ($Aantal -notmatch '^[0-9]{1,9}(\.[0-9]{1,3})?\z') { Stop-Assistent "Niet gedaan: Aantal '$Aantal' is geen getal met een punt en hoogstens 3 decimalen (0.28)." }
+            $quantity = [decimal]::Parse($Aantal, [Globalization.CultureInfo]::InvariantCulture)
+            if ($quantity -le 0) { Stop-Assistent "Niet gedaan: Aantal '$Aantal' moet groter zijn dan 0." }
+            $result.aantal = $quantity
+            $result.uitkomst_cent = Get-Rounded ([decimal]$sum * $quantity)
         } else { $result.uitkomst_cent = $sum }
         [Console]::Out.WriteLine((ConvertTo-Json ([pscustomobject]$result) -Compress))
     }

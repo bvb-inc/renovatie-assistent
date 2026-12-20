@@ -323,11 +323,25 @@ $t = Get-Json (Invoke-Tel @($plain3, $word, $sheet))
 Test-That 'DLG-01 tel: a Word or Excel file has unknown pages, and the job goes to a helper' ($null -eq (Get-Pages $t $word) -and $null -eq (Get-Pages $t $sheet) -and $t.onbekend -eq 2 -and $t.paginas -eq 3 -and $t.advies -eq 'helper') "$($t | ConvertTo-Json -Compress -Depth 4)"
 
 # ---- review fix round 1
-# EXP-03: a share outside 0% to 100% is refused, as for the coordinatiefee.
+# EXP-03: a share below 0 is refused; above 100% it is computed, with a warning the user must hear.
 $r = Invoke-Werkmap 'reken' @('-Bedrag', '10000', '-Aandeel', '-1')
 Test-That 'EXP-03 reken: a share below 0 is refused' ($r.code -eq 1) (Show $r)
-$r = Invoke-Werkmap 'reken' @('-Bedrag', '10000', '-Aandeel', '10001')
-Test-That 'EXP-03 reken: a share above 10000 (100%) is refused' ($r.code -eq 1) (Show $r)
+# 1.234,50 x 125% = 1.543,125, so 1.543,13.
+$j = Get-Json (Invoke-Werkmap 'reken' @('-Bedrag', '123450', '-Aandeel', '12500'))
+Test-That 'EXP-03 reken: a share above 100% is computed and carries a warning' ($j.uitkomst_cent -eq 154313 -and $j.let_op -eq 'meer dan 100%') "$($j | ConvertTo-Json -Compress)"
+$j = Get-Json (Invoke-Werkmap 'reken' @('-Bedrag', '123450', '-Aandeel', '10000'))
+Test-That 'EXP-03 reken: exactly 100% carries no warning' ($j.uitkomst_cent -eq 123450 -and $null -eq $j.let_op) "$($j | ConvertTo-Json -Compress)"
+# EXP-03: price x quantity. 3.150,00 x 0,37 = 1.165,50; 10,01 x 0,5 = 5,005, so 5,01; -10,01 x 0,5 = -5,01;
+# 12,34 x 1,125 = 13,8825, so 13,88.
+function Get-Aantal([string]$bedrag, [string]$aantal) { return Invoke-Werkmap 'reken' @('-Bedrag', $bedrag, '-Aantal', $aantal) }
+$got = @((Get-Json (Get-Aantal '315000' '0.37')).uitkomst_cent, (Get-Json (Get-Aantal '1001' '0.5')).uitkomst_cent,
+    (Get-Json (Get-Aantal '-1001' '0.5')).uitkomst_cent, (Get-Json (Get-Aantal '1234' '1.125')).uitkomst_cent) -join ' '
+Test-That 'EXP-03 reken: price x quantity in whole cents, rounded once, half away from zero' ($got -eq '116550 501 -501 1388') $got
+$bad = @(@('315000', '0,37'), @('315000', '0.3705'), @('315000', '0'), @('315000', '-1'), @('315000', '1e2'), @('315000', '.5'))
+$refused = @($bad | Where-Object { (Get-Aantal $_[0] $_[1]).code -eq 1 }).Count
+Test-That 'EXP-03 reken: a quantity with a comma, more than 3 decimals, 0 or less, or no plain number is refused' ($refused -eq $bad.Count) "$refused of $($bad.Count) refused"
+$r = Invoke-Werkmap 'reken' @('-Bedrag', '315000', '-Aantal', '0.37', '-Aandeel', '5000')
+Test-That 'EXP-03 reken: -Aantal and -Aandeel together are refused' ($r.code -eq 1) (Show $r)
 
 # DB-10, EXP-03, EXP-14: a Vordering line counts as Post B of a trade Offerte; then B is linked on to Post A of the
 # summary Offerte. That would leave the charge on B, two levels below A: koppel refuses it.
