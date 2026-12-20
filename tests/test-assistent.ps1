@@ -203,8 +203,33 @@ $r = Invoke-Werkmap 'controle'
 $lines = @($r.out -split "`r?`n" | Where-Object { $_ -match 'Vordering' })
 Test-That 'DB-03 the check reports that Vordering, with both Projects' ($r.code -eq 0 -and $lines.Count -eq 1 -and $lines[0] -match 'Vordering 3' -and $lines[0] -match 'TS12-PRO' -and $lines[0] -match 'TS14-PRO') "code=$($r.code) out=$($r.out)"
 
-# ---- EXP-11: no verb sets Fase betaald; the database itself refuses it
+# ---- DB-02: a Vordering number with a sub-number (7, 7.1, 7.2): each is its own Vordering of the Project
 function Get-Fase([string]$fp) { $l = (Invoke-Werkmap 'lezing' @('-Vingerafdruk', $fp)).out | ConvertFrom-Json; return [string]$l.vordering.fase }
+$fp7 = '7' * 64; $fp71 = '8' * 64; $fp72 = '9' * 64
+foreach ($fp in @($fp7, $fp71, $fp72)) { [void](Invoke-Werkmap 'document' @('-Project', 'TS12-PRO', '-Vingerafdruk', $fp)) }
+$r7 = Save-Lezing $vordering.Replace($fp2, $fp7).Replace('"nummer": 1', '"nummer": 7')
+$r71 = Save-Lezing $vordering.Replace($fp2, $fp71).Replace('"nummer": 1', '"nummer": "7.1"')
+$r72 = Save-Lezing $vordering.Replace($fp2, $fp72).Replace('"nummer": 1', '"nummer": "7.2"')
+Test-That 'DB-02 Vordering 7, 7.1 and 7.2 of one Project are stored side by side' (($r7.code + $r71.code + $r72.code) -eq 0) "$($r7.out) $($r71.out) $($r72.out)"
+Test-That 'DB-02 each of 7, 7.1 and 7.2 is read back with its own number' ((Get-Lezing $fp7) -match 'vordering TS12-PRO\|7\|' -and (Get-Lezing $fp71) -match 'vordering TS12-PRO\|7\.1\|' -and (Get-Lezing $fp72) -match 'vordering TS12-PRO\|7\.2\|') "$(Get-Lezing $fp7) / $(Get-Lezing $fp71) / $(Get-Lezing $fp72)"
+$r = Save-Lezing $vordering.Replace($fp2, $fp72).Replace('"nummer": 1', '"nummer": "7.1"')
+Test-That 'DB-02 a second Vordering 7.1 of the Project is refused' ($r.code -eq 1 -and $r.out -match 'Vordering met dit nummer' -and (Get-Lezing $fp72) -match '\|7\.2\|') "code=$($r.code) out=$($r.out)"
+$bad = @('"7.01"', '"7."', '"07"', '"7.1.1"', '"7,1"', '"0"', '7.1', '"7.0"', '" 7"', '0', '-7')
+$taken = @($bad | Where-Object { (Save-Lezing $vordering.Replace($fp2, $fp72).Replace('"nummer": 1', "`"nummer`": $_")).code -ne 1 })
+Test-That 'DB-02 a Vordering number must be a whole number with at most one sub-number, no leading zero, given as text' ($taken.Count -eq 0 -and (Get-Lezing $fp72) -match '\|7\.2\|') "taken: $taken"
+$r = Invoke-Werkmap 'fase' @('-Project', 'TS12-PRO', '-Nummer', '7.1', '-Fase', 'verstuurd')
+Test-That 'EXP-11 the fase verb finds Vordering 7.1 by its number, and only that one' ($r.code -eq 0 -and $r.out -match 'Vordering 7\.1 ' -and (Get-Fase $fp71) -eq 'verstuurd' -and (Get-Fase $fp7) -eq '' -and (Get-Fase $fp72) -eq '') "code=$($r.code) out=$($r.out)"
+$r = Invoke-Werkmap 'fase' @('-Project', 'TS12-PRO', '-Nummer', '7.01', '-Fase', 'verstuurd')
+Test-That 'EXP-11 the fase verb refuses a number that is not written as stored' ($r.code -eq 1 -and $r.out -match '7\.01') "code=$($r.code) out=$($r.out)"
+# The check lists Vorderingen in number order (3, 9.2, 10), not in text order (10 before 3).
+$fp10 = 'ab' * 32; $fp92 = 'cd' * 32
+foreach ($fp in @($fp10, $fp92)) { [void](Invoke-Werkmap 'document' @('-Project', 'TS14-PRO', '-Vingerafdruk', $fp)) }
+[void](Save-Lezing $vordering.Replace($fp2, $fp10).Replace('"nummer": 1', '"nummer": 10'))
+[void](Save-Lezing $vordering.Replace($fp2, $fp92).Replace('"nummer": 1', '"nummer": "9.2"'))
+$order = @((Invoke-Werkmap 'controle').out -split "`r?`n" | Where-Object { $_ -match '^Vordering (\S+) ' } | ForEach-Object { ($_ -split ' ')[1] }) -join ','
+Test-That 'DB-03 the check lists Vorderingen in number order' ($order -eq '3,9.2,10') $order
+
+# ---- EXP-11: no verb sets Fase betaald; the database itself refuses it
 $r = Invoke-Werkmap 'fase' @('-Project', 'TS12-PRO', '-Nummer', '1', '-Fase', 'goedgekeurd')
 Test-That 'EXP-11 a Vordering can get Fase goedgekeurd' ($r.code -eq 0 -and (Get-Fase $fp2) -eq 'goedgekeurd') "code=$($r.code) out=$($r.out) err=$($r.err)"
 $r = Invoke-Werkmap 'fase' @('-Project', 'TS12-PRO', '-Nummer', '1', '-Fase', 'betaald')
@@ -229,6 +254,9 @@ Test-That 'EXP-11 the database refuses Fase betaald' ($err -match 'CHECK constra
 # A Factuur that points to the Vordering of fp3 (number 2, no Fase).
 $err = Invoke-RawSql "INSERT INTO facturen (document_id, vordering_id, nummer) SELECT d.id, v.id, 'F-1' FROM documenten d, vorderingen v WHERE d.vingerafdruk = '$fp1' AND v.document_id = (SELECT id FROM documenten WHERE vingerafdruk = '$fp3');"
 $r = Save-Lezing ($herlezing.Replace($fp1, $fp3))
+$bad = @("'7.01'", "'07'", "'7.'", "'7.1.1'", "'7,1'", "'7.0'", "'0'", "''", "'7 '")
+$taken = @($bad | Where-Object { (Invoke-RawSql "UPDATE vorderingen SET nummer = $_ WHERE document_id = (SELECT id FROM documenten WHERE vingerafdruk = '$fp72');") -notmatch 'CHECK constraint' })
+Test-That 'DB-02 the database itself refuses a Vordering number in another spelling' ($taken.Count -eq 0 -and (Get-Lezing $fp72) -match '\|7\.2\|') "taken: $taken"
 Test-That 'DB-07 a re-read without its Vordering is refused while a Factuur points to it' (-not $err -and $r.code -eq 1 -and $r.out -match 'Factuur' -and (Get-Lezing $fp3) -match 'vordering TS12-PRO\|2\|') "err=$err code=$($r.code) out=$($r.out)"
 
 # ---- EXP-15: the Project row holds the coordination fee share and what counts
@@ -249,6 +277,139 @@ $r = Invoke-Werkmap 'coordinatiefee' @('-Code', 'TS14-PRO', '-Aandeel', '3,5', '
 Test-That 'EXP-15 a share that is not whole hundredths of a percent is refused' ($r.code -eq 1 -and (Get-Project 'TS14-PRO') -match '\|350\|') "code=$($r.code) out=$($r.out)"
 $r = Invoke-Werkmap 'coordinatiefee' @('-Code', 'TS14-PRO', '-Aandeel', '400')
 Test-That 'EXP-15 a share without what counts is refused' ($r.code -eq 1 -and (Get-Project 'TS14-PRO') -match '\|350\|') "code=$($r.code) out=$($r.out)"
+
+# ---- DB-11: a database in an older layout is upgraded at the next verb, in one transaction, without losing a row
+# The older layout of the two tables that changed (vorderingen: a whole Vordering number; vorderingsregels: no Niet
+# meegeteld), copied as it was in the script before the upgrade; the other tables did not change.
+$oldLayout = @'
+PRAGMA foreign_keys = OFF;
+DROP TABLE vorderingsregels; DROP TABLE vorderingen;
+CREATE TABLE IF NOT EXISTS vorderingen (
+  id INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES projecten (id),
+  document_id INTEGER NOT NULL REFERENCES documenten (id),
+  nummer INTEGER NOT NULL,
+  datum TEXT,
+  fase TEXT CHECK (fase IN ('verstuurd', 'goedgekeurd', 'gefactureerd')),
+  fase_sinds TEXT,
+  UNIQUE (project_id, nummer)
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS vordering_met_fase BEFORE DELETE ON vorderingen
+  WHEN OLD.fase IS NOT NULL BEGIN SELECT RAISE(ABORT, 'vordering_met_fase'); END;
+CREATE TRIGGER IF NOT EXISTS vordering_met_factuur BEFORE DELETE ON vorderingen
+  WHEN EXISTS (SELECT 1 FROM facturen WHERE vordering_id = OLD.id) BEGIN SELECT RAISE(ABORT, 'vordering_met_factuur'); END;
+CREATE TABLE IF NOT EXISTS vorderingsregels (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  vordering_id INTEGER NOT NULL REFERENCES vorderingen (id) ON DELETE CASCADE,
+  post_id INTEGER REFERENCES posten (id) ON DELETE SET NULL,
+  volgorde INTEGER,
+  nummer TEXT,
+  tekst TEXT NOT NULL,
+  aandeel_bp INTEGER,
+  bedrag_cent INTEGER,
+  btw_bp INTEGER,
+  pagina INTEGER,
+  gekoppeld_door TEXT CHECK (gekoppeld_door IN ('Claude', 'gebruiker'))
+) STRICT;
+CREATE INDEX IF NOT EXISTS vorderingsregels_vordering ON vorderingsregels (vordering_id);
+CREATE INDEX IF NOT EXISTS vorderingsregels_post ON vorderingsregels (post_id);
+PRAGMA user_version = 0;
+'@
+# Made-up rows in every table that holds or points to a Vordering: Vordering 1 with a Fase, Vordering 2 with a Factuur,
+# Vordering 10, their lines (one linked to a Post), a Correctie and a question on a line.
+$oldRows = @'
+PRAGMA foreign_keys = ON;
+INSERT INTO klanten (id, naam) VALUES (1, 'Testklant');
+INSERT INTO projecten (id, klant_id, naam, code) VALUES (1, 1, 'Verbouwing', 'TS25-OUD');
+INSERT INTO documenten (id, project_id, vingerafdruk, leesstaat) VALUES (1, 1, 'a1a1', 'gelezen'), (2, 1, 'b2b2', 'gelezen'), (3, 1, 'c3c3', 'gelezen'), (4, 1, 'd4d4', 'gelezen');
+INSERT INTO posten (id, document_id, volgorde, nummer, tekst, prijs_cent, btw_bp) VALUES (1, 1, 1, '1.1', 'Sloopwerk', 100000, 600);
+INSERT INTO vorderingen (id, project_id, document_id, nummer, datum, fase, fase_sinds) VALUES (1, 1, 2, 1, '2026-03-01', 'goedgekeurd', '2026-03-05'), (2, 1, 3, 2, NULL, NULL, NULL), (3, 1, 4, 10, NULL, NULL, NULL);
+INSERT INTO vorderingsregels (id, vordering_id, post_id, volgorde, nummer, tekst, aandeel_bp, bedrag_cent, btw_bp, pagina, gekoppeld_door) VALUES
+  (1, 1, 1, 1, '1.1', 'Sloopwerk', 5000, 50000, 600, 1, 'Claude'), (2, 2, NULL, 1, NULL, 'Container', NULL, 25000, 2100, 1, NULL), (3, 3, NULL, 1, '9', 'Plint', 10000, 1250, 600, 2, NULL);
+INSERT INTO facturen (id, document_id, vordering_id, nummer, excl_btw_cent, btw_cent) VALUES (1, 1, 2, 'F-1', 25000, 5250);
+INSERT INTO correcties (id, tabel, rij_id, veld, documentwaarde, eigen_waarde, datum, reden) VALUES (1, 'vorderingsregels', 1, 'aandeel_bp', '5000', '4000', '2026-03-02', 'pas 40% klaar');
+INSERT INTO vragen (id, soort, document_id, correctie_id, gegevens, gesteld_op) VALUES (1, 'correctie', 2, 1, '{}', '2026-03-03');
+'@
+function Invoke-RawOut([string]$sql) {
+    $psi = New-Object Diagnostics.ProcessStartInfo $sqlite, "-batch `"$db`""
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
+    $p = [Diagnostics.Process]::Start($psi)
+    $p.StandardInput.WriteLine($sql); $p.StandardInput.Close()
+    $out = $p.StandardOutput.ReadToEnd(); $err = $p.StandardError.ReadToEnd(); $p.WaitForExit()
+    return @{ out = $out.Trim(); err = $err.Trim() }
+}
+# Every row of every table, in the columns of the older layout, as text.
+$oldColumns = [ordered]@{
+    klanten = 'id, naam'; projecten = 'id, klant_id, naam, code'; documenten = 'id, project_id, vingerafdruk, leesstaat'
+    posten = 'id, document_id, nummer, tekst, prijs_cent'; vorderingen = 'id, project_id, document_id, nummer, datum, fase, fase_sinds'
+    vorderingsregels = 'id, vordering_id, post_id, volgorde, nummer, tekst, aandeel_bp, bedrag_cent, btw_bp, pagina, gekoppeld_door'
+    facturen = 'id, document_id, vordering_id, nummer, excl_btw_cent, btw_cent, telt_mee'
+    correcties = 'id, tabel, rij_id, veld, documentwaarde, eigen_waarde, datum, reden, staat'; vragen = 'id, soort, document_id, correctie_id'
+}
+function Get-AllRows { return (@($oldColumns.Keys | ForEach-Object { (Invoke-RawOut "SELECT '$_', $($oldColumns[$_]) FROM $_ ORDER BY id;").out }) -join "`n") }
+function New-OldDatabase([string]$extra = '') {
+    Reset-Werkmap
+    [void](Invoke-Werkmap 'aanmaken')
+    $r = Invoke-RawOut ($oldLayout + $oldRows + $extra)
+    return $r.err
+}
+$err = New-OldDatabase
+$before = Get-AllRows
+$layout = (Invoke-RawOut "SELECT (SELECT type FROM pragma_table_info('vorderingen') WHERE name = 'nummer') || '|' || (SELECT count(*) FROM pragma_table_info('vorderingsregels') WHERE name = 'meegeteld');").out
+Test-That 'setup: a database in the older layout, with rows' (-not $err -and $layout -eq 'INTEGER|0' -and $before -match 'vorderingen\|3\|1\|4\|10') "err=$err layout=$layout rows=$before"
+$r = Invoke-Werkmap 'waarden' @('-Project', 'TS25-OUD')
+$after = Get-AllRows
+Test-That 'DB-11 the next verb upgrades the older database and works' ($r.code -eq 0 -and $r.out -match '"nummer":"10"') "code=$($r.code) out=$($r.out)"
+Test-That 'DB-11 every row of every table is still there, with the same values' ($after -ceq $before) "before:`n$before`nafter:`n$after"
+$check = (Invoke-RawOut @"
+SELECT (SELECT group_concat(name || '=' || strict, ',') FROM (SELECT name, strict FROM pragma_table_list WHERE schema = 'main' AND name NOT LIKE 'sqlite_%' ORDER BY name)) || '|' ||
+  (SELECT group_concat(name, ',') FROM (SELECT name FROM sqlite_schema WHERE type = 'trigger' ORDER BY name)) || '|' ||
+  (SELECT group_concat(name, ',') FROM (SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name IN ('vorderingen', 'vorderingsregels') AND sql IS NOT NULL ORDER BY name)) || '|' ||
+  (SELECT group_concat(typeof(nummer), ',') FROM vorderingen) || '|' || (SELECT group_concat(meegeteld, ',') FROM vorderingsregels) || '|' ||
+  (SELECT count(*) FROM pragma_foreign_key_check) || '|' || (SELECT user_version FROM pragma_user_version);
+"@).out
+$strict = 'categorieen=1,correcties=1,documenten=1,facturen=1,firmas=1,fouten=1,instellingen=1,klanten=1,namen=1,posten=1,projecten=1,rollen=1,totalen=1,verschillend=1,vorderingen=1,vorderingsregels=1,vragen=1'
+Test-That 'DB-11 after the upgrade: STRICT tables, both triggers, the indexes, text numbers, lines meegeteld, links whole' ($check -ceq "$strict|vordering_met_factuur,vordering_met_fase|vorderingsregels_post,vorderingsregels_vordering|text,text,text|1,1,1|0|1") $check
+$err = (Invoke-RawOut "PRAGMA foreign_keys = ON; DELETE FROM vorderingen WHERE id = 1;").err + (Invoke-RawOut "PRAGMA foreign_keys = ON; DELETE FROM vorderingen WHERE id = 2;").err
+Test-That 'DB-11 the triggers still guard a Vordering with a Fase or a Factuur' ($err -match 'vordering_met_fase' -and $err -match 'vordering_met_factuur') $err
+$fresh = Join-Path $base 'nieuw'
+[void][IO.Directory]::CreateDirectory($fresh)
+[void](Invoke-Assistent @('aanmaken', '-Werkmap', $fresh))
+$sqlOf = "SELECT group_concat(name || ':' || type || ':' || [notnull] || ':' || coalesce(dflt_value, '') || ':' || pk, ',') FROM pragma_table_info"
+$psi = New-Object Diagnostics.ProcessStartInfo $sqlite, "-batch `"$(Join-Path $fresh 'assistent.db')`""
+$psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.UseShellExecute = $false
+$p = [Diagnostics.Process]::Start($psi)
+$p.StandardInput.WriteLine("$sqlOf('vorderingen'); $sqlOf('vorderingsregels'); SELECT sql FROM sqlite_schema WHERE name IN ('vordering_met_fase', 'vordering_met_factuur') ORDER BY name;"); $p.StandardInput.Close()
+$freshLayout = $p.StandardOutput.ReadToEnd().Trim(); $p.WaitForExit()
+$upgradedLayout = (Invoke-RawOut "$sqlOf('vorderingen'); $sqlOf('vorderingsregels'); SELECT sql FROM sqlite_schema WHERE name IN ('vordering_met_fase', 'vordering_met_factuur') ORDER BY name;").out
+Test-That 'DB-11 the upgraded tables have the layout of a new database' ($freshLayout -and $upgradedLayout -ceq $freshLayout) "fresh:`n$freshLayout`nupgraded:`n$upgradedLayout"
+$r = Invoke-Werkmap 'controle'
+Test-That 'DB-11 a second verb finds the database current and changes nothing' ($r.code -eq 0 -and (Get-AllRows) -ceq $before) "code=$($r.code) out=$($r.out)"
+# Two verbs at once on an older database: both see the older layout while a third program holds the write lock; one
+# upgrades, the other finds it done and goes on. Both work; every row stays.
+[void](New-OldDatabase)
+$before = Get-AllRows
+$psi = New-Object Diagnostics.ProcessStartInfo $sqlite, "-batch `"$db`""
+$psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.UseShellExecute = $false
+$holder = [Diagnostics.Process]::Start($psi)
+$holder.StandardInput.WriteLine('BEGIN IMMEDIATE; SELECT 1;'); $holder.StandardInput.Flush()
+[void]$holder.StandardOutput.ReadLine()
+$jobs = foreach ($i in 1..2) {
+    $p = Start-Process powershell -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $base "samen-$i.out") -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$Script`"", 'controle', '-Werkmap', "`"$w`"")
+    [void]$p.Handle
+    $p
+}
+Start-Sleep -Seconds 5
+$holder.StandardInput.WriteLine('COMMIT;'); $holder.StandardInput.Close(); $holder.WaitForExit()
+$jobs | ForEach-Object { $_.WaitForExit() }
+$outs = @(1..2 | ForEach-Object { [IO.File]::ReadAllText((Join-Path $base "samen-$_.out")) }) -join ' / '
+Test-That 'DB-11 two verbs at once on an older database: both work, it is upgraded once, every row stays' (($jobs | Where-Object { $_.ExitCode -ne 0 }).Count -eq 0 -and (Get-AllRows) -ceq $before -and (Invoke-RawOut 'SELECT user_version FROM pragma_user_version;').out -eq '1') $outs
+# An older database whose rows the new layout refuses (Vordering number 0): the upgrade stops and changes nothing.
+$err = New-OldDatabase "INSERT INTO documenten (id, project_id, vingerafdruk) VALUES (9, 1, 'e5e5'); INSERT INTO vorderingen (id, project_id, document_id, nummer) VALUES (9, 1, 9, 0);"
+$before = Get-AllRows
+$r = Invoke-Werkmap 'controle'
+$layout = (Invoke-RawOut "SELECT (SELECT type FROM pragma_table_info('vorderingen') WHERE name = 'nummer') || '|' || (SELECT count(*) FROM pragma_table_info('vorderingsregels') WHERE name = 'meegeteld') || '|' || (SELECT user_version FROM pragma_user_version);").out
+Test-That 'DB-11 an upgrade that the database refuses stops with a Dutch line and changes nothing' (-not $err -and $r.code -eq 1 -and $r.out -match 'Niet gedaan' -and $layout -eq 'INTEGER|0|0' -and (Get-AllRows) -ceq $before) "err=$err code=$($r.code) out=$($r.out) layout=$layout"
 
 # INS-06: a sqlite3.exe with another fingerprint never runs
 Reset-Werkmap

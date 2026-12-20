@@ -387,6 +387,76 @@ Test-That 'DB-09 the answer -Rij must name a line of the same Project' ($r.code 
 $r = Invoke-Werkmap 'beantwoord' @('-Vraag', [string]$cqs[0].id, '-Antwoord', 'laat maar', '-Keuze', 'document')
 Test-That 'DB-09 -Keuze document closes a Correctie question' ($r.code -eq 0 -and @(Get-TweeVragen | Where-Object { $_.id -eq $cqs[0].id }).Count -eq 0) (Show $r)
 
+# ---- EXP-06, LZR-03, XLS-05: a Niet meegeteld Vorderingsregel is left out of the add-up and the check before Excel
+# Offerte: Post 5.1 Dakgoot 400,00 and 5.2 Lood 150,00. Vordering 3 prints Dakgoot 100% (400,00) and Lood 50% (75,00), but its total
+# leaves out Lood: excl. 400,00, VAT 6% 24,00, incl. 424,00. A second Dakgoot line, Niet meegeteld, counts as the
+# same Post: no Post counts twice.
+[void](Invoke-Werkmap 'project' @('-Klant', $k, '-Naam', 'Garage', '-Code', 'TS25-DRIE'))
+$fpO3 = '55' * 32; $fpV3 = '66' * 32
+foreach ($fp in @($fpO3, $fpV3)) { [void](Invoke-Werkmap 'document' @('-Project', 'TS25-DRIE', '-Vingerafdruk', $fp)) }
+[void](Save-Lezing "{ `"vingerafdruk`": `"$fpO3`", `"posten`": [ { `"pagina`": 1, `"nummer`": `"5.1`", `"tekst`": `"Dakgoot`", `"prijs_cent`": 40000, `"btw_bp`": 600 }, { `"pagina`": 1, `"nummer`": `"5.2`", `"tekst`": `"Lood`", `"prijs_cent`": 15000, `"btw_bp`": 600 } ], `"totalen`": [ { `"pagina`": 1, `"label`": `"Totaal excl. btw`", `"gedrukt_cent`": 55000 } ] }")
+$v3 = @"
+{ "vingerafdruk": "$fpV3",
+  "vordering": { "project": "TS25-DRIE", "nummer": 3, "regels": [
+    { "pagina": 1, "nummer": "5.1", "tekst": "Dakgoot", "aandeel_bp": 10000, "bedrag_cent": 40000, "btw_bp": 600 },
+    { "pagina": 1, "nummer": "5.2", "tekst": "Lood", "aandeel_bp": 5000, "bedrag_cent": 7500, "btw_bp": 600, "meegeteld": false, "waarom_niet": "niet in het totaal" },
+    { "pagina": 1, "nummer": "5.1b", "tekst": "Dakgoot herstel", "aandeel_bp": 10000, "bedrag_cent": 40000, "btw_bp": 600, "meegeteld": false, "waarom_niet": "dubbel gedrukt" } ] },
+  "totalen": [ { "pagina": 1, "label": "Excl. btw", "gedrukt_cent": 40000 }, { "pagina": 1, "label": "Btw 6%", "gedrukt_cent": 2400 },
+    { "pagina": 1, "label": "Totaal", "gedrukt_cent": 42400 } ] }
+"@
+$r = Save-Lezing $v3
+Test-That 'LZR-03 a Niet meegeteld Vorderingsregel is left out of the add-up, so the Vordering adds up' ($r.code -eq 0 -and $r.out -match 'telt op' -and (Get-Leesstaat $fpV3) -eq 'gelezen') (Show $r)
+$wd = (Invoke-Werkmap 'waarden' @('-Project', 'TS25-DRIE')).out | ConvertFrom-Json
+$post51 = @(@($wd.documenten | Where-Object { $_.vingerafdruk -eq $fpO3 })[0].posten | Where-Object { $_.nummer -eq '5.1' })[0].id
+foreach ($regel in @(@($wd.documenten | Where-Object { $_.vingerafdruk -eq $fpV3 })[0].vordering.regels | Where-Object { $_.tekst -like 'Dakgoot*' })) {
+    [void](Invoke-Werkmap 'koppel' @('-Tabel', 'vorderingsregels', '-Rij', [string]$regel.id, '-Post', [string]$post51, '-Door', 'Claude'))
+}
+$r = Invoke-Werkmap 'controle' @('-Project', 'TS25-DRIE')
+Test-That 'XLS-05 the check leaves a Niet meegeteld Vorderingsregel out: it adds up, counts no Post twice, looks like no line' ($r.code -eq 0 -and $r.out -match 'Geen problemen') (Show $r)
+$lz = (Invoke-Werkmap 'lezing' @('-Vingerafdruk', $fpV3)).out | ConvertFrom-Json
+$lood = @($lz.vordering.regels | Where-Object { $_.tekst -eq 'Lood' })[0]
+Test-That 'EXP-06 lezing gives a Vorderingsregel Niet meegeteld with its reason' ($lood.meegeteld -eq $false -and $lood.waarom_niet -eq 'niet in het totaal') ($lz | ConvertTo-Json -Compress -Depth 5)
+# A re-read that counts Lood after all: the same row, now meegeteld; the printed total then has a gap of 75,00.
+$r = Save-Lezing $v3.Replace(', "meegeteld": false, "waarom_niet": "niet in het totaal"', '') @('-TeltNietOp')
+$lz = (Invoke-Werkmap 'lezing' @('-Vingerafdruk', $fpV3)).out | ConvertFrom-Json
+Test-That 'EXP-06 a re-read updates Niet meegeteld on the same line' ($r.code -eq 0 -and $r.out -match 'verschil -7500\b' -and @($lz.vordering.regels | Where-Object { $_.tekst -eq 'Lood' })[0].meegeteld -eq $true) (Show $r)
+[void](Save-Lezing $v3)
+
+# ---- LZR-03: a printed total up to 2 cents off the sum of its lines adds up, and the difference is reported; 3 cents
+# or more is "telt niet op" (decision of 20 Dec). Lines 1.500,00 + 1.225,25 = 2.725,25 at 6%: VAT 163,515, so 163,52;
+# incl. 2.888,77. The printed Excl. btw is 2.725,23 (2 cents under); Btw 6% 163,51 (1 cent under); Totaal 2.888,74
+# = 2.725,23 + 163,51, so 3 cents under the lines but equal to the printed totals above it.
+$fpR3 = '77' * 32
+[void](Invoke-Werkmap 'document' @('-Project', 'TS25-DRIE', '-Vingerafdruk', $fpR3))
+function New-Afronding([long]$excl, [long]$btw, [long]$totaal) {
+    return "{ `"vingerafdruk`": `"$fpR3`", `"posten`": [ { `"pagina`": 1, `"nummer`": `"6.1`", `"tekst`": `"Stucwerk`", `"prijs_cent`": 150000, `"btw_bp`": 600 }, " +
+        "{ `"pagina`": 1, `"nummer`": `"6.2`", `"tekst`": `"Vloerplaat`", `"prijs_cent`": 122525, `"btw_bp`": 600 } ], `"totalen`": [ " +
+        "{ `"pagina`": 1, `"label`": `"Excl. btw`", `"gedrukt_cent`": $excl }, { `"pagina`": 1, `"label`": `"Btw 6%`", `"gedrukt_cent`": $btw }, " +
+        "{ `"pagina`": 1, `"label`": `"Totaal`", `"gedrukt_cent`": $totaal } ] }"
+}
+$r = Save-Lezing (New-Afronding 272523 16351 288874)
+Test-That 'LZR-03 totals up to 2 cents off their lines add up, and each difference is reported' ($r.code -eq 0 -and $r.out -match 'telt op' -and $r.out -match "'Excl\. btw': gedrukt 272523, regels 272525, verschil -2\b" -and $r.out -match "'Btw 6%': gedrukt 16351, regels 16352, verschil -1\b" -and (Get-Leesstaat $fpR3) -eq 'gelezen') (Show $r)
+Test-That 'LZR-03 a Totaal that equals the printed Excl. btw + Btw adds up, though 3 cents off the lines' ($r.code -eq 0 -and $r.out -notmatch "'Totaal'") (Show $r)
+$r = Save-Lezing (New-Afronding 272522 16351 288873)
+Test-That 'LZR-03 a total 3 cents off its lines does not add up' ($r.code -eq 1 -and $r.out -match 'telt niet op' -and $r.out -match "'Excl\. btw': gedrukt 272522, regels 272525, verschil -3\b") (Show $r)
+$r = Save-Lezing (New-Afronding 272527 16352 288879)
+Test-That 'LZR-03 2 cents over the lines adds up too; 3 cents over does not' ($r.code -eq 0 -and $r.out -match 'verschil 2\b' -and (Save-Lezing (New-Afronding 272528 16352 288880)).code -eq 1) (Show $r)
+$r = Save-Lezing (New-Afronding 272523 16351 288871)
+Test-That 'LZR-03 a Totaal 3 cents off the printed totals above it and further off its lines does not add up' ($r.code -eq 1 -and $r.out -match "'Totaal': gedrukt 288871") (Show $r)
+$r = Save-Lezing (New-Afronding 272523 16351 288872)
+Test-That 'LZR-03 a Totaal 2 cents off the printed totals above it (5 off its lines) adds up, against those totals' ($r.code -eq 0 -and $r.out -match "'Totaal': gedrukt 288872, gedrukte totalen 288874, verschil -2\b") (Show $r)
+# Five lines of 0,25 at 6%: VAT per line 0,015, so 0,02 each = 0,10; VAT per rate 6% of 1,25 = 0,075, so 0,08. A
+# printed Totaal of 1,34 lies 1 cent from both 1,33 (per rate) and 1,35 (per line): the difference is reported against
+# the VAT per rate, the calculator's rule.
+$fpR4 = '88' * 32
+[void](Invoke-Werkmap 'document' @('-Project', 'TS25-DRIE', '-Vingerafdruk', $fpR4))
+$kleine = @(1..5 | ForEach-Object { "{ `"pagina`": 1, `"nummer`": `"K$_`", `"tekst`": `"Schroef $_`", `"prijs_cent`": 25, `"btw_bp`": 600 }" }) -join ', '
+$r = Save-Lezing "{ `"vingerafdruk`": `"$fpR4`", `"posten`": [ $kleine ], `"totalen`": [ { `"pagina`": 1, `"label`": `"Totaal`", `"gedrukt_cent`": 134 } ] }"
+Test-That 'LZR-03 between VAT per rate and VAT per line, the difference is reported against the VAT per rate' ($r.code -eq 0 -and $r.out -match "'Totaal': gedrukt 134, regels 133, verschil 1\b") (Show $r)
+[void](Save-Lezing (New-Afronding 272523 16351 288874))
+$r = Invoke-Werkmap 'controle' @('-Project', 'TS25-DRIE')
+Test-That 'XLS-05 the check passes a Document whose totals are up to 2 cents off, and names the difference' ($r.code -eq 0 -and $r.out -match 'Geen problemen' -and $r.out -match 'afrondingsverschil' -and $r.out -match 'verschil -2\b') (Show $r)
+
 if ([IO.Directory]::Exists($base)) { [IO.Directory]::Delete($base, $true) }
 "$fail failed"
 if ($fail) { exit 1 }

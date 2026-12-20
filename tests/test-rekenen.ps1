@@ -379,6 +379,31 @@ $t = Get-Totalen
 $docsOf = @($t.posten | Where-Object { $_.tekst -eq 'Dakgoot' } | ForEach-Object { $_.document })
 Test-That 'EXP-03 totalen: a Post of a Vervangen Offerte is left out of the per-Post sums' ($docsOf.Count -eq 1 -and $docsOf[0] -eq $fpQ2) ($docsOf -join ', ')
 
+# ---- EXP-06, DB-04: a Vorderingsregel that its Vordering prints but leaves out of its own total is Niet meegeteld
+# Offerte: Post 8.1 Kraan 500,00. Vordering 5: Tegels 100,00 (counted) and Kraan 100% = 500,00, Niet meegeteld.
+# Counted: excl. 100,00; VAT 6% 6,00; incl. 106,00. The Kraan line charges no Post: Kraan stays 0% and 500,00 open.
+$fpK = 'f3' * 32; $fpV5 = 'b5' * 32
+foreach ($fp in @($fpK, $fpV5)) { [void](Invoke-Werkmap 'document' @('-Project', 'TS16-PRO', '-Vingerafdruk', $fp)) }
+$rk = Save-Lezing "{ `"vingerafdruk`": `"$fpK`", `"posten`": [ { `"nummer`": `"8.1`", `"tekst`": `"Kraan`", `"prijs_cent`": 50000, `"btw_bp`": 600 } ] }"
+$r5 = New-Vordering $fpV5 5 (@('{ "nummer": "8.0", "tekst": "Tegels", "aandeel_bp": 10000, "bedrag_cent": 10000, "btw_bp": 600 }',
+    '{ "nummer": "8.1", "tekst": "Kraan", "aandeel_bp": 10000, "bedrag_cent": 50000, "btw_bp": 600, "meegeteld": false, "waarom_niet": "niet in het totaal van de Vordering" }') -join ', ')
+Test-That 'setup: a Vordering with a Niet meegeteld line is stored' (($rk.code + $r5.code) -eq 0) "$(Show $rk) $(Show $r5)"
+$wv = Get-Json (Invoke-Werkmap 'waarden' @('-Project', 'TS16-PRO'))
+$kraanRegel = @(@($wv.documenten | Where-Object { $_.vingerafdruk -eq $fpV5 })[0].vordering.regels | Where-Object { $_.nummer -eq '8.1' })[0]
+Test-That 'EXP-06 waarden: a Vorderingsregel shows Niet meegeteld with its reason' ($kraanRegel.meegeteld -eq $false -and $kraanRegel.waarom_niet -eq 'niet in het totaal van de Vordering') "$($kraanRegel | ConvertTo-Json -Compress -Depth 4)"
+$k = Invoke-Werkmap 'koppel' @('-Tabel', 'vorderingsregels', '-Rij', (Get-Id $fpV5 '8.1'), '-Post', (Get-Id $fpK '8.1'), '-Door', 'Claude')
+if ($k.code -ne 0) { "setup koppel failed: $(Show $k)" }
+$t = Get-Totalen
+$v5 = @($t.vorderingen | Where-Object { $_.nummer -eq 5 })[0]
+Test-That 'EXP-06 totalen: a Niet meegeteld Vorderingsregel is in no total of its Vordering' ($v5.excl_cent -eq 10000 -and $v5.btw_cent -eq 600 -and $v5.incl_cent -eq 10600) "$($v5 | ConvertTo-Json -Compress -Depth 5)"
+$d5 = Get-Doc $t $fpV5
+$nm5 = @($d5.niet_meegeteld)
+Test-That 'EXP-06 totalen: the Document lists the Niet meegeteld Vorderingsregel with its reason' ($d5.excl_cent -eq 10000 -and $nm5.Count -eq 1 -and $nm5[0].bedrag_cent -eq 50000 -and $nm5[0].waarom_niet -eq 'niet in het totaal van de Vordering') "$($d5 | ConvertTo-Json -Compress -Depth 5)"
+$kraan = @($t.posten | Where-Object { $_.tekst -eq 'Kraan' })[0]
+Test-That 'EXP-06 totalen: a Niet meegeteld Vorderingsregel charges no Post' ($kraan.aangerekend_bp -eq 0 -and $kraan.aangerekend_cent -eq 0 -and $kraan.rest_cent -eq 50000) "$($kraan | ConvertTo-Json -Compress -Depth 5)"
+$names = @((Get-Json (Get-Nooit $fpK $signed)).posten | Where-Object { $_ } | ForEach-Object { $_.nummer }) -join ','
+Test-That 'EXP-14 nooitaangerekend: a Post charged only by a Niet meegeteld line is never charged' ($names -eq '8.1') $names
+
 [void][IO.Directory]::Delete($base, $true)
 if ($fail -gt 0) { "$fail failed"; exit 1 }
 'all passed'
