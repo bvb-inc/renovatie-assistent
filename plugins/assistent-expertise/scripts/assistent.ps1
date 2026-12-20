@@ -71,9 +71,12 @@ $usage = "Gebruik: assistent.ps1 <opdracht> -Werkmap '<werkmap>' ...; opdrachten
     "gelijkend -Project; verschillend -Tabel -Rij -Post -Door; controle [-Project]; " +
     "reken -Bedrag <cent[;cent...]> [-Aandeel <honderdsten %> | -Aantal <hoeveelheid, punt, max 3 decimalen> | -Project <code: zijn coordinatiefee>]; totalen -Project; " +
     "nooitaangerekend -Vingerafdruk <getekende offerte> -Datum <handtekening jjjj-mm-dd>; " +
-    "tel -Bestand <lijst: JSON-lijst of een pad per regel>; excel -Project <code> [-Bestand <volledig pad .xlsx>]."
+    "tel -Bestand <lijst: JSON-lijst of een pad per regel>; excel -Project <code> [-Bestand <volledig pad .xlsx>]; " +
+    "start (de startcontrole); leegmaken -Bestand <lijst van de startcontrole>; herstel (een beschadigde database, na ja)."
 
 function Stop-Assistent([string]$message) {
+    # In the start check a refusal is one more line for the user, under the line for Claude; the session goes on.
+    if ($script:startcontrole) { $script:startcontrole = $false; Write-Startcontrole @($message); exit 0 }
     [Console]::Out.WriteLine($message)
     exit 1
 }
@@ -168,8 +171,8 @@ function ConvertTo-SqlText($value) {
 
 # Runs SQL in one sqlite3 process; stops at the first error, so an open transaction is rolled back and nothing
 # changes. The SQL is ASCII only (texts are hex), so no code page can change it on the way.
-function Invoke-Sql([string]$sql) {
-    $psi = New-Object Diagnostics.ProcessStartInfo $script:sqlite, "-batch -bail `"$script:db`""
+function Invoke-Sql([string]$sql, [string]$target = $script:db, [int]$waitMs = 10000) {
+    $psi = New-Object Diagnostics.ProcessStartInfo $script:sqlite, "-batch -bail `"$target`""
     $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
     $psi.UseShellExecute = $false
     $psi.StandardOutputEncoding = New-Object Text.UTF8Encoding $false
@@ -177,7 +180,7 @@ function Invoke-Sql([string]$sql) {
     $p = [Diagnostics.Process]::Start($psi)
     # Read both outputs while writing, so a long output can never block a long input.
     $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
-    $text = ".timeout 10000`nPRAGMA foreign_keys = ON;`n" + $sql + "`n"
+    $text = ".timeout $waitMs`nPRAGMA foreign_keys = ON;`n" + $sql + "`n"
     $bytes = [Text.Encoding]::ASCII.GetBytes($text)
     $written = $true
     try { $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length); $p.StandardInput.Close() } catch { $written = $false }
@@ -1979,16 +1982,224 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
     return @($overzicht, $posten, $meermin, $facturen, $fouten)
 }
 
+# ---- the start check and the upkeep (UPK-01 to UPK-03, STA-05, plan section 12). The start hook of the basis plugin
+# runs "start" at each session start; it checks only five things and prints nothing when all is fine (0 tokens).
+# Each problem is one Dutch line for the user; a line for Claude on top says what to do with them, and a question
+# (ja/nee) comes with the command Claude runs after "ja" only.
+$startOnvolledig = 'Installatie onvolledig. Klik opnieuw op de installatielink.'
+function Write-Startcontrole([string[]]$lines, [switch]$Stop) {
+    if (-not $lines) { return }
+    if ($Stop) { [Console]::Out.WriteLine('Startcontrole: zeg de regel hieronder letterlijk tegen de gebruiker en doe verder niets.') }
+    else {
+        [Console]::Out.WriteLine("Startcontrole: zeg elke regel hieronder tegen de gebruiker. Een vraag (ja/nee) stel je met de vraagtool; " +
+            "de opdracht na 'Bij ja:' voer je alleen uit na ja, anders niets.")
+    }
+    foreach ($l in $lines) { [Console]::Out.WriteLine($l) }
+}
+
+# A text in single quotes for a PowerShell command line: a quote inside is doubled.
+function ConvertTo-Quoted([string]$text) { return "'" + $text.Replace("'", "''") + "'" }
+
+# A size as the user reads it: 512 B, 1,5 kB, 2,0 MB (Dutch decimal comma).
+function Format-Grootte([long]$bytes) {
+    if ($bytes -lt 1024) { return "$bytes B" }
+    $units = @('kB', 'MB', 'GB', 'TB'); $value = [double]$bytes / 1024; $i = 0
+    while ($value -ge 1024 -and $i -lt $units.Count - 1) { $value /= 1024; $i++ }
+    return $value.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture).Replace('.', ',') + ' ' + $units[$i]
+}
+
+# The size of a file or folder, and whether a link sits in it. A link is never followed: its size is not counted.
+function Get-Inhoud([IO.FileSystemInfo]$item) {
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return @{ bytes = [long]0; link = $true } }
+    if ($item -is [IO.FileInfo]) { return @{ bytes = [long]$item.Length; link = $false } }
+    $sum = @{ bytes = [long]0; link = $false }
+    foreach ($e in $item.GetFileSystemInfos()) {
+        $s = Get-Inhoud $e
+        $sum.bytes += $s.bytes; $sum.link = $sum.link -or $s.link
+    }
+    return $sum
+}
+
+# Deletes a folder from the bottom up, without following any link: a link inside stops it (Get-Inhoud checks first).
+function Remove-Boom([IO.FileSystemInfo]$item) {
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "'$($item.FullName)' is een koppeling" }
+    if ($item -is [IO.DirectoryInfo]) { foreach ($e in $item.GetFileSystemInfos()) { Remove-Boom $e } }
+    $item.Attributes = [IO.FileAttributes]::Normal
+    $item.Delete()
+}
+
+# Item 1 and 4: is the database sound (PRAGMA quick_check, measured: well under a second on 2,000 rows) and its
+# layout version (PRAGMA user_version), in one sqlite3 call. A busy or locked database is not called damaged.
+# Read-only first (a file: name with mode=ro), so the check changes neither a damaged database nor a journal beside
+# it, which the repair keeps with it. A journal left by a crash needs a write to be undone: then the normal open, as
+# at every verb. It waits at most 1 second for another program that holds the database (the check has 3 seconds).
+function Get-DatabaseState {
+    $check = "PRAGMA quick_check;`nSELECT 'versie=' || user_version FROM pragma_user_version;"
+    $r = Invoke-Sql $check ((New-Object Uri $script:db).AbsoluteUri + '?mode=ro') 1000
+    if ($r.code -ne 0 -and $r.err -notmatch '(?i)not a database|malformed|corrupt|locked|busy') { $r = Invoke-Sql $check $script:db 1000 }
+    if ($r.code -ne 0) {
+        if ($r.err -match '(?i)not a database|malformed|corrupt') { return @{ staat = 'beschadigd' } }
+        if ($r.err -match '(?i)locked|busy') { return @{ staat = 'bezet' } }
+        return @{ staat = 'onbekend'; fout = $r.err }
+    }
+    $lines = @($r.out -split "`r?`n" | Where-Object { $_ })
+    $last = if ($lines.Count) { $lines[-1] } else { '' }
+    if ($lines.Count -ne 2 -or $lines[0] -cne 'ok' -or $last -notmatch '^versie=(-?[0-9]+)$') { return @{ staat = 'beschadigd' } }
+    return @{ staat = 'gezond'; versie = [long]($last.Substring(7)) }
+}
+
+# Item 3 (UPK-02): the question to empty _te_verwijderen\, at most once a week. The date of each question is the
+# name of the list file it shows, in .claude\onderhoud of the work folder (not in the database); "leegmaken" gets that
+# file back after "ja", so exactly the listed items go. Without a plain .claude folder nothing can be stored: no question.
+function Get-LeegmaakVraag {
+    $bin = $Werkmap + '\_te_verwijderen'
+    if (-not [IO.Directory]::Exists($bin)) {
+        if (-not [IO.File]::Exists($bin)) { [void][IO.Directory]::CreateDirectory($bin) }
+        return @()
+    }
+    if (Test-Link $bin) { return @('De map _te_verwijderen is een koppeling naar een andere plaats; die maak ik niet leeg.') }
+    $items = @((New-Object IO.DirectoryInfo $bin).GetFileSystemInfos() | Sort-Object Name)
+    if (-not $items) { return @() }
+    $claude = $Werkmap + '\.claude'
+    if (-not [IO.Directory]::Exists($claude) -or (Test-Link $claude)) { return @() }
+    $dir = $claude + '\onderhoud'
+    if ([IO.Directory]::Exists($dir) -and (Test-Link $dir)) { return @() }
+    $today = (Get-Date).Date
+    foreach ($f in @(if ([IO.Directory]::Exists($dir)) { [IO.Directory]::GetFiles($dir, 'leegmaken-*.txt') })) {
+        $asked = [datetime]::MinValue
+        if ([datetime]::TryParseExact([IO.Path]::GetFileNameWithoutExtension($f).Substring(10), 'yyyy-MM-dd',
+                [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$asked) -and
+            ($today - $asked).TotalDays -lt 7) { return @() }
+    }
+    [void][IO.Directory]::CreateDirectory($dir)
+    $list = $dir + '\leegmaken-' + $today.ToString('yyyy-MM-dd') + '.txt'
+    $total = [long]0; $shown = @()
+    foreach ($i in $items) {
+        $s = Get-Inhoud $i
+        $total += $s.bytes
+        $shown += $i.Name + $(if ($i -is [IO.DirectoryInfo]) { '\' } else { '' }) + ' (' + (Format-Grootte $s.bytes) + ')'
+    }
+    [IO.File]::WriteAllText($list, (($items | ForEach-Object { $_.Name }) -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding $false))
+    $word = if ($items.Count -eq 1) { 'item' } else { 'items' }
+    return @(
+        "In _te_verwijderen\ staan $($items.Count) $word, samen $(Format-Grootte $total): $($shown -join ', '). Leegmaken? (ja/nee)",
+        ('Bij ja: powershell -NoProfile -ExecutionPolicy Bypass -File ' + (ConvertTo-Quoted $PSCommandPath) + ' leegmaken -Werkmap ' +
+            (ConvertTo-Quoted $Werkmap) + ' -Bestand ' + (ConvertTo-Quoted $list))
+    )
+}
+
+# UPK-02: after "ja", deletes exactly the listed items of _te_verwijderen\ (names of its own items, one level), never
+# anything else: an item added later stays, a name with a path in it stops the whole list, and an item that is a
+# link or holds one stays (nothing is deleted through a link).
+function Clear-TeVerwijderen([string[]]$names) {
+    $bin = $Werkmap + '\_te_verwijderen'
+    if (-not [IO.Directory]::Exists($bin) -or (Test-Link $bin)) { Stop-Assistent 'Niet gedaan: _te_verwijderen is geen gewone map in de werkmap. Er is niets weggedaan.' }
+    # One plain name each: no folder sign, no character Windows forbids in a name, no . or .., no dot or space at the
+    # end (Windows would drop it and reach another item). A name like ~$offerte.docx is fine.
+    $forbidden = [IO.Path]::GetInvalidFileNameChars()
+    foreach ($n in $names) {
+        if ($n.IndexOfAny($forbidden) -ge 0 -or $n -match '[.\s]$' -or $n.Length -gt 255) {
+            Stop-Assistent "Niet gedaan: '$n' is geen naam van een item in _te_verwijderen. Er is niets weggedaan."
+        }
+    }
+    $gone = 0; $bytes = [long]0; $kept = @()
+    foreach ($n in @($names | Select-Object -Unique)) {
+        $path = $bin + '\' + $n
+        if (-not ([IO.File]::Exists($path) -or [IO.Directory]::Exists($path))) { $kept += "'$n' was er niet meer"; continue }
+        $item = if ([IO.Directory]::Exists($path)) { New-Object IO.DirectoryInfo $path } else { New-Object IO.FileInfo $path }
+        $s = Get-Inhoud $item
+        if ($s.link) { $kept += "'$n' is of bevat een koppeling naar een andere plaats"; continue }
+        try { Remove-Boom $item; $gone++; $bytes += $s.bytes }
+        catch { $kept += "'$n' kon niet weg ($($_.Exception.Message))" }
+    }
+    $word = if ($gone -eq 1) { 'item' } else { 'items' }
+    [Console]::Out.WriteLine("Leeggemaakt: $gone $word weg, samen $(Format-Grootte $bytes).")
+    foreach ($k in $kept) { [Console]::Out.WriteLine("Niet weggedaan: $k.") }
+}
+
+# A new, empty database in the current layout, hidden (DB-01): for aanmaken and after a repair.
+function New-Database {
+    $r = Invoke-Sql ("BEGIN IMMEDIATE;`n" + $schema + "`nPRAGMA user_version = $layoutVersion;`nCOMMIT;")
+    if ($r.code -ne 0) { Stop-Assistent "Niet gedaan: de database weigerde: $($r.err)" }
+    [IO.File]::SetAttributes($script:db, [IO.File]::GetAttributes($script:db) -bor [IO.FileAttributes]::Hidden)
+}
+
+# UPK-03: after "ja", a damaged database is kept under a dated name (with its journal files, so none of them can
+# land on the new one) and an empty one takes its place. A sound database is never touched.
+function Repair-Database {
+    $staat = (Get-DatabaseState).staat
+    if ($staat -eq 'bezet') { Stop-Assistent 'Niet gedaan: de database is bezet door een ander programma. Er is niets veranderd.' }
+    if ($staat -ne 'beschadigd') { Stop-Assistent 'Niet gedaan: de database is niet beschadigd. Er is niets veranderd.' }
+    $suffixes = @('-wal', '-shm', '-journal')
+    $stem = $Werkmap + '\assistent-beschadigd-' + (Get-Date).ToString('yyyy-MM-dd'); $n = 1
+    do {
+        $target = $stem + $(if ($n -gt 1) { "-$n" } else { '' }) + '.db'; $n++
+        $taken = [IO.File]::Exists($target) -or [IO.Directory]::Exists($target) -or @($suffixes | Where-Object { [IO.File]::Exists($target + $_) }).Count
+    } while ($taken)
+    $moved = @()
+    try {
+        foreach ($x in $suffixes) { if ([IO.File]::Exists($script:db + $x)) { [IO.File]::Move($script:db + $x, $target + $x); $moved += $x } }
+        [IO.File]::Move($script:db, $target)
+    } catch {
+        foreach ($x in $moved) { try { [IO.File]::Move($target + $x, $script:db + $x) } catch { } }
+        Stop-Assistent "Niet gedaan: de database kon ik niet hernoemen ($($_.Exception.Message)). Sluit elk programma dat ze open heeft. Er is niets veranderd."
+    }
+    New-Database
+    [Console]::Out.WriteLine("Klaar: de beschadigde database heet nu '$(Split-Path -Leaf $target)'. Er is een nieuwe, lege database; de Projecten komen terug als je ze opent.")
+}
+
+# UPK-01: the five checks, in this order; each problem one Dutch line. Never reads a Document, never searches.
+function Invoke-Startcontrole {
+    $lines = @()
+    $s = Get-DatabaseState
+    if ($s.staat -eq 'beschadigd') {
+        $lines += 'De database is beschadigd. Zal ik ze bewaren onder een naam met de datum van vandaag en een nieuwe, lege maken? ' +
+            'De Projecten komen terug als je ze opent. (ja/nee)'
+        $lines += 'Bij ja: powershell -NoProfile -ExecutionPolicy Bypass -File ' + (ConvertTo-Quoted $PSCommandPath) + ' herstel -Werkmap ' + (ConvertTo-Quoted $Werkmap)
+    } elseif ($s.staat -eq 'bezet') {
+        $lines += 'De database is bezet door een ander programma, dus die heb ik nu niet nagekeken.'
+    } elseif ($s.staat -eq 'onbekend') {
+        $lines += "De database kon ik niet nakijken: $($s.fout)"
+    } else {
+        # The same upgrade as every verb (DB-11); a layout it cannot reach does not fit this package.
+        if ($s.versie -lt $layoutVersion) { Update-Database; $s = Get-DatabaseState }
+        if ($s.versie -ne $layoutVersion) {
+            $lines += 'De database past niet bij deze versie van de assistent. Klik opnieuw op de installatielink.'
+        } else {
+            $json = (Invoke-Change ("SELECT json_object('kopieen', json((SELECT json_group_array(kopie_pad) FROM documenten WHERE kopie_pad IS NOT NULL)), " +
+                "'hoofdmap', (SELECT waarde FROM instellingen WHERE sleutel = 'hoofdmap'));")).Trim() | ConvertFrom-Json
+            $missing = @(@($json.kopieen) | Where-Object { $p = Get-CopyPath $_; -not $p -or -not [IO.File]::Exists($p) })
+            if ($missing) {
+                $names = (@($missing | Select-Object -First 5) -join ', ') + $(if ($missing.Count -gt 5) { " en $($missing.Count - 5) andere" } else { '' })
+                $lines += if ($missing.Count -eq 1) { "1 kopie ontbreekt in de werkmap: $names." }
+                    else { "$($missing.Count) kopie$([char]0x00EB)n ontbreken in de werkmap: $names." }
+            }
+            if ($json.hoofdmap -and -not [IO.Directory]::Exists([string]$json.hoofdmap)) {
+                $lines += "De Hoofdmap '$($json.hoofdmap)' is er niet meer. Bij de volgende zoektocht vraag ik waar ze nu staat."
+            }
+        }
+    }
+    $lines += @(Get-LeegmaakVraag)
+    Write-Startcontrole $lines
+}
+
 # ---- the work folder and the database
 if (-not $Werkmap -or -not (Test-FullPath $Werkmap) -or -not [IO.Directory]::Exists($Werkmap) -or (Test-Link $Werkmap)) {
     Stop-Assistent "Niet gedaan: de werkmap '$Werkmap' is geen bestaande, gewone map. $usage"
 }
 $script:db = Join-Path $Werkmap 'assistent.db'
 if ([IO.File]::Exists($script:db) -and (Test-Link $script:db)) { Stop-Assistent "Niet gedaan: '$script:db' is een koppeling, geen gewoon bestand." }
+# STA-05: without a database the install is not complete; the start check says only that, before it needs sqlite3.
+if ($Verb -ceq 'start' -and -not [IO.File]::Exists($script:db)) { Write-Startcontrole @($startOnvolledig) -Stop; exit 0 }
+if ($Verb -ceq 'leegmaken') { Clear-TeVerwijderen @(Read-Lijst $Bestand); exit 0 }
+$script:startcontrole = $Verb -ceq 'start'
 $script:sqlite = Get-Sqlite
 if ($Verb -ne 'aanmaken' -and -not [IO.File]::Exists($script:db)) {
     Stop-Assistent "Niet gedaan: er is nog geen database in '$Werkmap'. Maak ze eerst met: assistent.ps1 aanmaken -Werkmap '$Werkmap'."
 }
+# The start check and the repair look at the database before any upgrade: a damaged one cannot be upgraded.
+if ($Verb -ceq 'start') { Invoke-Startcontrole; exit 0 }
+if ($Verb -ceq 'herstel') { Repair-Database; exit 0 }
 if ([IO.File]::Exists($script:db)) { Update-Database }
 
 switch ($Verb) {
@@ -2515,10 +2726,7 @@ FROM documenten d WHERE d.vingerafdruk = $fp;
         [Console]::Out.WriteLine($json)
     }
     'aanmaken' {
-        $r = Invoke-Sql ("BEGIN IMMEDIATE;`n" + $schema + "`nPRAGMA user_version = $layoutVersion;`nCOMMIT;")
-        if ($r.code -ne 0) { Stop-Assistent "Niet gedaan: de database weigerde: $($r.err)" }
-        $attributes = [IO.File]::GetAttributes($script:db)
-        [IO.File]::SetAttributes($script:db, $attributes -bor [IO.FileAttributes]::Hidden)
+        New-Database
         [Console]::Out.WriteLine("Database klaar: '$script:db'.")
     }
     default { Stop-Assistent "Niet gedaan: '$Verb' is geen opdracht. $usage" }

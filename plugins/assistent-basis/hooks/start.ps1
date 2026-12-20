@@ -2,6 +2,46 @@
 # to Claude's context (docs: hooks, max 10,000 characters). {PLUGIN} becomes this package's folder.
 # Windows PowerShell 5.1 compatible; ASCII only (the rules file itself is UTF-8).
 $ErrorActionPreference = 'Stop'
+
+# The output of the expertise plugin's start check (assistent.ps1 start) for this work folder, or '' when that plugin
+# is not installed for it. Claude Code lists each installed plugin with its folder in plugins\installed_plugins.json of
+# its config folder (as install.ps1 reads it); a project install names the work folder in projectPath.
+function Get-StartCheck {
+    $werkmap = [string]$env:CLAUDE_PROJECT_DIR
+    if (-not $werkmap) { return '' }
+    $config = $env:CLAUDE_CONFIG_DIR
+    if (-not $config) { $config = Join-Path $env:USERPROFILE '.claude' }
+    $list = Join-Path $config 'plugins\installed_plugins.json'
+    if (-not [IO.File]::Exists($list)) { return '' }
+    $installed = [IO.File]::ReadAllText($list) | ConvertFrom-Json
+    $full = [IO.Path]::GetFullPath($werkmap).TrimEnd('\')
+    $script = $null
+    foreach ($p in @($installed.plugins.PSObject.Properties | Where-Object { $_.Name -ceq 'assistent-expertise@renovatie-assistent' } | ForEach-Object { @($_.Value) })) {
+        if ($p.projectPath -is [string] -and $p.installPath -is [string] -and
+            [string]::Equals([IO.Path]::GetFullPath($p.projectPath).TrimEnd('\'), $full, [StringComparison]::OrdinalIgnoreCase)) {
+            $candidate = Join-Path $p.installPath 'scripts\assistent.ps1'
+            if ([IO.File]::Exists($candidate)) { $script = $candidate; break }
+        }
+    }
+    if (-not $script) { return '' }
+    $psi = New-Object Diagnostics.ProcessStartInfo 'powershell', "-NoProfile -ExecutionPolicy Bypass -File `"$script`" start -Werkmap `"$full`""
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
+    $psi.StandardOutputEncoding = New-Object Text.UTF8Encoding $false
+    $p = [Diagnostics.Process]::Start($psi)
+    $errTask = $p.StandardError.ReadToEndAsync()
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    # A check that hangs must not hold up the session: after 20 seconds it is stopped and said in one line.
+    if (-not $p.WaitForExit(20000)) {
+        try { $p.Kill() } catch { }
+        return "`nStartcontrole: zeg dit tegen de gebruiker: De startcontrole duurde te lang en is gestopt.`n"
+    }
+    $err = $errTask.Result.Trim()
+    if ($err) { [Console]::Error.WriteLine("start check: $err") }
+    $out = $outTask.Result
+    if (-not $out) { return '' }
+    return "`n" + $out
+}
+
 try {
     [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
     $stdin = New-Object IO.StreamReader ([Console]::OpenStandardInput()), (New-Object Text.UTF8Encoding $false)
@@ -21,6 +61,12 @@ try {
     $root = Split-Path -Parent $PSScriptRoot
     $rules = [IO.File]::ReadAllText((Join-Path $root 'regels.md'), [Text.Encoding]::UTF8)
     [Console]::Out.Write($rules.Replace('{PLUGIN}', $root))
+    # UPK-01, STA-05: with the expertise plugin installed for this work folder, its start check runs here, in the same
+    # start (one start path). It prints nothing when all is fine; its lines follow the rules. Utilities only: no check.
+    try {
+        $check = Get-StartCheck
+        if ($check) { [Console]::Out.Write($check) }
+    } catch { [Console]::Error.WriteLine("start: no start check: $($_.Exception.Message)") }
     exit 0
 } catch {
     # A broken start hook must never block the session: report on stderr.

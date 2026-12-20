@@ -49,6 +49,107 @@ try {
     $checks += @{ n='GRD-13: no mark in a folder without .claude'; ok=($code -eq 0 -and -not (Test-Path -LiteralPath (Join-Path $bare '.claude'))) }
 } finally { Remove-Item -Recurse -Force -LiteralPath $tmp }
 
+# UPK-01, STA-05: with the expertise plugin installed for this work folder, the start hook also runs its start check
+# (assistent.ps1 start); with utilities only it checks nothing (STA-01). The plugin is found the way Claude Code lists
+# it: plugins\installed_plugins.json in the config folder (CLAUDE_CONFIG_DIR here, a made-up one).
+if (-not $env:ASSISTENT_SQLITE3) { $env:ASSISTENT_SQLITE3 = Join-Path $env:USERPROFILE 'renovatie-proef\testdata\tools\sqlite3.exe' }
+$expertise = (Resolve-Path (Join-Path $PSScriptRoot '..\plugins\assistent-expertise')).Path
+$assistent = Join-Path $expertise 'scripts\assistent.ps1'
+Add-Type -Namespace TestStart -Name Paths -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+public static extern uint GetLongPathName(string shortPath, System.Text.StringBuilder longPath, uint size);
+'@
+$longTemp = New-Object Text.StringBuilder 1024
+[void][TestStart.Paths]::GetLongPathName([IO.Path]::GetTempPath(), $longTemp, 1024)
+$tmp = Join-Path $longTemp.ToString() ('ra-st-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+$werk = Join-Path $tmp 'Werkmap'; $config = Join-Path $tmp 'config'
+function Invoke-StartCheck([string]$projectDir) {
+    $psi = New-Object Diagnostics.ProcessStartInfo 'powershell', "-NoProfile -ExecutionPolicy Bypass -File `"$Hook`""
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
+    $psi.StandardOutputEncoding = New-Object Text.UTF8Encoding $false
+    $psi.EnvironmentVariables['CLAUDE_PROJECT_DIR'] = $projectDir
+    $psi.EnvironmentVariables['CLAUDE_CONFIG_DIR'] = $config
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $q = [Diagnostics.Process]::Start($psi)
+    $errTask = $q.StandardError.ReadToEndAsync()
+    $q.StandardInput.Write('{"hook_event_name":"SessionStart","source":"startup","session_id":"upk-1"}'); $q.StandardInput.Close()
+    $o = $q.StandardOutput.ReadToEnd(); $q.WaitForExit(); $clock.Stop()
+    return @{ out = $o; err = $errTask.Result; code = $q.ExitCode; seconds = $clock.Elapsed.TotalSeconds }
+}
+function Set-Installed([string[]]$plugins, [string]$installPath = $expertise) {
+    $entries = ($plugins | ForEach-Object { "`"$_`": [ { `"scope`": `"project`", `"projectPath`": " + (ConvertTo-Json $werk) + ", `"installPath`": " + (ConvertTo-Json $installPath) + ' } ]' }) -join ', '
+    [IO.File]::WriteAllText((Join-Path $config 'plugins\installed_plugins.json'), "{ `"version`": 2, `"plugins`": { $entries } }")
+}
+function Invoke-Sqlite([string]$sql) {
+    $psi = New-Object Diagnostics.ProcessStartInfo $env:ASSISTENT_SQLITE3, "-batch -bail `"$werk\assistent.db`""
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.UseShellExecute = $false
+    $p = [Diagnostics.Process]::Start($psi)
+    $p.StandardInput.WriteLine($sql); $p.StandardInput.Close()
+    $null = $p.StandardOutput.ReadToEnd(); $p.WaitForExit()
+    if ($p.ExitCode -ne 0) { throw 'sqlite3 refused the test data' }
+}
+New-Item -ItemType Directory -Force -Path (Join-Path $werk '.claude'), (Join-Path $werk '_te_verwijderen'), (Join-Path $config 'plugins') | Out-Null
+try {
+    Set-Installed @('assistent-basis@renovatie-assistent')
+    $r = Invoke-StartCheck $werk
+    $checks += @{ n='STA-01: utilities only: the start check does not run'; ok=($r.code -eq 0 -and $r.out -match 'Werkregels' -and $r.out -notmatch 'Startcontrole') }
+    Set-Installed @('assistent-basis@renovatie-assistent', 'assistent-expertise@renovatie-assistent')
+    $r = Invoke-StartCheck $werk
+    $checks += @{ n='STA-05: expertise without a database: the rules, then exactly the install line'; ok=($r.code -eq 0 -and $r.out -match 'Werkregels' -and
+        $r.out -match "(?m)^Installatie onvolledig\. Klik opnieuw op de installatielink\.\r?$") }
+    $checks += @{ n='GRD-13: the session mark is still written with the start check'; ok=(Test-Path -LiteralPath (Join-Path $werk '.claude\bewaking-sessies\upk-1') -PathType Leaf) }
+    $checks += @{ n='UPK-01: rules plus check stay under 10000 characters'; ok=($r.out.Length -lt 10000) }
+    # A start check that breaks never blocks the session: the rules come, the error goes to stderr only.
+    $broken = Join-Path $tmp 'kapot'
+    New-Item -ItemType Directory -Force -Path (Join-Path $broken 'scripts') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $broken 'scripts\assistent.ps1'), "[Console]::Error.WriteLine('stuk'); exit 1")
+    Set-Installed @('assistent-expertise@renovatie-assistent') $broken
+    $r = Invoke-StartCheck $werk
+    $checks += @{ n='UPK-01: a broken start check: exit 0, the rules, the error only on stderr'; ok=($r.code -eq 0 -and $r.out -match 'Werkregels' -and
+        $r.out -notmatch 'stuk' -and $r.err -match 'start check: stuk') }
+    # A check that hangs is stopped after 20 seconds, with one line; an unreadable list of plugins skips the check.
+    [IO.File]::WriteAllText((Join-Path $broken 'scripts\assistent.ps1'), 'Start-Sleep -Seconds 60')
+    $r = Invoke-StartCheck $werk
+    $checks += @{ n="UPK-01: a hanging check is stopped after 20 s with one line ($($r.seconds.ToString('0')) s)"; ok=($r.code -eq 0 -and $r.out -match 'Werkregels' -and
+        $r.out -match '(?m)^Startcontrole: .*De startcontrole duurde te lang en is gestopt\.' -and $r.seconds -lt 30) }
+    [IO.File]::WriteAllText((Join-Path $config 'plugins\installed_plugins.json'), '{ kapot')
+    $r = Invoke-StartCheck $werk
+    $checks += @{ n='UPK-01: an unreadable plugin list: the rules, no check, a note on stderr'; ok=($r.code -eq 0 -and $r.out -match 'Werkregels' -and
+        $r.out -notmatch 'Startcontrole' -and $r.err -match 'no start check') }
+    Set-Installed @('assistent-expertise@renovatie-assistent')
+
+    # TESTPLAN line 93: a work folder with 40 Projects and 2,000 copies, all fine: no check output, within 3 seconds.
+    $made = & powershell -NoProfile -ExecutionPolicy Bypass -File $assistent aanmaken -Werkmap $werk
+    $checks += @{ n="the test database is made (sqlite3.exe through ASSISTENT_SQLITE3): $made"; ok=($LASTEXITCODE -eq 0) }
+    $values = New-Object Text.StringBuilder
+    for ($d = 1; $d -le 2000; $d++) {
+        $project = [int](($d - 1) % 40) + 1
+        $rel = "P$project\kopie-$d.pdf"
+        if ($d -eq 1) { [void]$values.Append(' ') } else { [void]$values.Append(', ') }
+        [void]$values.Append("($project, '$($d.ToString('x64'))', '$rel')")
+        $dir = Join-Path $werk "P$project"
+        if (-not [IO.Directory]::Exists($dir)) { [void][IO.Directory]::CreateDirectory($dir) }
+        [IO.File]::WriteAllBytes((Join-Path $werk $rel), [byte[]](1, 2, 3))
+    }
+    Invoke-Sqlite ("INSERT INTO klanten (naam) VALUES ('Klant Proef');" +
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40) INSERT INTO projecten (klant_id, naam, code) SELECT 1, 'Project ' || i, 'P' || i || '-PRF' FROM n;" +
+        "INSERT INTO documenten (project_id, vingerafdruk, kopie_pad) VALUES $values;" +
+        "INSERT INTO instellingen (sleutel, waarde) VALUES ('hoofdmap', '$tmp');")
+    $null = Invoke-StartCheck $werk
+    $times = @(1..3 | ForEach-Object { (Invoke-StartCheck $werk).seconds })
+    $r = Invoke-StartCheck $werk
+    $slowest = ($times | Measure-Object -Maximum).Maximum
+    "      start hook with the check, 40 Projects, 2000 copies: $(($times | ForEach-Object { $_.ToString('0.00') }) -join ' s, ') s"
+    $checks += @{ n='UPK-01: all fine on 40 Projects and 2,000 copies: no check output'; ok=($r.code -eq 0 -and $r.out -match 'Werkregels' -and $r.out -notmatch 'Startcontrole') }
+    $checks += @{ n="UPK-01: the start hook with the check takes under 3 seconds (slowest of 3: $($slowest.ToString('0.00')) s)"; ok=($slowest -lt 3) }
+    [IO.File]::Delete((Join-Path $werk 'P7\kopie-7.pdf'))
+    $r = Invoke-StartCheck $werk
+    $checks += @{ n='UPK-01: a missing copy reaches Claude as one line after the rules'; ok=($r.out -match '(?m)^1 kopie ontbreekt in de werkmap: P7\\kopie-7\.pdf\.\r?$') }
+} finally {
+    Get-ChildItem -LiteralPath $tmp -Recurse -Force | ForEach-Object { $_.Attributes = 'Normal' }
+    [IO.Directory]::Delete($tmp, $true)
+}
+
 $fail = 0
 foreach ($c in $checks) { if ($c.ok) { "ok    $($c.n)" } else { $fail++; "FAIL  $($c.n)" } }
 "$($checks.Count - $fail)/$($checks.Count) passed"
