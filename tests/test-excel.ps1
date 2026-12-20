@@ -244,21 +244,20 @@ $sloopRegel = [string](@(@($waarden.documenten | Where-Object { $_.vingerafdruk 
 $r = Invoke-Werkmap 'fout' @('-Vingerafdruk', $fpV1, '-Pagina', '1', '-WatErStaat', '60% van 1.000,00', '-Juist', '50%', '-Bedrag', '10000', '-Waarom', 'te veel aangerekend')
 $foutId = [regex]::Match($r.out, 'Fout (\d+)').Groups[1].Value
 [void](Invoke-Werkmap 'afhandeling' @('-Fout', $foutId, '-Afhandeling', 'besproken, ok'))
-# No verb stores a Factuur or a company role yet: the test puts them in the database itself.
-[void](Invoke-Werkmap 'firma' @('-Naam', 'Bouwbedrijf Test'))
-[void](Invoke-Werkmap 'firma' @('-Naam', 'Keukenzaak Test'))
+# Companies, their roles, the Documents' companies and the Facturen, through the store verbs (TASK-26).
+$bouw = [regex]::Match((Invoke-Werkmap 'firma' @('-Naam', 'Bouwbedrijf Test')).out, '(\d+)').Groups[1].Value
+$keuken = [regex]::Match((Invoke-Werkmap 'firma' @('-Naam', 'Keukenzaak Test')).out, '(\d+)').Groups[1].Value
 $db = Join-Path $w 'assistent.db'
 function Invoke-Db([string]$sql) { return ($sql | & $env:ASSISTENT_SQLITE3 -batch $db) }
-[void](Invoke-Db @"
-INSERT INTO rollen (project_id, firma_id, rol) SELECT 1, id, 'Eigen bedrijf' FROM firmas WHERE naam = 'Bouwbedrijf Test';
-INSERT INTO rollen (project_id, firma_id, rol) SELECT 1, id, 'Derde' FROM firmas WHERE naam = 'Keukenzaak Test';
-UPDATE documenten SET firma_id = (SELECT id FROM firmas WHERE naam = 'Bouwbedrijf Test') WHERE vingerafdruk IN ('$fpV1', '$fpF1');
-UPDATE documenten SET firma_id = (SELECT id FROM firmas WHERE naam = 'Keukenzaak Test') WHERE vingerafdruk = '$fpD';
-INSERT INTO facturen (document_id, vordering_id, nummer, excl_btw_cent, btw_cent, telt_mee)
-  SELECT (SELECT id FROM documenten WHERE vingerafdruk = '$fpF1'), (SELECT id FROM vorderingen WHERE nummer = '1'), 'F-001', 60000, 3600, 1;
-INSERT INTO facturen (document_id, vordering_id, nummer, excl_btw_cent, btw_cent, telt_mee)
-  SELECT (SELECT id FROM documenten WHERE vingerafdruk = '$fpD'), NULL, 'K-77', 200000, 42000, 0;
-"@)
+$stored = @(
+    (Invoke-Werkmap 'rol' @('-Project', 'TS17-PRO', '-Firma', $bouw, '-Rol', 'eigen bedrijf')),
+    (Invoke-Werkmap 'rol' @('-Project', 'TS17-PRO', '-Firma', $keuken, '-Rol', 'derde')),
+    (Invoke-Werkmap 'documentfirma' @('-Vingerafdruk', $fpV1, '-Firma', $bouw)),
+    (Invoke-Werkmap 'documentfirma' @('-Vingerafdruk', $fpF1, '-Firma', $bouw)),
+    (Invoke-Werkmap 'documentfirma' @('-Vingerafdruk', $fpD, '-Firma', $keuken)),
+    (Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpF1, '-Nummer', 'F-001', '-Vordering', '1', '-Bedrag', '60000', '-Btw', '3600')),
+    (Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpD, '-Nummer', 'K-77', '-Bedrag', '200000', '-Btw', '42000', '-TeltMee', 'nee')))
+Test-That 'setup: the companies, roles and Facturen are stored' (@($stored | Where-Object { $_.code -ne 0 }).Count -eq 0) (($stored | ForEach-Object { Show $_ }) -join ' / ')
 
 # The rows of a table tab as the read script sees them: the row whose column A holds $first is the header.
 function Get-Rows($cells, [string]$blad, [string]$first) {
@@ -386,7 +385,7 @@ $fpV2 = 'b2' * 32
 [void](Invoke-Werkmap 'document' @('-Project', 'TS17-PRO', '-Vingerafdruk', $fpV2, '-Kopie', 'Vorderingen\vordering-2.pdf', '-Datum', '2026-06-01'))
 $r = Save-Lezing "{ `"vingerafdruk`": `"$fpV2`", `"vordering`": { `"project`": `"TS17-PRO`", `"nummer`": 2, `"regels`": [ { `"pagina`": 1, `"nummer`": `"8.1`", `"tekst`": `"Opruimen werf`", `"bedrag_cent`": 25000, `"btw_bp`": 600 } ] } }"
 Test-That 'setup: the made-up Vordering 2 is stored' ($r.code -eq 0) (Show $r)
-[void](Invoke-Db "UPDATE documenten SET firma_id = (SELECT id FROM firmas WHERE naam = 'Bouwbedrijf Test') WHERE vingerafdruk = '$fpV2';")
+[void](Invoke-Werkmap 'documentfirma' @('-Vingerafdruk', $fpV2, '-Firma', $bouw))
 $r = Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx)
 $cells = Read-Cells $xlsx
 $mm = @((Get-Rows $cells 'Meer- en minprijzen' 'Document') | Where-Object { $_['Post'] -eq 'Sloopwerk' })
@@ -519,10 +518,8 @@ Test-That 'the script is ASCII only, so PowerShell 5.1 reads it the same on ever
 # ---- totals of Facturen: an empty amount leaves the total empty; a Vervangen Factuur is left out
 $fpF2 = '6a' * 32; $fpF3 = '6b' * 32; $fpF4 = '6c' * 32
 foreach ($x in @(@($fpF2, 'oud'), @($fpF3, 'nieuw'), @($fpF4, 'leeg'))) { [void](Invoke-Werkmap 'document' @('-Project', 'TS17-PRO', '-Vingerafdruk', $x[0], '-Kopie', "Facturen\$($x[1]).pdf")) }
-[void](Invoke-Db @"
-INSERT INTO facturen (document_id, nummer, excl_btw_cent, btw_cent, telt_mee) SELECT id, 'F-OUD', 99900, 9900, 1 FROM documenten WHERE vingerafdruk = '$fpF2';
-INSERT INTO facturen (document_id, nummer, excl_btw_cent, btw_cent, telt_mee) SELECT id, 'F-NIEUW', 10000, 600, 1 FROM documenten WHERE vingerafdruk = '$fpF3';
-"@)
+[void](Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpF2, '-Nummer', 'F-OUD', '-Bedrag', '99900', '-Btw', '9900'))
+[void](Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpF3, '-Nummer', 'F-NIEUW', '-Bedrag', '10000', '-Btw', '600'))
 [void](Invoke-Werkmap 'vervangen' @('-Vingerafdruk', $fpF2, '-Nieuw', $fpF3))
 [void](Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx))
 $cells = Read-Cells $xlsx
@@ -530,7 +527,7 @@ $ov = @{}; foreach ($key in $cells.Keys) { if ($key -like 'Overzicht!*') { $ov[$
 $facRow = @($ov.Keys | Where-Object { $ov[$_] -eq 'Facturen die meetellen' })[0] -replace '^A', ''
 # 600,00 (F-001) + 100,00 (F-NIEUW) = 700,00; VAT 36,00 + 6,00 = 42,00; F-OUD is Vervangen.
 Test-That 'Facturen die meetellen leaves a Factuur of a Vervangen Document out' ($ov["B$facRow"] -eq '700.00' -and $ov["C$facRow"] -eq '42.00' -and $ov["D$facRow"] -eq '742.00') "B=$($ov["B$facRow"]) C=$($ov["C$facRow"]) D=$($ov["D$facRow"])"
-[void](Invoke-Db "INSERT INTO facturen (document_id, nummer, excl_btw_cent, btw_cent, telt_mee) SELECT id, 'F-LEEG', 5000, NULL, 1 FROM documenten WHERE vingerafdruk = '$fpF4';")
+[void](Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpF4, '-Nummer', 'F-LEEG', '-Bedrag', '5000'))
 [void](Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx))
 $cells = Read-Cells $xlsx
 Test-That 'Facturen die meetellen: an empty VAT leaves the VAT and incl. total empty' ($cells["Overzicht!B$facRow"].waarde -eq '750.00' -and -not $cells.ContainsKey("Overzicht!C$facRow") -and -not $cells.ContainsKey("Overzicht!D$facRow")) "B=$($cells["Overzicht!B$facRow"].waarde) C=$($cells["Overzicht!C$facRow"].waarde)"

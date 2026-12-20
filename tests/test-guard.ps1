@@ -77,7 +77,7 @@ $fp = 'a' * 64
 # Every verb that stores, changes or deletes asks.
 $otherVerbs = @('aanmaken', 'klant', 'firma', 'categorie', 'alias', 'project', 'coordinatiefee',
     'document', 'opslaan', 'fase', 'correctie', 'koppel', 'vervangen', 'fout', 'afhandeling', 'beantwoord',
-    'verschillend', 'excel', 'start', 'leegmaken', 'herstel')
+    'verschillend', 'excel', 'start', 'leegmaken', 'herstel', 'factuur', 'rol', 'documentfirma', 'akkoord')
 $nul = [string][char]0
 $cases = $substCases + @(
     # Review 1 of TASK-27: lezing, projectgegevens, projectcode and gelijkend only read too

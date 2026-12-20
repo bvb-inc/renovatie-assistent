@@ -49,7 +49,12 @@ param(
     [string]$Afhandeling,
     [string]$Nieuw,
     [string]$Soort,
-    [string]$Id
+    [string]$Id,
+    [string]$Firma,
+    [string]$Rol,
+    [string]$Vordering,
+    [string]$Btw,
+    [string]$TeltMee
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
@@ -63,6 +68,9 @@ $usage = "Gebruik: assistent.ps1 <opdracht> -Werkmap '<werkmap>' ...; opdrachten
     "project -Klant <nummer> -Naam [-Code] [-Adres] [-Aandeel <honderdsten %> -Telt <wat telt mee>]; " +
     "projectgegevens -Code; coordinatiefee -Code -Aandeel <honderdsten %> -Telt <wat telt mee>; " +
     "document -Project <code> -Vingerafdruk [-Origineel] [-Kopie] [-Datum jjjj-mm-dd]; " +
+    "rol -Project <code> -Firma <nummer> -Rol 'eigen bedrijf'|onderaannemer|derde; documentfirma -Vingerafdruk -Firma <nummer>; " +
+    "factuur -Vingerafdruk <factuurdocument> -Nummer <factuurnummer> [-Vordering <7 of 7.1>] [-Bedrag <excl. btw, cent>] [-Btw <cent>] [-TeltMee ja|nee]; " +
+    "akkoord -Rij <meerwerk- of minwerkpost> -Vingerafdruk <Akkoord-document>; " +
     "opslaan -Bestand <lezing.json> [-TeltNietOp]; lezing -Vingerafdruk; waarden -Project; " +
     "fase -Project <code> -Nummer <vordering: 7 of 7.1> -Fase verstuurd|goedgekeurd|gefactureerd; " +
     "correctie -Tabel posten|vorderingsregels -Rij -Veld -Waarde -Reden [-Fout]; koppel -Tabel -Rij -Post -Door Claude|gebruiker; " +
@@ -460,7 +468,8 @@ SELECT json_object('project', pr.code, 'documenten', json((SELECT json_group_arr
   'posten', json((SELECT json_group_array(json_object('id', p.id, 'pagina', p.pagina, 'nummer', p.nummer, 'tekst', p.tekst,
       $postFields, 'voorwaarden', p.voorwaarden, 'soort', p.soort,
       'meegeteld', json(CASE p.meegeteld WHEN 1 THEN 'true' ELSE 'false' END), 'waarom_niet', p.waarom_niet, 'post_id', p.post_id,
-      'gekoppeld_door', p.gekoppeld_door, 'correcties', $(Get-CorrectiesJson 'posten' 'p')) ORDER BY p.volgorde, p.id) FROM posten p WHERE p.document_id = d.id)),
+      'gekoppeld_door', p.gekoppeld_door, 'correcties', $(Get-CorrectiesJson 'posten' 'p'),
+      'akkoord', json((SELECT json_object('vingerafdruk', a.vingerafdruk, 'kopie', a.kopie_pad) FROM documenten a WHERE a.id = p.akkoord_id))) ORDER BY p.volgorde, p.id) FROM posten p WHERE p.document_id = d.id)),
   'totalen', json((SELECT json_group_array(json_object('pagina', t.pagina, 'label', t.label, 'gedrukt_cent', t.gedrukt_cent) ORDER BY t.id)
     FROM totalen t WHERE t.document_id = d.id)),
   'vordering', json((SELECT json_object('id', v.id, 'project', vp.code, 'nummer', v.nummer, 'datum', v.datum, 'fase', v.fase,
@@ -653,6 +662,13 @@ UPDATE correcties SET documentwaarde = (SELECT CAST(x.$field AS TEXT) FROM $tabl
 # row: a Correctie waits without a row; a link to a Post is named in the question. Nothing is removed silently.
 function Get-QuestionSql([string]$table, [string]$today, [long]$docId) {
     $line = Get-LineJson $table 'x'
+    # The Akkoord of a meerwerk or minwerk Post (posten only) is named in the question as well.
+    $akkoord = ''
+    if ($table -eq 'posten') {
+        $akkoord = "INSERT INTO vragen (soort, document_id, gegevens, gesteld_op)`n" +
+            "  SELECT 'akkoord', $docId, json_object('regel', json($line), 'akkoord', json_object('vingerafdruk', a.vingerafdruk, 'kopie', a.kopie_pad)), '$today'`n" +
+            "  FROM posten x JOIN documenten a ON a.id = x.akkoord_id WHERE x.id IN (SELECT id FROM temp.weg_posten) ORDER BY x.id;"
+    }
     return @"
 INSERT INTO vragen (soort, document_id, correctie_id, gegevens, gesteld_op)
   SELECT 'correctie', $docId, c.id, json_object('regel', json($line), 'veld', c.veld, 'documentwaarde', CAST(c.documentwaarde AS INTEGER),
@@ -663,6 +679,7 @@ UPDATE correcties SET rij_id = NULL WHERE tabel = '$table' AND rij_id IN (SELECT
 INSERT INTO vragen (soort, document_id, gegevens, gesteld_op)
   SELECT 'koppeling', $docId, json_object('regel', json($line), 'post', json($(Get-LineJson 'posten' 'p')), 'gekoppeld_door', x.gekoppeld_door), '$today'
   FROM $table x JOIN posten p ON p.id = x.post_id WHERE x.id IN (SELECT id FROM temp.weg_$table) ORDER BY x.id;
+$akkoord
 "@
 }
 
@@ -1317,6 +1334,22 @@ CREATE TRIGGER IF NOT EXISTS vordering_met_fase BEFORE DELETE ON vorderingen
 CREATE TRIGGER IF NOT EXISTS vordering_met_factuur BEFORE DELETE ON vorderingen
   WHEN EXISTS (SELECT 1 FROM facturen WHERE vordering_id = OLD.id) BEGIN SELECT RAISE(ABORT, 'vordering_met_factuur'); END;
 '@).Replace('NUMMERREGEL', ($nummerRegel -f 'nummer'))
+# The table vragen: in the schema, and once more in the upgrade of an older database (a new soort needs a new table).
+$vragenSql = @'
+-- Questions for the user that a script raised (DB-05, DB-09): a decision without its line, or a replacing Document
+-- with another value. gegevens: JSON with both sides. Open while antwoord is empty.
+CREATE TABLE IF NOT EXISTS vragen (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  soort TEXT NOT NULL CHECK (soort IN ('correctie', 'koppeling', 'andere waarde', 'verschillend', 'akkoord')),
+  document_id INTEGER NOT NULL REFERENCES documenten (id),
+  correctie_id INTEGER REFERENCES correcties (id),
+  gegevens TEXT NOT NULL,
+  gesteld_op TEXT NOT NULL,
+  antwoord TEXT,
+  beantwoord_op TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS vragen_open ON vragen (id) WHERE antwoord IS NULL;
+'@
 
 $schema = @'
 CREATE TABLE IF NOT EXISTS instellingen (
@@ -1395,7 +1428,8 @@ CREATE TABLE IF NOT EXISTS posten (
   soort TEXT NOT NULL DEFAULT 'offerte' CHECK (soort IN ('offerte', 'meerwerk', 'minwerk')),
   meegeteld INTEGER NOT NULL DEFAULT 1 CHECK (meegeteld IN (0, 1)),
   waarom_niet TEXT,
-  pagina INTEGER
+  pagina INTEGER,
+  akkoord_id INTEGER REFERENCES documenten (id)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS posten_document ON posten (document_id);
 '@ + $vorderingenSql + @'
@@ -1466,19 +1500,7 @@ CREATE TABLE IF NOT EXISTS correcties (
 CREATE INDEX IF NOT EXISTS correcties_rij ON correcties (tabel, rij_id);
 CREATE INDEX IF NOT EXISTS correcties_open ON correcties (tabel, rij_id) WHERE gesloten_door_id IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS correcties_een_per_veld ON correcties (tabel, rij_id, veld) WHERE staat <> 'ingetrokken';
--- Questions for the user that a script raised (DB-05, DB-09): a decision without its line, or a replacing Document
--- with another value. gegevens: JSON with both sides. Open while antwoord is empty.
-CREATE TABLE IF NOT EXISTS vragen (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  soort TEXT NOT NULL CHECK (soort IN ('correctie', 'koppeling', 'andere waarde', 'verschillend')),
-  document_id INTEGER NOT NULL REFERENCES documenten (id),
-  correctie_id INTEGER REFERENCES correcties (id),
-  gegevens TEXT NOT NULL,
-  gesteld_op TEXT NOT NULL,
-  antwoord TEXT,
-  beantwoord_op TEXT
-) STRICT;
-CREATE INDEX IF NOT EXISTS vragen_open ON vragen (id) WHERE antwoord IS NULL;
+'@ + $vragenSql + @'
 -- DB-10: two look-alike lines that are two different things (a decision of the user or Claude): line a (posten or
 -- vorderingsregels) and Post post_id. A side is empty only after a re-read removed that line (then a question).
 CREATE TABLE IF NOT EXISTS verschillend (
@@ -1493,15 +1515,18 @@ CREATE INDEX IF NOT EXISTS verschillend_a ON verschillend (a_tabel, a_id);
 CREATE INDEX IF NOT EXISTS verschillend_post ON verschillend (post_id);
 '@
 
-# DB-11: the layout of this script is version 1 (PRAGMA user_version). A database in an older layout is upgraded at the
-# first verb, in one transaction, or nothing changes: vorderingsregels gets meegeteld (1 for every line) and
-# waarom_niet; vorderingen is copied into the new table with its number as text, then its triggers come back. The
-# foreign keys are off during the copy (so dropping the old table removes no line), and checked before COMMIT.
-$layoutVersion = 1
+# DB-11: the layout of this script is version 2 (PRAGMA user_version). A database in an older layout is upgraded at the
+# first verb, in one transaction, or nothing changes. Version 1: vorderingsregels gets meegeteld (1 for every line) and
+# waarom_niet; vorderingen is copied into the new table with its number as text, then its triggers come back.
+# Version 2: posten gets akkoord_id (the Akkoord Document of a meerwerk or minwerk Post); vragen is copied into a new
+# table that also takes the soort akkoord. The foreign keys are off during a copy (so dropping the old table removes
+# no line), and checked before COMMIT.
+$layoutVersion = 2
 function Update-Database {
     $info = (Invoke-Change ("SELECT (SELECT user_version FROM pragma_user_version) || '|' || (SELECT count(*) FROM pragma_table_info('vorderingsregels') WHERE name = 'meegeteld') || '|' || " +
-        "coalesce((SELECT type FROM pragma_table_info('vorderingen') WHERE name = 'nummer'), '');")).Trim()
-    $version, $hasFlag, $numberType = $info.Split('|')
+        "coalesce((SELECT type FROM pragma_table_info('vorderingen') WHERE name = 'nummer'), '') || '|' || (SELECT count(*) FROM pragma_table_info('posten') WHERE name = 'akkoord_id') || '|' || " +
+        "(SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'vragen' AND sql LIKE '%''akkoord''%');")).Trim()
+    $version, $hasFlag, $numberType, $hasAkkoord, $asksAkkoord = $info.Split('|')
     if ([long]$version -ge $layoutVersion -or -not $numberType) { return }
     if ($numberType -ne 'TEXT') {
         # A number the new layout refuses would stop the copy: name those Vorderingen first, and change nothing.
@@ -1530,6 +1555,21 @@ DROP TABLE vorderingen;
 ALTER TABLE vorderingen_nieuw RENAME TO vorderingen;
 '@)
         [void]$sql.AppendLine($triggers)
+    }
+    if ($hasAkkoord -eq '0') { [void]$sql.AppendLine('ALTER TABLE posten ADD COLUMN akkoord_id INTEGER REFERENCES documenten (id);') }
+    if ($asksAkkoord -eq '0') {
+        [void]$sql.AppendLine(($vragenSql -replace 'CREATE TABLE IF NOT EXISTS vragen \(', 'CREATE TABLE vragen_nieuw (' -replace '(?m)^CREATE INDEX.*$', ''))
+        [void]$sql.AppendLine(@'
+INSERT INTO vragen_nieuw (id, soort, document_id, correctie_id, gegevens, gesteld_op, antwoord, beantwoord_op)
+  SELECT id, soort, document_id, correctie_id, gegevens, gesteld_op, antwoord, beantwoord_op FROM vragen ORDER BY id;
+CREATE TEMP TABLE vragen_teller AS SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'vragen'), 0) AS seq;
+DROP TABLE vragen;
+ALTER TABLE vragen_nieuw RENAME TO vragen;
+-- AUTOINCREMENT: a question number is never given twice, also not after the copy.
+INSERT INTO sqlite_sequence (name, seq) SELECT 'vragen', 0 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'vragen');
+UPDATE sqlite_sequence SET seq = max(seq, (SELECT seq FROM temp.vragen_teller)) WHERE name = 'vragen';
+'@)
+        [void]$sql.AppendLine(($vragenSql -replace '(?s)^.*?\) STRICT;', ''))
     }
     [void]$sql.AppendLine('CREATE TEMP TABLE sleutels_heel (n INTEGER CHECK (n = 0)); INSERT INTO temp.sleutels_heel SELECT count(*) FROM pragma_foreign_key_check;')
     [void]$sql.AppendLine("PRAGMA user_version = $layoutVersion;")
@@ -1761,6 +1801,19 @@ function New-XlDocument($vingerafdruk, $kopie, [bool]$grey = $false) {
     return New-XlText $name $style $link
 }
 
+# Plan section 9: the Akkoord cell of one row of Meer- en minprijzen, from its lines of posten (@{ p; d }): the
+# Akkoord of each meerwerk or minwerk line, or 'geen Akkoord'. One Akkoord for all: its name with a link to its copy
+# (New-XlDocument, under its link rules); more than one: their names, without a link. No meerwerk or minwerk: empty.
+function Get-XlAkkoord($lines) {
+    $own = @($lines | Where-Object { $_ -and $_.p.soort -ne 'offerte' })
+    if ($own.Count -eq 0) { return $null }
+    $keys = @($own | ForEach-Object { if ($_.p.akkoord) { [string]$_.p.akkoord.vingerafdruk } else { '' } } | Select-Object -Unique)
+    $first = @($own | Where-Object { $_.p.akkoord })[0]
+    if ($keys.Count -eq 1) { if ($first) { return New-XlDocument $first.p.akkoord.vingerafdruk $first.p.akkoord.kopie } else { return New-XlText 'geen Akkoord' } }
+    $names = @($own | ForEach-Object { if ($_.p.akkoord) { (New-XlDocument $_.p.akkoord.vingerafdruk $_.p.akkoord.kopie).v } else { 'geen Akkoord' } } | Select-Object -Unique)
+    return New-XlText ($names -join '; ')
+}
+
 # Whole hundredths as Dutch text (1234,56), for an amount inside a sentence.
 function Format-Euro($value) { if ($null -eq $value) { return '' }; return (Format-Hundredths ([long]$value)).Replace('.', ',') }
 
@@ -1872,10 +1925,10 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
 
     # Meer- en minprijzen: per Post, the Offerte amount against the final amount (the newest line that counts as it,
     # plus its meerwerk, minus its minwerk); a Post that changed, or meerwerk or minwerk of its own.
-    $meermin = New-Blad 'Meer- en minprijzen' @(30, 10, 40, 16, 16, 16, 8, 40)
+    $meermin = New-Blad 'Meer- en minprijzen' @(30, 10, 40, 16, 16, 16, 8, 40, 30)
     Add-Rij $meermin @((New-XlText "Meer- en minprijzen $($info.code)" 'titel'))
-    Add-Rij $meermin @((New-XlText 'Offerte = de prijs van de Post in haar Offerte; Eindstand = de nieuwste regel die als deze Post telt, met haar meer- en minwerk. Bedragen excl. btw.'))
-    Add-Rij $meermin @('Document', 'Nummer', 'Post', 'Offerte', 'Eindstand', 'Verschil', 'Type', 'Eindstand uit' | ForEach-Object { New-XlText $_ 'kop' })
+    Add-Rij $meermin @((New-XlText 'Offerte = de prijs van de Post in haar Offerte; Eindstand = de nieuwste regel die als deze Post telt, met haar meer- en minwerk. Akkoord: het Akkoord van dat meer- en minwerk. Bedragen excl. btw.'))
+    Add-Rij $meermin @('Document', 'Nummer', 'Post', 'Offerte', 'Eindstand', 'Verschil', 'Type', 'Eindstand uit', 'Akkoord' | ForEach-Object { New-XlText $_ 'kop' })
     foreach ($pt in $t.posten) {
         $top = $book.posten[[long]$pt.id]
         if (-not $top.p.meegeteld -or $null -eq $top.p.prijs_cent) { continue }
@@ -1894,7 +1947,8 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
         $diff = $final - $offer
         Add-Rij $meermin @((New-XlDocument $top.d.vingerafdruk $top.d.kopie), (New-XlText $top.p.nummer), (New-XlText $top.p.tekst), (New-XlCent $offer),
             (New-XlCent $final), (New-XlCent $diff), (New-XlText $(if ($diff -gt 0) { 'Meer' } elseif ($diff -lt 0) { 'Min' } else { '=' })),
-            (New-XlText $(if ($from.Count) { ($from | Select-Object -Unique) -join '; ' } else { 'Offerte' })))
+            (New-XlText $(if ($from.Count) { ($from | Select-Object -Unique) -join '; ' } else { 'Offerte' })),
+            (Get-XlAkkoord (@($top) + $linked)))
     }
 
     # Facturen (XLS-02): one row per Vordering with its Factuur, Van (company and role) and telt mee; then the Facturen
@@ -2372,6 +2426,98 @@ FROM projecten p JOIN klanten k ON k.id = p.klant_id WHERE p.id = $projectId;
         $id = (Invoke-Change ("INSERT INTO documenten (project_id, vingerafdruk, origineel_pad, kopie_pad, datum) VALUES ($values); SELECT last_insert_rowid();")).Trim()
         [Console]::Out.WriteLine("Document $id geregistreerd bij Project '$Project'.")
     }
+    'rol' {
+        # ARC-05: a company has one role per Project (eigen bedrijf, onderaannemer or derde); a new role replaces the
+        # old one. The Van column of the report shows it (XLS-02).
+        $roles = [ordered]@{ 'eigen bedrijf' = 'Eigen bedrijf'; 'onderaannemer' = 'Onderaannemer'; 'derde' = 'Derde' }
+        $key = ([string]$Rol).Trim().ToLowerInvariant()
+        if (-not $roles.Contains($key)) { Stop-Assistent "Niet gedaan: -Rol '$Rol' kan niet; kies eigen bedrijf, onderaannemer of derde." }
+        $firmaId = ConvertTo-Whole $Firma 'Firma'
+        $projectId = Get-ProjectId $Project
+        $out = (Invoke-Change @"
+BEGIN IMMEDIATE;
+SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM firmas WHERE id = $firmaId) THEN 'er is geen Firma $firmaId' ELSE 'ok' END;
+INSERT INTO rollen (project_id, firma_id, rol) SELECT $projectId, $firmaId, '$($roles[$key])' WHERE EXISTS (SELECT 1 FROM firmas WHERE id = $firmaId)
+  ON CONFLICT (project_id, firma_id) DO UPDATE SET rol = excluded.rol;
+SELECT naam FROM firmas WHERE id = $firmaId;
+COMMIT;
+"@).Trim() -split "`r?`n"
+        if ($out[0] -ne 'ok') { Stop-Assistent "Niet gedaan: $($out[0]). Er is niets veranderd." }
+        [Console]::Out.WriteLine("Firma $firmaId '$(($out | Select-Object -Skip 1) -join ' ')' is $key op Project '$Project'.")
+    }
+    'documentfirma' {
+        # ARC-05: the company a Document comes from; the Van column of the report shows it with its role (XLS-02).
+        if ($Vingerafdruk -notmatch '^[0-9A-Fa-f]{64}\z') { Stop-Assistent "Niet gedaan: de vingerafdruk is geen SHA-256. $usage" }
+        $firmaId = ConvertTo-Whole $Firma 'Firma'
+        $fp = ConvertTo-SqlText $Vingerafdruk.ToLowerInvariant()
+        $out = (Invoke-Change @"
+BEGIN IMMEDIATE;
+SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM documenten WHERE vingerafdruk = $fp) THEN 'er is geen Document met vingerafdruk $Vingerafdruk'
+  WHEN NOT EXISTS (SELECT 1 FROM firmas WHERE id = $firmaId) THEN 'er is geen Firma $firmaId' ELSE 'ok' END;
+UPDATE documenten SET firma_id = $firmaId WHERE vingerafdruk = $fp AND EXISTS (SELECT 1 FROM firmas WHERE id = $firmaId);
+SELECT d.id FROM documenten d WHERE d.vingerafdruk = $fp;
+SELECT naam FROM firmas WHERE id = $firmaId;
+COMMIT;
+"@).Trim() -split "`r?`n"
+        if ($out[0] -ne 'ok') { Stop-Assistent "Niet gedaan: $($out[0]). Er is niets veranderd." }
+        [Console]::Out.WriteLine("Document $($out[1]) komt van Firma ${firmaId}: '$(($out | Select-Object -Skip 2) -join ' ')'.")
+    }
+    'factuur' {
+        # XLS-02: a Factuur in Document -Vingerafdruk, linked to Vordering -Vordering of that Document's Project (none:
+        # a Voorschot or a Derde's Factuur). The same Document and Factuur number stored again updates its row.
+        if ($Vingerafdruk -notmatch '^[0-9A-Fa-f]{64}\z') { Stop-Assistent "Niet gedaan: de vingerafdruk is geen SHA-256. $usage" }
+        if (-not $Nummer -or -not $Nummer.Trim()) { Stop-Assistent "Niet gedaan: geef het Factuurnummer met -Nummer. $usage" }
+        if ($Vordering -and $Vordering -cnotmatch $vorderingnummer) { Stop-Assistent "Niet gedaan: Vordering '$Vordering' is geen Vorderingnummer; geef het zoals het staat opgeslagen (7, 7.1)." }
+        $excl = if ($Bedrag) { [string](ConvertTo-Whole $Bedrag 'Bedrag (excl. btw, in hele cent)') } else { 'NULL' }
+        $vat = if ($Btw) { [string](ConvertTo-Whole $Btw 'Btw (in hele cent)') } else { 'NULL' }
+        $counts = switch -CaseSensitive ([string]$TeltMee) { '' { '1' } 'ja' { '1' } 'nee' { '0' } default { Stop-Assistent "Niet gedaan: -TeltMee '$TeltMee' kan niet; kies ja of nee." } }
+        $fp = ConvertTo-SqlText $Vingerafdruk.ToLowerInvariant()
+        $doc = "(SELECT id FROM documenten WHERE vingerafdruk = $fp)"
+        $claim = if ($Vordering) { "(SELECT v.id FROM vorderingen v JOIN documenten d ON d.project_id = v.project_id WHERE d.vingerafdruk = $fp AND v.nummer = $(ConvertTo-SqlText $Vordering))" } else { 'NULL' }
+        $check = "CASE WHEN $doc IS NULL THEN 'er is geen Document met vingerafdruk $Vingerafdruk'" +
+            $(if ($Vordering) { " WHEN $claim IS NULL THEN 'het Project van dit Document heeft geen Vordering $Vordering'" } else { '' }) + " ELSE 'ok' END"
+        $same = "document_id = $doc AND nummer = $(ConvertTo-SqlText $Nummer)"
+        $out = (Invoke-Change @"
+BEGIN IMMEDIATE;
+SELECT $check;
+SELECT CASE WHEN EXISTS (SELECT 1 FROM facturen WHERE $same) THEN 'weer' ELSE 'nieuw' END;
+UPDATE facturen SET vordering_id = $claim, excl_btw_cent = $excl, btw_cent = $vat, telt_mee = $counts
+  WHERE id = (SELECT min(id) FROM facturen WHERE $same) AND ($check) = 'ok';
+INSERT INTO facturen (document_id, vordering_id, nummer, excl_btw_cent, btw_cent, telt_mee)
+  SELECT $doc, $claim, $(ConvertTo-SqlText $Nummer), $excl, $vat, $counts WHERE ($check) = 'ok' AND NOT EXISTS (SELECT 1 FROM facturen WHERE $same);
+COMMIT;
+"@).Trim() -split "`r?`n"
+        if ($out[0] -ne 'ok') { Stop-Assistent "Niet gedaan: $($out[0]). Er is niets veranderd." }
+        $what = "Factuur '$Nummer'" + $(if ($Vordering) { " bij Vordering $Vordering" } else { ' zonder Vordering' }) + "; telt mee: $(if ($counts -eq '1') { 'ja' } else { 'nee' })"
+        if ($out[1] -eq 'weer') { [Console]::Out.WriteLine("$what bestond al en is bijgewerkt.") }
+        else { [Console]::Out.WriteLine("$what opgeslagen.") }
+    }
+    'akkoord' {
+        # Plan section 9: the Akkoord of a meerwerk or minwerk Post (-Rij, a line of posten) is Document -Vingerafdruk
+        # of the same Project, such as a mail of the Klant. A decision: a re-read keeps it, or asks (DB-09). A new
+        # Akkoord on the same line replaces the old one. Meer- en minprijzen shows it.
+        if ($Vingerafdruk -notmatch '^[0-9A-Fa-f]{64}\z') { Stop-Assistent "Niet gedaan: de vingerafdruk is geen SHA-256. $usage" }
+        $row = ConvertTo-Whole $Rij 'Rij'
+        $fp = ConvertTo-SqlText $Vingerafdruk.ToLowerInvariant()
+        $doc = "(SELECT id FROM documenten WHERE vingerafdruk = $fp)"
+        $check = @"
+CASE
+  WHEN NOT EXISTS (SELECT 1 FROM posten WHERE id = $row) THEN 'er is geen Post met rij $row'
+  WHEN (SELECT soort FROM posten WHERE id = $row) NOT IN ('meerwerk', 'minwerk') THEN 'rij $row is geen meerwerk of minwerk; alleen meerwerk of minwerk krijgt een Akkoord'
+  WHEN $doc IS NULL THEN 'er is geen Document met vingerafdruk $Vingerafdruk'
+  WHEN (SELECT project_id FROM documenten WHERE id = $doc) <> $(Get-RowProjectSql 'posten' $row) THEN 'het Document en de Post horen bij een ander Project'
+  ELSE 'ok' END
+"@
+        $out = (Invoke-Change @"
+BEGIN IMMEDIATE;
+SELECT $check;
+UPDATE posten SET akkoord_id = $doc WHERE id = $row AND ($check) = 'ok';
+SELECT coalesce(a.kopie_pad, substr(a.vingerafdruk, 1, 12)) FROM posten p JOIN documenten a ON a.id = p.akkoord_id WHERE p.id = $row;
+COMMIT;
+"@).Trim() -split "`r?`n"
+        if ($out[0] -ne 'ok') { Stop-Assistent "Niet gedaan: $($out[0]). Er is niets veranderd." }
+        [Console]::Out.WriteLine("Akkoord van Post ${row}: '$($out[1])'.")
+    }
     'opslaan' { Save-Lezing $Bestand }
     'waarden' { [Console]::Out.WriteLine((Get-WaardenJson (Get-ProjectId $Project))) }
     'totalen' {
@@ -2490,6 +2636,9 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
     WHEN 'verschillend' THEN 'De regel ' || coalesce(q.gegevens ->> '$.regel.nummer', '') || ' ' || (q.gegevens ->> '$.regel.tekst') ||
       ' en Post ' || coalesce(q.gegevens ->> '$.post.nummer', '') || ' ' || coalesce(q.gegevens ->> '$.post.tekst', '') ||
       ' waren als verschillend gemarkeerd; een van beide staat niet meer in de nieuwe lezing. Kijk opnieuw (gelijkend).'
+    WHEN 'akkoord' THEN 'De regel ' || coalesce(q.gegevens ->> '$.regel.nummer', '') || ' ' || (q.gegevens ->> '$.regel.tekst') ||
+      ' had als Akkoord ' || coalesce(q.gegevens ->> '$.akkoord.kopie', substr(q.gegevens ->> '$.akkoord.vingerafdruk', 1, 12)) ||
+      '; ze staat niet meer in de nieuwe lezing. Bij welke regel hoort dat Akkoord nu? Koppel het opnieuw (akkoord).'
     ELSE 'Correctie ' || q.correctie_id || ': de gebruiker gaf ' || (q.gegevens ->> '$.veld') || ' ' || (q.gegevens ->> '$.eigen_waarde') ||
       ' (' || (q.gegevens ->> '$.datum') || '); ' || CASE q.gegevens ->> '$.grond' WHEN 'herlezing' THEN 'een nieuwe lezing van het Document'
       ELSE 'het nieuwe Document' END || ' zegt ' || coalesce(q.gegevens ->> '$.nieuwe_waarde', 'niets') ||
