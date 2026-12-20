@@ -291,6 +291,15 @@ $broken = New-Bytes 'stuk.pdf' "%PDF-1.7`nnothing here`n"
 $fake = New-Bytes 'geen.pdf' 'just text'
 $t = Get-Json (Invoke-Tel @($plain3, $broken, $fake))
 Test-That 'DLG-01 tel: a PDF whose pages cannot be counted is unknown, and the job goes to a helper' ($null -eq (Get-Pages $t $broken) -and $null -eq (Get-Pages $t $fake) -and $t.onbekend -eq 2 -and $t.advies -eq 'helper') "$($t | ConvertTo-Json -Compress -Depth 4)"
+# An object stream whose data is no deflate data, and a PDF that another program holds locked: both unknown.
+$badPack = New-Bytes 'kapot-gepakt.pdf' ("%PDF-1.5`n1 0 obj`n<< /Type /ObjStm /N 2 /First 8 /Filter /FlateDecode /Length 12 >>`nstream`r`n" + [char]0xFF + [char]0xFF + "no deflate here`r`nendstream`nendobj`n%%EOF`n")
+$lockedPdf = New-PlainPdf 'op-slot.pdf' 2
+$lockedPhoto = New-Bytes 'op-slot.jpg' 'made-up'
+$lock1 = New-Object IO.FileStream $lockedPdf, ([IO.FileMode]::Open), ([IO.FileAccess]::Read), ([IO.FileShare]::None)
+$lock2 = New-Object IO.FileStream $lockedPhoto, ([IO.FileMode]::Open), ([IO.FileAccess]::Read), ([IO.FileShare]::None)
+try { $t = Get-Json (Invoke-Tel @($badPack, $lockedPdf, $lockedPhoto)) } finally { $lock1.Dispose(); $lock2.Dispose() }
+Test-That 'DLG-01 tel: a broken object stream and a locked PDF are unknown; a locked photo is one page' ($null -eq (Get-Pages $t $badPack) -and $null -eq (Get-Pages $t $lockedPdf) -and
+    (Get-Pages $t $lockedPhoto) -eq 1 -and $t.advies -eq 'helper') "$($t | ConvertTo-Json -Compress -Depth 4)"
 $r = Invoke-Tel @($plain3, (Join-Path $job 'bestaat-niet.pdf'))
 Test-That 'DLG-01 tel: a missing file is refused, naming it' ($r.code -eq 1 -and $r.out -match 'bestaat-niet\.pdf') (Show $r)
 $r = Invoke-Tel @('\\server\share\x.pdf')
