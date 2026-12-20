@@ -72,7 +72,7 @@ $usage = "Gebruik: assistent.ps1 <opdracht> -Werkmap '<werkmap>' ...; opdrachten
     "zoeklijst -Soort klant|project|firma|categorie -Bestand <lijst: JSON-lijst of een naam per regel> | -Lijst <een naam per regel>;" +
     "alias -Soort klant|project|firma|categorie -Id <nummer> -Naam <spelling>; projectcode -Adres; " +
     "project -Klant <nummer> -Naam [-Code] [-Adres] [-Aandeel <honderdsten %> -Telt <wat telt mee>]; " +
-    "projectgegevens -Code; coordinatiefee -Code -Aandeel <honderdsten %> -Telt <wat telt mee>; " +
+    "projectgegevens -Code; documenten -Project <code>; coordinatiefee -Code -Aandeel <honderdsten %> -Telt <wat telt mee>; " +
     "document -Project <code> -Vingerafdruk [-Origineel] [-Kopie] [-Datum jjjj-mm-dd]; " +
     "rol -Project <code> -Firma <nummer> -Rol 'eigen bedrijf'|onderaannemer|derde; documentfirma -Vingerafdruk -Firma <nummer>; " +
     "factuur -Vingerafdruk <factuurdocument> -Nummer <factuurnummer> [-NieuwNummer <juist nummer>] [-Vordering <7 of 7.1>] [-Bedrag <excl. btw, cent>] [-Btw <cent>] [-TeltMee ja|nee]; " +
@@ -405,8 +405,11 @@ function Get-Gaps($lines, $totals) {
             $rates = @($named | ForEach-Object { [long]$_.Groups[1].Value * 100 + $(if ($_.Groups[2].Success) { [long]$_.Groups[2].Value.PadRight(2, '0') } else { 0 }) })
             $scope = @($lines | Where-Object { $null -ne $_.btw_bp -and $rates -contains [long]$_.btw_bp })
         }
+        # A total of a Postgroep (LZR-01) covers the counted lines of that Postgroep only, on whatever page.
+        $group = [string]$t.postgroep
+        if ($group) { $scope = @($scope | Where-Object { [string]$_.postgroep -ceq $group }) }
         $sets = @(, $scope)
-        if ($null -ne $t.pagina) {
+        if ($null -ne $t.pagina -and -not $group) {
             $sets += , @($scope | Where-Object { $_.pagina -eq $t.pagina })
             $sets += , @($scope | Where-Object { $null -ne $_.pagina -and $_.pagina -le $t.pagina })
         }
@@ -432,17 +435,17 @@ function Get-Gaps($lines, $totals) {
         }
         # The gap is shown against the sum of the label's kind (excl. when any) over its page (or the Document).
         $plain = (Get-Sums $sets[-1])[$kinds[0]]
-        if ($null -ne $t.pagina) { $plain = (Get-Sums $sets[1])[$kinds[0]] }
+        if ($null -ne $t.pagina -and -not $group) { $plain = (Get-Sums $sets[1])[$kinds[0]] }
         $gaps += [pscustomobject]@{ pagina = $t.pagina; label = $t.label; gedrukt = $printed; regels = $plain; verschil = $printed - $plain; telt = $false }
     }
     return $gaps
 }
 
 # One counted line for Get-Gaps; an empty amount counts as 0.
-function New-Line($pagina, $bedrag, $btw, $korting, [bool]$minwerk) {
+function New-Line($pagina, $bedrag, $btw, $korting, [bool]$minwerk, $postgroep = $null) {
     $amount = if ($null -eq $bedrag) { [long]0 } else { [long]$bedrag }
     if ($minwerk) { $amount = -[Math]::Abs($amount) }
-    return [pscustomobject]@{ pagina = $pagina; bedrag = $amount; btw_bp = $btw; korting_bp = $korting }
+    return [pscustomobject]@{ pagina = $pagina; bedrag = $amount; btw_bp = $btw; korting_bp = $korting; postgroep = $postgroep }
 }
 
 # One Dutch line per gap.
@@ -504,14 +507,15 @@ SELECT json_object('project', pr.code, 'documenten', json((SELECT json_group_arr
   'id', d.id, 'vingerafdruk', d.vingerafdruk, 'kopie', d.kopie_pad, 'datum', d.datum, 'staat', d.staat, 'leesstaat', d.leesstaat,
   'vervangen_door', (SELECT vingerafdruk FROM documenten WHERE id = d.vervangen_door_id),
   'posten', json((SELECT json_group_array(json_object('id', p.id, 'pagina', p.pagina, 'nummer', p.nummer, 'tekst', p.tekst,
-      $postFields, 'voorwaarden', p.voorwaarden, 'soort', p.soort,
+      'postgroep', p.postgroep, 'hoeveelheid', p.hoeveelheid, 'eenheidsprijs_cent', p.eenheidsprijs_cent, $postFields, 'voorwaarden', p.voorwaarden, 'soort', p.soort,
       'meegeteld', json(CASE p.meegeteld WHEN 1 THEN 'true' ELSE 'false' END), 'waarom_niet', p.waarom_niet, 'post_id', p.post_id,
       'gekoppeld_door', p.gekoppeld_door, 'correcties', $(Get-CorrectiesJson 'posten' 'p'),
       'akkoord', json((SELECT json_object('vingerafdruk', a.vingerafdruk, 'kopie', a.kopie_pad) FROM documenten a WHERE a.id = p.akkoord_id))) ORDER BY p.volgorde, p.id) FROM posten p WHERE p.document_id = d.id)),
-  'totalen', json((SELECT json_group_array(json_object('pagina', t.pagina, 'label', t.label, 'gedrukt_cent', t.gedrukt_cent) ORDER BY t.id)
+  'totalen', json((SELECT json_group_array(json_object('pagina', t.pagina, 'postgroep', t.postgroep, 'label', t.label, 'gedrukt_cent', t.gedrukt_cent) ORDER BY t.id)
     FROM totalen t WHERE t.document_id = d.id)),
   'vordering', json((SELECT json_object('id', v.id, 'project', vp.code, 'nummer', v.nummer, 'datum', v.datum, 'fase', v.fase,
-      'regels', json((SELECT json_group_array(json_object('id', r.id, 'pagina', r.pagina, 'nummer', r.nummer, 'tekst', r.tekst, $regelFields,
+      'regels', json((SELECT json_group_array(json_object('id', r.id, 'pagina', r.pagina, 'nummer', r.nummer, 'tekst', r.tekst,
+        'postgroep', r.postgroep, 'hoeveelheid', r.hoeveelheid, 'eenheidsprijs_cent', r.eenheidsprijs_cent, $regelFields,
         'meegeteld', json(CASE r.meegeteld WHEN 1 THEN 'true' ELSE 'false' END), 'waarom_niet', r.waarom_niet,
         'post_id', r.post_id, 'gekoppeld_door', r.gekoppeld_door, 'correcties', $(Get-CorrectiesJson 'vorderingsregels' 'r')) ORDER BY r.volgorde, r.id)
         FROM vorderingsregels r WHERE r.vordering_id = v.id)))
@@ -826,16 +830,16 @@ function Get-CheckFailures([long]$projectId) {
     $failures = @()
     $docs = (Invoke-Change @"
 SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', d.id, 'naam', coalesce(d.kopie_pad, substr(d.vingerafdruk, 1, 12)),
-  'regels', json((SELECT json_group_array(json_object('pagina', pagina, 'bedrag', prijs_cent, 'btw_bp', btw_bp, 'korting_bp', korting_bp, 'soort', soort))
+  'regels', json((SELECT json_group_array(json_object('pagina', pagina, 'bedrag', prijs_cent, 'btw_bp', btw_bp, 'korting_bp', korting_bp, 'soort', soort, 'postgroep', postgroep))
     FROM posten WHERE document_id = d.id AND meegeteld = 1)),
-  'vorderingsregels', json((SELECT json_group_array(json_object('pagina', r.pagina, 'bedrag', r.bedrag_cent, 'btw_bp', r.btw_bp))
+  'vorderingsregels', json((SELECT json_group_array(json_object('pagina', r.pagina, 'bedrag', r.bedrag_cent, 'btw_bp', r.btw_bp, 'postgroep', r.postgroep))
     FROM vorderingsregels r JOIN vorderingen v ON v.id = r.vordering_id WHERE v.document_id = d.id AND r.meegeteld = 1)),
-  'totalen', json((SELECT json_group_array(json_object('pagina', pagina, 'label', label, 'gedrukt', gedrukt_cent)) FROM totalen WHERE document_id = d.id))) AS x
+  'totalen', json((SELECT json_group_array(json_object('pagina', pagina, 'label', label, 'gedrukt', gedrukt_cent, 'postgroep', postgroep)) FROM totalen WHERE document_id = d.id))) AS x
   FROM documenten d WHERE d.project_id = $projectId AND d.leesstaat <> 'niet gelezen' ORDER BY d.id);
 "@).Trim() | ConvertFrom-Json
     foreach ($doc in @($docs | ForEach-Object { $_ })) {
-        $lines = @($doc.regels | ForEach-Object { New-Line $_.pagina $_.bedrag $_.btw_bp $_.korting_bp ($_.soort -eq 'minwerk') })
-        $lines += @($doc.vorderingsregels | ForEach-Object { New-Line $_.pagina $_.bedrag $_.btw_bp $null $false })
+        $lines = @($doc.regels | ForEach-Object { New-Line $_.pagina $_.bedrag $_.btw_bp $_.korting_bp ($_.soort -eq 'minwerk') $_.postgroep })
+        $lines += @($doc.vorderingsregels | ForEach-Object { New-Line $_.pagina $_.bedrag $_.btw_bp $null $false $_.postgroep })
         foreach ($g in (Get-Gaps $lines @($doc.totalen | ForEach-Object { $_ }))) {
             if ($g.telt) { $script:roundingNotes += "Document $($doc.id) ($($doc.naam)) telt op, met afrondingsverschil: $(Format-Gap $g)." }
             else { $failures += "Document $($doc.id) ($($doc.naam)) telt niet op: $(Format-Gap $g)." }
@@ -865,7 +869,8 @@ SELECT 'Post ' || p.id || ' (' || trim(coalesce(p.nummer, '') || ' ' || p.tekst)
 function Save-Lezing([string]$path) {
     if (-not $path -or -not (Test-FullPath $path) -or -not [IO.File]::Exists($path)) { Stop-Assistent "Niet gedaan: geef met -Bestand het volledige pad van een bestaand lezingbestand. $usage" }
     try { $l = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { Stop-Assistent "Niet gedaan: '$path' is geen geldige JSON." }
-    [void](Get-Fields $l 'de lezing' ([ordered]@{ vingerafdruk = 'text!'; posten = 'list'; totalen = 'list'; vordering = 'object' }))
+    # uit_foto (LZR-04): the Lezer read a photo or scan; the Document gets the mark Uit foto (a false never clears it).
+    $top = Get-Fields $l 'de lezing' ([ordered]@{ vingerafdruk = 'text!'; posten = 'list'; totalen = 'list'; vordering = 'object'; uit_foto = 'bool' })
     $fp = [string]$l.vingerafdruk
     if ($fp -notmatch '^[0-9A-Fa-f]{64}\z') { Stop-Assistent "Niet gedaan: de vingerafdruk van de lezing is geen SHA-256." }
     $d = (Invoke-Change ("SELECT id FROM documenten WHERE vingerafdruk = " + (ConvertTo-SqlText $fp.ToLowerInvariant()) + ";")).Trim()
@@ -875,23 +880,25 @@ function Save-Lezing([string]$path) {
     $today = (Get-Date).ToString('yyyy-MM-dd')
     [void]$sql.AppendLine('BEGIN IMMEDIATE;')
     [void]$sql.AppendLine('CREATE TEMP TABLE begin_vragen AS SELECT coalesce(max(id), 0) AS m FROM vragen;')
-    [void]$sql.AppendLine('CREATE TEMP TABLE nieuw_posten (volg INTEGER PRIMARY KEY, pagina INTEGER, nummer TEXT, tekst TEXT NOT NULL, bedrag INTEGER, btw_bp INTEGER, korting_bp INTEGER, voorwaarden TEXT, soort TEXT NOT NULL, meegeteld INTEGER NOT NULL, waarom_niet TEXT);')
-    [void]$sql.AppendLine('CREATE TEMP TABLE nieuw_vorderingsregels (volg INTEGER PRIMARY KEY, pagina INTEGER, nummer TEXT, tekst TEXT NOT NULL, aandeel_bp INTEGER, bedrag INTEGER, btw_bp INTEGER, meegeteld INTEGER NOT NULL, waarom_niet TEXT);')
+    [void]$sql.AppendLine('CREATE TEMP TABLE nieuw_posten (volg INTEGER PRIMARY KEY, pagina INTEGER, nummer TEXT, tekst TEXT NOT NULL, bedrag INTEGER, btw_bp INTEGER, korting_bp INTEGER, voorwaarden TEXT, soort TEXT NOT NULL, meegeteld INTEGER NOT NULL, waarom_niet TEXT, hoeveelheid TEXT, eenheidsprijs_cent INTEGER, postgroep TEXT);')
+    [void]$sql.AppendLine('CREATE TEMP TABLE nieuw_vorderingsregels (volg INTEGER PRIMARY KEY, pagina INTEGER, nummer TEXT, tekst TEXT NOT NULL, aandeel_bp INTEGER, bedrag INTEGER, btw_bp INTEGER, meegeteld INTEGER NOT NULL, waarom_niet TEXT, hoeveelheid TEXT, eenheidsprijs_cent INTEGER, postgroep TEXT);')
     $i = 0
     foreach ($post in (Get-List $l 'posten')) {
         $i++
-        $f = Get-Fields $post "post $i" ([ordered]@{ pagina = 'int'; nummer = 'text'; tekst = 'text!'; prijs_cent = 'int'; btw_bp = 'int'
-                korting_bp = 'int'; voorwaarden = 'text'; soort = 'text'; meegeteld = 'bool'; waarom_niet = 'text' })
+        # LZR-01: hoeveelheid is the quantity as printed, with its unit ("0,28 m3"); eenheidsprijs_cent its unit price;
+        # postgroep the number or name of the Postgroep the line is printed under, when a total of that group is copied.
+        $f = Get-Fields $post "post $i" ([ordered]@{ pagina = 'int'; postgroep = 'text'; nummer = 'text'; tekst = 'text!'; hoeveelheid = 'text'; eenheidsprijs_cent = 'int'
+                prijs_cent = 'int'; btw_bp = 'int'; korting_bp = 'int'; voorwaarden = 'text'; soort = 'text'; meegeteld = 'bool'; waarom_niet = 'text' })
         if ($f.soort -eq 'NULL') { $f.soort = "'offerte'" }
         if ($f.meegeteld -eq 'NULL') { $f.meegeteld = '1' }
-        if ($f.meegeteld -eq '1') { $lines += New-Line $post.pagina $post.prijs_cent $post.btw_bp $post.korting_bp ($post.soort -eq 'minwerk') }
-        [void]$sql.AppendLine("INSERT INTO temp.nieuw_posten VALUES ($i, $($f.pagina), $($f.nummer), $($f.tekst), $($f.prijs_cent), $($f.btw_bp), $($f.korting_bp), $($f.voorwaarden), $($f.soort), $($f.meegeteld), $($f.waarom_niet));")
+        if ($f.meegeteld -eq '1') { $lines += New-Line $post.pagina $post.prijs_cent $post.btw_bp $post.korting_bp ($post.soort -eq 'minwerk') $post.postgroep }
+        [void]$sql.AppendLine("INSERT INTO temp.nieuw_posten VALUES ($i, $($f.pagina), $($f.nummer), $($f.tekst), $($f.prijs_cent), $($f.btw_bp), $($f.korting_bp), $($f.voorwaarden), $($f.soort), $($f.meegeteld), $($f.waarom_niet), $($f.hoeveelheid), $($f.eenheidsprijs_cent), $($f.postgroep));")
     }
     $i = 0
     foreach ($totaal in (Get-List $l 'totalen')) {
         $i++
-        $f = Get-Fields $totaal "totaal $i" ([ordered]@{ pagina = 'int'; label = 'text!'; gedrukt_cent = 'int!' })
-        $totals += [pscustomobject]@{ pagina = $totaal.pagina; label = $totaal.label; gedrukt = $totaal.gedrukt_cent; sql = $f }
+        $f = Get-Fields $totaal "totaal $i" ([ordered]@{ pagina = 'int'; postgroep = 'text'; label = 'text!'; gedrukt_cent = 'int!' })
+        $totals += [pscustomobject]@{ pagina = $totaal.pagina; postgroep = $totaal.postgroep; label = $totaal.label; gedrukt = $totaal.gedrukt_cent; sql = $f }
     }
     if ($null -ne $l.vordering) {
         $v = Get-Fields $l.vordering 'de vordering' ([ordered]@{ project = 'text!'; nummer = 'vnr!'; datum = 'date'; regels = 'list' })
@@ -901,11 +908,11 @@ function Save-Lezing([string]$path) {
         $i = 0
         foreach ($regel in (Get-List $l.vordering 'regels')) {
             $i++
-            $f = Get-Fields $regel "vorderingsregel $i" ([ordered]@{ pagina = 'int'; nummer = 'text'; tekst = 'text!'; aandeel_bp = 'int'; bedrag_cent = 'int'; btw_bp = 'int'
-                    meegeteld = 'bool'; waarom_niet = 'text' })
+            $f = Get-Fields $regel "vorderingsregel $i" ([ordered]@{ pagina = 'int'; postgroep = 'text'; nummer = 'text'; tekst = 'text!'; hoeveelheid = 'text'; eenheidsprijs_cent = 'int'
+                    aandeel_bp = 'int'; bedrag_cent = 'int'; btw_bp = 'int'; meegeteld = 'bool'; waarom_niet = 'text' })
             if ($f.meegeteld -eq 'NULL') { $f.meegeteld = '1' }
-            [void]$sql.AppendLine("INSERT INTO temp.nieuw_vorderingsregels VALUES ($i, $($f.pagina), $($f.nummer), $($f.tekst), $($f.aandeel_bp), $($f.bedrag_cent), $($f.btw_bp), $($f.meegeteld), $($f.waarom_niet));")
-            if ($f.meegeteld -eq '1') { $lines += New-Line $regel.pagina $regel.bedrag_cent $regel.btw_bp $null $false }
+            [void]$sql.AppendLine("INSERT INTO temp.nieuw_vorderingsregels VALUES ($i, $($f.pagina), $($f.nummer), $($f.tekst), $($f.aandeel_bp), $($f.bedrag_cent), $($f.btw_bp), $($f.meegeteld), $($f.waarom_niet), $($f.hoeveelheid), $($f.eenheidsprijs_cent), $($f.postgroep));")
+            if ($f.meegeteld -eq '1') { $lines += New-Line $regel.pagina $regel.bedrag_cent $regel.btw_bp $null $false $regel.postgroep }
         }
     }
     [void]$sql.AppendLine((Get-PairSql 'posten' "SELECT id, nummer, tekst, prijs_cent AS bedrag, volgorde, pagina, btw_bp, korting_bp FROM posten WHERE document_id = $d" @('pagina', 'btw_bp', 'korting_bp')))
@@ -933,22 +940,23 @@ INSERT INTO vragen (soort, document_id, gegevens, gesteld_op)
   WHERE np.soort NOT IN ('meerwerk', 'minwerk') ORDER BY x.id;
 UPDATE posten SET pagina = n.pagina, btw_bp = n.btw_bp, korting_bp = n.korting_bp, voorwaarden = n.voorwaarden, soort = n.soort,
   akkoord_id = CASE WHEN n.soort IN ('meerwerk', 'minwerk') THEN posten.akkoord_id END,
-  meegeteld = n.meegeteld, waarom_niet = n.waarom_niet, volgorde = n.volg
+  meegeteld = n.meegeteld, waarom_niet = n.waarom_niet, volgorde = n.volg, hoeveelheid = n.hoeveelheid, eenheidsprijs_cent = n.eenheidsprijs_cent, postgroep = n.postgroep
   FROM (SELECT pp.id AS rij, np.* FROM temp.paar_posten pp JOIN temp.nieuw_posten np ON np.volg = pp.volg) AS n WHERE posten.id = n.rij;
 DELETE FROM posten WHERE id IN (SELECT id FROM temp.weg_posten);
-INSERT INTO posten (document_id, volgorde, pagina, nummer, tekst, prijs_cent, btw_bp, korting_bp, voorwaarden, soort, meegeteld, waarom_niet)
-  SELECT $d, volg, pagina, nummer, tekst, bedrag, btw_bp, korting_bp, voorwaarden, soort, meegeteld, waarom_niet FROM temp.nieuw_posten
+INSERT INTO posten (document_id, volgorde, pagina, nummer, tekst, prijs_cent, btw_bp, korting_bp, voorwaarden, soort, meegeteld, waarom_niet, hoeveelheid, eenheidsprijs_cent, postgroep)
+  SELECT $d, volg, pagina, nummer, tekst, bedrag, btw_bp, korting_bp, voorwaarden, soort, meegeteld, waarom_niet, hoeveelheid, eenheidsprijs_cent, postgroep FROM temp.nieuw_posten
   WHERE volg NOT IN (SELECT volg FROM temp.paar_posten) ORDER BY volg;
-UPDATE vorderingsregels SET pagina = n.pagina, aandeel_bp = n.aandeel_bp, btw_bp = n.btw_bp, meegeteld = n.meegeteld, waarom_niet = n.waarom_niet, volgorde = n.volg
+UPDATE vorderingsregels SET pagina = n.pagina, aandeel_bp = n.aandeel_bp, btw_bp = n.btw_bp, meegeteld = n.meegeteld, waarom_niet = n.waarom_niet, volgorde = n.volg,
+  hoeveelheid = n.hoeveelheid, eenheidsprijs_cent = n.eenheidsprijs_cent, postgroep = n.postgroep
   FROM (SELECT pr.id AS rij, nr.* FROM temp.paar_vorderingsregels pr JOIN temp.nieuw_vorderingsregels nr ON nr.volg = pr.volg) AS n WHERE vorderingsregels.id = n.rij;
 DELETE FROM vorderingsregels WHERE id IN (SELECT id FROM temp.weg_vorderingsregels);
-INSERT INTO vorderingsregels (vordering_id, volgorde, pagina, nummer, tekst, aandeel_bp, bedrag_cent, btw_bp, meegeteld, waarom_niet)
-  SELECT (SELECT id FROM vorderingen WHERE document_id = $d), volg, pagina, nummer, tekst, aandeel_bp, bedrag, btw_bp, meegeteld, waarom_niet FROM temp.nieuw_vorderingsregels
+INSERT INTO vorderingsregels (vordering_id, volgorde, pagina, nummer, tekst, aandeel_bp, bedrag_cent, btw_bp, meegeteld, waarom_niet, hoeveelheid, eenheidsprijs_cent, postgroep)
+  SELECT (SELECT id FROM vorderingen WHERE document_id = $d), volg, pagina, nummer, tekst, aandeel_bp, bedrag, btw_bp, meegeteld, waarom_niet, hoeveelheid, eenheidsprijs_cent, postgroep FROM temp.nieuw_vorderingsregels
   WHERE volg NOT IN (SELECT volg FROM temp.paar_vorderingsregels) ORDER BY volg;
 DELETE FROM totalen WHERE document_id = $d;
 "@)
     foreach ($t in $totals) {
-        [void]$sql.AppendLine("INSERT INTO totalen (document_id, pagina, label, gedrukt_cent) VALUES ($d, $($t.sql.pagina), $($t.sql.label), $($t.sql.gedrukt_cent));")
+        [void]$sql.AppendLine("INSERT INTO totalen (document_id, pagina, label, gedrukt_cent, postgroep) VALUES ($d, $($t.sql.pagina), $($t.sql.label), $($t.sql.gedrukt_cent), $($t.sql.postgroep));")
     }
     if ($null -eq $l.vordering) { [void]$sql.AppendLine("DELETE FROM vorderingen WHERE document_id = $d;") }
     # LZR-03: a gap is refused once; the second try (-TeltNietOp) stores the read data with that mark.
@@ -964,6 +972,7 @@ DELETE FROM totalen WHERE document_id = $d;
         $state = 'telt niet op'
     }
     [void]$sql.AppendLine("UPDATE documenten SET leesstaat = '$state' WHERE id = $d;")
+    if ($top.uit_foto -eq '1') { [void]$sql.AppendLine("UPDATE documenten SET uit_foto = 1 WHERE id = $d;") }
     [void]$sql.AppendLine((Get-ReReadSql 'posten' $d $today))
     [void]$sql.AppendLine((Get-ReReadSql 'vorderingsregels' $d $today))
     # An open question about a line that is gone is out of date: it closes; the comparison below asks again if needed.
@@ -1475,7 +1484,10 @@ CREATE TABLE IF NOT EXISTS posten (
   meegeteld INTEGER NOT NULL DEFAULT 1 CHECK (meegeteld IN (0, 1)),
   waarom_niet TEXT,
   pagina INTEGER,
-  akkoord_id INTEGER REFERENCES documenten (id)
+  akkoord_id INTEGER REFERENCES documenten (id),
+  hoeveelheid TEXT,
+  eenheidsprijs_cent INTEGER,
+  postgroep TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS posten_document ON posten (document_id);
 '@ + $vorderingenSql + @'
@@ -1492,7 +1504,10 @@ CREATE TABLE IF NOT EXISTS vorderingsregels (
   pagina INTEGER,
   gekoppeld_door TEXT CHECK (gekoppeld_door IN ('Claude', 'gebruiker')),
   meegeteld INTEGER NOT NULL DEFAULT 1 CHECK (meegeteld IN (0, 1)),
-  waarom_niet TEXT
+  waarom_niet TEXT,
+  hoeveelheid TEXT,
+  eenheidsprijs_cent INTEGER,
+  postgroep TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS vorderingsregels_vordering ON vorderingsregels (vordering_id);
 CREATE INDEX IF NOT EXISTS vorderingsregels_post ON vorderingsregels (post_id);
@@ -1501,7 +1516,8 @@ CREATE TABLE IF NOT EXISTS totalen (
   document_id INTEGER NOT NULL REFERENCES documenten (id),
   pagina INTEGER,
   label TEXT NOT NULL,
-  gedrukt_cent INTEGER NOT NULL
+  gedrukt_cent INTEGER NOT NULL,
+  postgroep TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS totalen_document ON totalen (document_id);
 CREATE TABLE IF NOT EXISTS facturen (
@@ -1566,13 +1582,17 @@ CREATE INDEX IF NOT EXISTS verschillend_post ON verschillend (post_id);
 # waarom_niet; vorderingen is copied into the new table with its number as text, then its triggers come back.
 # Version 2: posten gets akkoord_id (the Akkoord Document of a meerwerk or minwerk Post); vragen is copied into a new
 # table that also takes the soort akkoord. The foreign keys are off during a copy (so dropping the old table removes
-# no line), and checked before COMMIT.
-$layoutVersion = 2
+# no line), and checked before COMMIT. Version 3 (LZR-01): posten and vorderingsregels get the quantity as printed
+# (hoeveelheid), the unit price (eenheidsprijs_cent) and the Postgroep; totalen gets the Postgroep of a group total;
+# all empty on what was read before.
+$layoutVersion = 3
 function Update-Database {
     $info = (Invoke-Change ("SELECT (SELECT user_version FROM pragma_user_version) || '|' || (SELECT count(*) FROM pragma_table_info('vorderingsregels') WHERE name = 'meegeteld') || '|' || " +
         "coalesce((SELECT type FROM pragma_table_info('vorderingen') WHERE name = 'nummer'), '') || '|' || (SELECT count(*) FROM pragma_table_info('posten') WHERE name = 'akkoord_id') || '|' || " +
-        "(SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'vragen' AND sql LIKE '%''akkoord''%');")).Trim()
-    $version, $hasFlag, $numberType, $hasAkkoord, $asksAkkoord = $info.Split('|')
+        "(SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'vragen' AND sql LIKE '%''akkoord''%') || '|' || " +
+        "(SELECT count(*) FROM pragma_table_info('posten') WHERE name = 'hoeveelheid') || '|' || (SELECT count(*) FROM pragma_table_info('vorderingsregels') WHERE name = 'hoeveelheid') || '|' || " +
+        "(SELECT count(*) FROM pragma_table_info('totalen') WHERE name = 'postgroep');")).Trim()
+    $version, $hasFlag, $numberType, $hasAkkoord, $asksAkkoord, $postQuantity, $regelQuantity, $totalGroup = $info.Split('|')
     if ([long]$version -ge $layoutVersion -or -not $numberType) { return }
     if ($numberType -ne 'TEXT') {
         # A number the new layout refuses would stop the copy: name those Vorderingen first, and change nothing.
@@ -1603,6 +1623,10 @@ ALTER TABLE vorderingen_nieuw RENAME TO vorderingen;
         [void]$sql.AppendLine($triggers)
     }
     if ($hasAkkoord -eq '0') { [void]$sql.AppendLine('ALTER TABLE posten ADD COLUMN akkoord_id INTEGER REFERENCES documenten (id);') }
+    foreach ($t in @(@('posten', $postQuantity), @('vorderingsregels', $regelQuantity))) {
+        if ($t[1] -eq '0') { [void]$sql.AppendLine("ALTER TABLE $($t[0]) ADD COLUMN hoeveelheid TEXT; ALTER TABLE $($t[0]) ADD COLUMN eenheidsprijs_cent INTEGER; ALTER TABLE $($t[0]) ADD COLUMN postgroep TEXT;") }
+    }
+    if ($totalGroup -eq '0') { [void]$sql.AppendLine('ALTER TABLE totalen ADD COLUMN postgroep TEXT;') }
     if ($asksAkkoord -eq '0') {
         [void]$sql.AppendLine(($vragenSql -replace 'CREATE TABLE IF NOT EXISTS vragen \(', 'CREATE TABLE vragen_nieuw (' -replace '(?m)^CREATE INDEX.*$', ''))
         [void]$sql.AppendLine(@'
@@ -2881,6 +2905,17 @@ switch ($Verb) {
         [void](Invoke-Change "UPDATE projecten SET coordinatiefee_bp = $($fee[0]), coordinatiefee_telt = $($fee[1]) WHERE id = $projectId;")
         [Console]::Out.WriteLine("Coordinatiefee van Project '$Code' opgeslagen: $($fee[0]) honderdsten van een procent; telt mee: $Telt.")
     }
+    'documenten' {
+        # LZR-02: the active Documenten of a Project with their read state (niet gelezen, gelezen, telt niet op) and the
+        # mark Uit foto, so each is given to the Lezer once, and a new version again; a replaced one is left out.
+        $projectId = Get-ProjectId $Project
+        $json = (Invoke-Change @"
+SELECT coalesce(json_group_array(json_object('vingerafdruk', d.vingerafdruk, 'kopie', d.kopie_pad, 'datum', d.datum,
+  'categorie', c.naam, 'uit_foto', json(CASE d.uit_foto WHEN 1 THEN 'true' ELSE 'false' END), 'leesstaat', d.leesstaat) ORDER BY d.id), '[]')
+FROM documenten d LEFT JOIN categorieen c ON c.id = d.categorie_id WHERE d.project_id = $projectId AND d.staat = 'actief';
+"@).Trim()
+        [Console]::Out.WriteLine($json)
+    }
     'projectgegevens' {
         $projectId = Get-ProjectId $Code
         $json = (Invoke-Change @"
@@ -3469,15 +3504,16 @@ COMMIT;
         $fp = ConvertTo-SqlText $Vingerafdruk.ToLowerInvariant()
         $json = (Invoke-Change @"
 SELECT json_object(
-  'vingerafdruk', d.vingerafdruk, 'leesstaat', d.leesstaat,
+  'vingerafdruk', d.vingerafdruk, 'leesstaat', d.leesstaat, 'uit_foto', json(CASE d.uit_foto WHEN 1 THEN 'true' ELSE 'false' END),
   'posten', json((SELECT json_group_array(json_object('pagina', pagina, 'nummer', nummer, 'tekst', tekst,
-      'prijs_cent', prijs_cent, 'btw_bp', btw_bp, 'korting_bp', korting_bp, 'voorwaarden', voorwaarden, 'soort', soort,
+      'postgroep', postgroep, 'hoeveelheid', hoeveelheid, 'eenheidsprijs_cent', eenheidsprijs_cent, 'prijs_cent', prijs_cent, 'btw_bp', btw_bp, 'korting_bp', korting_bp, 'voorwaarden', voorwaarden, 'soort', soort,
       'meegeteld', json(CASE meegeteld WHEN 1 THEN 'true' ELSE 'false' END), 'waarom_niet', waarom_niet) ORDER BY volgorde, id)
     FROM posten WHERE document_id = d.id)),
-  'totalen', json((SELECT json_group_array(json_object('pagina', pagina, 'label', label, 'gedrukt_cent', gedrukt_cent) ORDER BY id)
+  'totalen', json((SELECT json_group_array(json_object('pagina', pagina, 'postgroep', postgroep, 'label', label, 'gedrukt_cent', gedrukt_cent) ORDER BY id)
     FROM totalen WHERE document_id = d.id)),
   'vordering', json((SELECT json_object('project', p.code, 'nummer', v.nummer, 'datum', v.datum, 'fase', v.fase,
-      'regels', json((SELECT json_group_array(json_object('pagina', r.pagina, 'nummer', r.nummer, 'tekst', r.tekst, 'aandeel_bp', r.aandeel_bp,
+      'regels', json((SELECT json_group_array(json_object('pagina', r.pagina, 'nummer', r.nummer, 'tekst', r.tekst,
+        'postgroep', r.postgroep, 'hoeveelheid', r.hoeveelheid, 'eenheidsprijs_cent', r.eenheidsprijs_cent, 'aandeel_bp', r.aandeel_bp,
         'bedrag_cent', r.bedrag_cent, 'btw_bp', r.btw_bp, 'meegeteld', json(CASE r.meegeteld WHEN 1 THEN 'true' ELSE 'false' END),
         'waarom_niet', r.waarom_niet) ORDER BY r.volgorde, r.id) FROM vorderingsregels r WHERE r.vordering_id = v.id)))
     FROM vorderingen v JOIN projecten p ON p.id = v.project_id WHERE v.document_id = d.id)))

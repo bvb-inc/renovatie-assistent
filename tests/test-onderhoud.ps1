@@ -193,7 +193,7 @@ try {
     $r = Invoke-Werkmap 'start'
     $u = @(Get-UserLines $r)
     Test-That 'UPK-01 a layout of another package version gives one Dutch line' ($r.code -eq 0 -and $u.Count -eq 1 -and $u[0] -match '^De database past niet bij deze versie.*installatielink') (Show $r)
-    [void](Invoke-Sqlite 'PRAGMA user_version = 2;')
+    [void](Invoke-Sqlite 'PRAGMA user_version = 3;')
 
     # ---- UPK-01 item 1: a damaged database (not a database at all, and a broken page)
     Set-Db ([Text.Encoding]::ASCII.GetBytes('dit is geen database ' * 300))
@@ -221,7 +221,7 @@ try {
     Reset-Werkmap
     [void](Invoke-Sqlite 'PRAGMA user_version = 0;')
     $r = Invoke-Werkmap 'start'
-    Test-That 'UPK-01 an older layout is upgraded silently: no output' ($r.code -eq 0 -and $r.out -eq '' -and (Invoke-Sqlite 'PRAGMA user_version;') -eq '2') (Show $r)
+    Test-That 'UPK-01 an older layout is upgraded silently: no output' ($r.code -eq 0 -and $r.out -eq '' -and (Invoke-Sqlite 'PRAGMA user_version;') -eq '3') (Show $r)
     Set-Db (New-Object byte[] 0)
     $r = Invoke-Werkmap 'start'
     $u = @(Get-UserLines $r)
@@ -479,7 +479,7 @@ try {
     Test-That 'UPK-03 ja: its journal goes along, so it cannot reach the new database' ([IO.File]::Exists("$kept-wal") -and -not [IO.File]::Exists("$db-wal")) (Show $r)
     $r2 = Invoke-Werkmap 'start'
     Test-That 'UPK-03 ja: a new, empty database in the current layout takes its place' ([IO.File]::Exists($db) -and $r2.out -eq '' -and
-        (Invoke-Sqlite 'SELECT count(*) FROM documenten;') -eq '0' -and (Invoke-Sqlite 'PRAGMA user_version;') -eq '2') (Show $r2)
+        (Invoke-Sqlite 'SELECT count(*) FROM documenten;') -eq '0' -and (Invoke-Sqlite 'PRAGMA user_version;') -eq '3') (Show $r2)
     Test-That 'UPK-03 ja: the answer names the kept file' ($r.out -match [regex]::Escape((Split-Path -Leaf $kept))) (Show $r)
     Set-Db $broken
     $r = Invoke-Werkmap 'herstel'

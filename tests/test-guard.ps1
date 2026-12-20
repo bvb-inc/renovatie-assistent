@@ -85,6 +85,10 @@ $cases = $substCases + @(
     @{ n='expertise: projectgegevens passes'; t='PowerShell'; i=@{ command="$x projectgegevens -Code 'PROEF12-TES' $w" }; want='none' }
     @{ n='expertise: projectcode passes';     t='PowerShell'; i=@{ command="$x projectcode -Adres 'Teststad' $w" }; want='none' }
     @{ n='expertise: gelijkend passes';       t='PowerShell'; i=@{ command="$x gelijkend -Project 'PROEF12-TES' $w" }; want='none' }
+    # TASK-21: documenten (LZR-02) only reads. Its pass without a question waits for the user's yes to the guard
+    # change in handoff/task-21/proposed (guard.ps1 is guarded); that case comes in with it.
+    @{ n='expertise: documenten with -Code';  t='PowerShell'; i=@{ command="$x documenten -Project 'PROEF12-TES' -Code x $w" }; want='ask' }
+    @{ n='expertise: opslaan asks';           t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\lezingen\a.json' $w" }; want='ask' }
     @{ n='expertise: lezing, then a command'; t='PowerShell'; i=@{ command="$x lezing -Vingerafdruk $fp $w; Get-Date" }; want='ask' }
     @{ n='expertise: projectgegevens redirected'; t='PowerShell'; i=@{ command="$x projectgegevens -Code 'PROEF12-TES' $w > '$werk\uit.txt'" }; want='ask' }
     @{ n='expertise: projectcode with -Naam'; t='PowerShell'; i=@{ command="$x projectcode -Adres 'Teststad' -Naam x $w" }; want='ask' }

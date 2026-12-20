@@ -1,0 +1,101 @@
+# Tests what the Lezer helper stores and reads through scripts\assistent.ps1 of the expertise plugin at seam S2
+# (LZR-01, LZR-02, LZR-04): the database in a made-up work folder. Every value here is made up; no dossier data.
+# Windows PowerShell 5.1 compatible; ASCII only.
+# sqlite3.exe: the pinned official tool, found through ASSISTENT_SQLITE3 (default: the test data tools folder).
+param([string]$Script = (Join-Path $PSScriptRoot '..\plugins\assistent-expertise\scripts\assistent.ps1'))
+$fail = 0
+function Test-That([string]$name, [bool]$ok, [string]$detail = '') {
+    if ($ok) { "ok    $name" } else { $script:fail++; "FAIL  $name"; if ($detail) { "      $detail" } }
+}
+if (-not $env:ASSISTENT_SQLITE3) { $env:ASSISTENT_SQLITE3 = Join-Path $env:USERPROFILE 'renovatie-proef\testdata\tools\sqlite3.exe' }
+if (-not [IO.File]::Exists($env:ASSISTENT_SQLITE3)) {
+    "FAIL  sqlite3.exe not found: set ASSISTENT_SQLITE3 to the pinned sqlite3.exe (see plugins\assistent-expertise\sqlite3.json)"
+    exit 1
+}
+Add-Type -Namespace TestLezer -Name Paths -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+public static extern uint GetLongPathName(string shortPath, System.Text.StringBuilder longPath, uint size);
+'@
+$longTemp = New-Object Text.StringBuilder 1024
+[void][TestLezer.Paths]::GetLongPathName([IO.Path]::GetTempPath(), $longTemp, 1024)
+$base = Join-Path $longTemp.ToString() ('lezer-test-' + [guid]::NewGuid().ToString('N'))
+$w = Join-Path $base 'werkmap'
+[void][IO.Directory]::CreateDirectory($w)
+
+function Invoke-Werkmap([string]$verb, [string[]]$rest = @()) {
+    $quoted = (@($verb, '-Werkmap', $w) + $rest | ForEach-Object { '"' + $_ + '"' }) -join ' '
+    $psi = New-Object Diagnostics.ProcessStartInfo 'powershell', "-NoProfile -ExecutionPolicy Bypass -File `"$Script`" $quoted"
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
+    $psi.StandardOutputEncoding = New-Object Text.UTF8Encoding $false
+    $p = [Diagnostics.Process]::Start($psi)
+    $out = $p.StandardOutput.ReadToEnd(); $err = $p.StandardError.ReadToEnd(); $p.WaitForExit()
+    return @{ out = $out; err = $err; code = $p.ExitCode }
+}
+function Show([hashtable]$r) { return "code=$($r.code) out=$($r.out) err=$($r.err)" }
+$n = 0
+function Save-Lezing([string]$json, [string[]]$extra = @()) {
+    $script:n++
+    $path = Join-Path $base "lezing-$($script:n).json"
+    [IO.File]::WriteAllText($path, $json, (New-Object Text.UTF8Encoding $false))
+    return Invoke-Werkmap 'opslaan' (@('-Bestand', $path) + $extra)
+}
+function Get-Lezing([string]$fp) { return (Invoke-Werkmap 'lezing' @('-Vingerafdruk', $fp)).out | ConvertFrom-Json }
+
+[void](Invoke-Werkmap 'aanmaken')
+$k = [regex]::Match((Invoke-Werkmap 'klant' @('-Naam', 'Testklant')).out, 'Klant (\d+)').Groups[1].Value
+[void](Invoke-Werkmap 'project' @('-Klant', $k, '-Naam', 'Verbouwing', '-Code', 'TS21-PRO'))
+$fpF = 'f1' * 32; $fpO = 'e2' * 32; $fpV = 'd3' * 32
+foreach ($fp in @($fpF, $fpO, $fpV)) { [void](Invoke-Werkmap 'document' @('-Project', 'TS21-PRO', '-Vingerafdruk', $fp)) }
+
+# ---- LZR-04: a lezing of a photo marks its Document Uit foto, so every number of it is Uit foto
+$r = Save-Lezing "{ `"vingerafdruk`": `"$fpF`", `"uit_foto`": true, `"posten`": [ { `"pagina`": 1, `"nummer`": `"1`", `"tekst`": `"Planken`", `"prijs_cent`": 64000 } ], `"totalen`": [ { `"pagina`": 1, `"label`": `"Totaal`", `"gedrukt_cent`": 64000 } ] }"
+$l = Get-Lezing $fpF
+Test-That 'LZR-04 a lezing with uit_foto marks the Document Uit foto' ($r.code -eq 0 -and $l.uit_foto -eq $true) "$(Show $r) $($l | ConvertTo-Json -Compress -Depth 5)"
+
+# ---- LZR-01: quantity and unit price as printed, on a Post and on a Vorderingsregel; the amount is never computed
+# Made up: 0,28 m3 at 2.580,00 printed as 722,40; a claim line 10,31 m3 at 268,75 printed as 2.907,88 (not 2.770,81:
+# the Lezer copies the print, a wrong product stays as printed).
+$offerte = "{ `"vingerafdruk`": `"$fpO`", `"posten`": [ { `"pagina`": 1, `"nummer`": `"30`", `"tekst`": `"Spanten`", `"hoeveelheid`": `"0,28 m3`", `"eenheidsprijs_cent`": 258000, `"prijs_cent`": 72240, `"btw_bp`": 600 } ], `"totalen`": [ { `"pagina`": 1, `"label`": `"Totaal excl. btw`", `"gedrukt_cent`": 72240 } ] }"
+$r = Save-Lezing $offerte
+$p = @((Get-Lezing $fpO).posten)[0]
+Test-That 'LZR-01 a Post keeps its quantity and unit price as printed' ($r.code -eq 0 -and $p.hoeveelheid -ceq '0,28 m3' -and $p.eenheidsprijs_cent -eq 258000 -and $p.prijs_cent -eq 72240) "$(Show $r) $($p | ConvertTo-Json -Compress)"
+$r = Save-Lezing ($offerte.Replace('"0,28 m3"', '"0,30 m3"'))
+$p = @((Get-Lezing $fpO).posten)[0]
+Test-That 'LZR-01 a re-read stores the new quantity on the kept line' ($r.code -eq 0 -and $p.hoeveelheid -ceq '0,30 m3') "$(Show $r) $($p | ConvertTo-Json -Compress)"
+$r = Save-Lezing "{ `"vingerafdruk`": `"$fpV`", `"vordering`": { `"project`": `"TS21-PRO`", `"nummer`": 3, `"regels`": [ { `"pagina`": 1, `"nummer`": `"13`", `"tekst`": `"Plaatfundering`", `"hoeveelheid`": `"10,31 m3`", `"eenheidsprijs_cent`": 26875, `"bedrag_cent`": 290788, `"btw_bp`": 600 } ] }, `"totalen`": [ { `"pagina`": 1, `"label`": `"Excl. btw`", `"gedrukt_cent`": 290788 } ] }"
+$g = @((Get-Lezing $fpV).vordering.regels)[0]
+Test-That 'LZR-01 a Vorderingsregel keeps its quantity and unit price as printed' ($r.code -eq 0 -and $g.hoeveelheid -ceq '10,31 m3' -and $g.eenheidsprijs_cent -eq 26875 -and $g.bedrag_cent -eq 290788) "$(Show $r) $($g | ConvertTo-Json -Compress)"
+$r = Save-Lezing ($offerte.Replace('258000', '"2.580,00"'))
+Test-That 'LZR-01 a unit price that is no whole number of cents is refused' ($r.code -eq 1 -and $r.out -match 'eenheidsprijs_cent') (Show $r)
+
+# ---- LZR-01, LZR-03: a printed total of a Postgroep is copied too, and held against the lines of that Postgroep only
+# Made up: group 1 is 100,00 + 50,00 = 150,00; group 2 is 200,00; both on page 1; the Document 350,00 excl. VAT.
+$fpG = 'b5' * 32
+[void](Invoke-Werkmap 'document' @('-Project', 'TS21-PRO', '-Vingerafdruk', $fpG))
+$groepen = "{ `"vingerafdruk`": `"$fpG`", `"posten`": [ { `"pagina`": 1, `"postgroep`": `"1`", `"nummer`": `"1.1`", `"tekst`": `"Afbraak`", `"prijs_cent`": 10000 }, { `"pagina`": 1, `"postgroep`": `"1`", `"nummer`": `"1.2`", `"tekst`": `"Puin`", `"prijs_cent`": 5000 }, { `"pagina`": 1, `"postgroep`": `"2`", `"nummer`": `"2.1`", `"tekst`": `"Metselwerk`", `"prijs_cent`": 20000 } ], `"totalen`": [ { `"pagina`": 1, `"postgroep`": `"1`", `"label`": `"Totaal afbraak`", `"gedrukt_cent`": GROEP1 }, { `"pagina`": 1, `"postgroep`": `"2`", `"label`": `"Totaal ruwbouw`", `"gedrukt_cent`": 20000 }, { `"pagina`": 1, `"label`": `"Totaal excl. btw`", `"gedrukt_cent`": 35000 } ] }"
+$r = Save-Lezing ($groepen.Replace('GROEP1', '15000'))
+$l = Get-Lezing $fpG
+Test-That 'LZR-03 Postgroep totals that equal their own lines add up' ($r.code -eq 0 -and $r.out -match 'telt op' -and $l.leesstaat -eq 'gelezen') (Show $r)
+Test-That 'LZR-01 a Postgroep total and its lines keep their Postgroep' (@($l.totalen)[0].postgroep -ceq '1' -and @($l.posten)[2].postgroep -ceq '2') "$($l | ConvertTo-Json -Compress -Depth 5)"
+$r = Invoke-Werkmap 'controle' @('-Project', 'TS21-PRO')
+Test-That 'XLS-05 the check before Excel holds a Postgroep total against its own lines' ($r.out -notmatch "Totaal (afbraak|ruwbouw)") (Show $r)
+$r = Save-Lezing ($groepen.Replace('GROEP1', '16000'))
+Test-That 'LZR-03 a Postgroep total 10,00 over its lines is a gap, named by its label' ($r.code -eq 1 -and $r.out -match "'Totaal afbraak': gedrukt 16000, regels 15000, verschil 1000\b" -and $r.out -notmatch 'Totaal ruwbouw') (Show $r)
+
+# ---- LZR-02: the Documenten of a Project with their read state, so a Document is read once and a new version again
+$fpN = 'c4' * 32
+[void](Invoke-Werkmap 'document' @('-Project', 'TS21-PRO', '-Vingerafdruk', $fpN, '-Kopie', (Join-Path $w 'offerte v2.pdf')))
+[void](Invoke-Werkmap 'vervangen' @('-Vingerafdruk', $fpO, '-Nieuw', $fpN))
+$r = Invoke-Werkmap 'documenten' @('-Project', 'TS21-PRO')
+$docs = @()
+try { $docs = @(($r.out | ConvertFrom-Json) | ForEach-Object { $_ }) } catch { }
+function Get-Doc([string]$fp) { return @($docs | Where-Object { $_.vingerafdruk -eq $fp })[0] }
+Test-That 'LZR-02 documenten lists only the active Documenten of the Project' ($r.code -eq 0 -and $docs.Count -eq 4 -and -not (Get-Doc $fpO)) (Show $r)
+Test-That 'LZR-02 documenten gives each read state: the new version is niet gelezen' ((Get-Doc $fpN).leesstaat -eq 'niet gelezen' -and (Get-Doc $fpV).leesstaat -eq 'gelezen' -and (Get-Doc $fpN).kopie -eq (Join-Path $w 'offerte v2.pdf')) (Show $r)
+Test-That 'LZR-04 documenten gives the mark Uit foto' ((Get-Doc $fpF).uit_foto -eq $true -and (Get-Doc $fpV).uit_foto -eq $false) (Show $r)
+$r = Invoke-Werkmap 'documenten' @('-Project', 'GEEN-PRO')
+Test-That 'LZR-02 documenten of an unknown Project is refused with one Dutch line' ($r.code -eq 1 -and $r.out -match '^Niet gedaan') (Show $r)
+
+[void][IO.Directory]::Delete($base, $true)
+if ($fail -gt 0) { "$fail failed"; exit 1 }
+'all passed'
