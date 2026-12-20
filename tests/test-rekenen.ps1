@@ -1,0 +1,304 @@
+# Tests the calculator, the size counter and the never-charged list in scripts\assistent.ps1 of the expertise plugin at
+# seam S2 (EXP-03, EXP-06, EXP-14, EXP-15, DLG-01, XLS-04, DB-01, DB-04): a made-up work folder. Every value here is
+# made up; no dossier data. Expected amounts are worked out by hand in the comments, never by the script's own steps.
+# Rounding rule under test: each amount is rounded to whole cents once, half away from zero; a share of a line is
+# rounded per line; Korting and VAT are rounded once per rate, over the sum of the rounded lines of that rate.
+# Windows PowerShell 5.1 compatible; ASCII only.
+# sqlite3.exe: the pinned official tool, found through ASSISTENT_SQLITE3 (default: the test data tools folder).
+param([string]$Script = (Join-Path $PSScriptRoot '..\plugins\assistent-expertise\scripts\assistent.ps1'))
+$fail = 0
+function Test-That([string]$name, [bool]$ok, [string]$detail = '') {
+    if ($ok) { "ok    $name" } else { $script:fail++; "FAIL  $name"; if ($detail) { "      $detail" } }
+}
+if (-not $env:ASSISTENT_SQLITE3) { $env:ASSISTENT_SQLITE3 = Join-Path $env:USERPROFILE 'renovatie-proef\testdata\tools\sqlite3.exe' }
+if (-not [IO.File]::Exists($env:ASSISTENT_SQLITE3)) {
+    "FAIL  sqlite3.exe not found: set ASSISTENT_SQLITE3 to the pinned sqlite3.exe (see plugins\assistent-expertise\sqlite3.json)"
+    exit 1
+}
+# The long form of the temp folder: an 8.3 name (with ~) is no full path for the script, so it would refuse it.
+Add-Type -Namespace TestRekenen -Name Paths -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+public static extern uint GetLongPathName(string shortPath, System.Text.StringBuilder longPath, uint size);
+'@
+$longTemp = New-Object Text.StringBuilder 1024
+[void][TestRekenen.Paths]::GetLongPathName([IO.Path]::GetTempPath(), $longTemp, 1024)
+$base = Join-Path $longTemp.ToString() ('rekenen-test-' + [guid]::NewGuid().ToString('N'))
+$w = Join-Path $base 'werkmap'
+[void][IO.Directory]::CreateDirectory($w)
+
+function Invoke-Assistent([string[]]$arguments) {
+    $quoted = ($arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+    $psi = New-Object Diagnostics.ProcessStartInfo 'powershell', "-NoProfile -ExecutionPolicy Bypass -File `"$Script`" $quoted"
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
+    $psi.StandardOutputEncoding = New-Object Text.UTF8Encoding $false
+    $p = [Diagnostics.Process]::Start($psi)
+    $out = $p.StandardOutput.ReadToEnd(); $err = $p.StandardError.ReadToEnd(); $p.WaitForExit()
+    return @{ out = $out; err = $err; code = $p.ExitCode }
+}
+function Invoke-Werkmap([string]$verb, [string[]]$rest = @()) { return Invoke-Assistent (@($verb, '-Werkmap', $w) + $rest) }
+function Show([hashtable]$r) { return "code=$($r.code) out=$($r.out) err=$($r.err)" }
+function Get-Json([hashtable]$r) { if ($r.code -ne 0) { return $null }; try { return $r.out | ConvertFrom-Json } catch { return $null } }
+
+[void](Invoke-Werkmap 'aanmaken')
+
+# ---- EXP-03: reken, the calculator for one amount
+# 25,25 x 50% = 12,625: half a cent rounds away from zero, to 12,63; -25,25 x 50% to -12,63.
+$r = Invoke-Werkmap 'reken' @('-Bedrag', '2525', '-Aandeel', '5000')
+Test-That 'EXP-03 reken: a share in whole cents, half a cent away from zero' ((Get-Json $r).uitkomst_cent -eq 1263) (Show $r)
+$r = Invoke-Werkmap 'reken' @('-Bedrag', '-2525', '-Aandeel', '5000')
+Test-That 'EXP-03 reken: a negative share rounds away from zero too' ((Get-Json $r).uitkomst_cent -eq -1263) (Show $r)
+# 100,00 + 250,50 - 30,25 = 320,25.
+$r = Invoke-Werkmap 'reken' @('-Bedrag', '10000;25050; -3025')
+Test-That 'EXP-03 reken: a sum of amounts in whole cents' ((Get-Json $r).uitkomst_cent -eq 32025) (Show $r)
+$r = Invoke-Werkmap 'reken' @('-Bedrag', '10,5')
+Test-That 'EXP-03 reken: an amount that is no whole number of cents is refused' ($r.code -eq 1 -and $r.out -match 'geen geheel getal') (Show $r)
+$r = Invoke-Werkmap 'reken' @('-Bedrag', '12.50')
+Test-That 'EXP-03 reken: a decimal amount is refused' ($r.code -eq 1 -and $r.out -match 'geen geheel getal') (Show $r)
+
+# ---- EXP-15: the coordination fee share comes from the Project's row, never assumed
+$k = [regex]::Match((Invoke-Werkmap 'klant' @('-Naam', 'Testklant')).out, 'Klant (\d+)').Groups[1].Value
+[void](Invoke-Werkmap 'project' @('-Klant', $k, '-Naam', 'Verbouwing', '-Code', 'TS16-PRO'))
+$r = Invoke-Werkmap 'reken' @('-Bedrag', '1000000', '-Project', 'TS16-PRO')
+Test-That 'EXP-15 reken: without a stored coordinatiefee the calculator refuses and says to ask once' ($r.code -eq 1 -and $r.out -match 'coordinatiefee' -and $r.out -match 'eenmaal') (Show $r)
+[void](Invoke-Werkmap 'coordinatiefee' @('-Code', 'TS16-PRO', '-Aandeel', '275', '-Telt', 'alles behalve de studie'))
+# 2,75% of 12.345,67 = 339,505925, so 339,51.
+$r = Invoke-Werkmap 'reken' @('-Bedrag', '1234567', '-Project', 'TS16-PRO')
+Test-That 'EXP-15 reken: the coordinatiefee share of the Project, in whole cents' ((Get-Json $r).uitkomst_cent -eq 33951 -and (Get-Json $r).aandeel_bp -eq 275) (Show $r)
+$r = Invoke-Werkmap 'reken' @('-Bedrag', '1234567', '-Project', 'TS16-PRO', '-Aandeel', '300')
+Test-That 'EXP-15 reken: a share and a Project fee together are refused (one share only)' ($r.code -eq 1) (Show $r)
+
+# ---- EXP-03, EXP-06, XLS-04, DB-04: totalen, the sums of a Project from its stored lines
+$n = 0
+function Save-Lezing([string]$json, [string[]]$extra = @()) {
+    $script:n++
+    $path = Join-Path $base "lezing-$($script:n).json"
+    [IO.File]::WriteAllText($path, $json, (New-Object Text.UTF8Encoding $false))
+    return Invoke-Werkmap 'opslaan' (@('-Bestand', $path) + $extra)
+}
+function Get-Totalen { return Get-Json (Invoke-Werkmap 'totalen' @('-Project', 'TS16-PRO')) }
+function Get-Doc($t, [string]$fp) { return @($t.documenten | Where-Object { $_.vingerafdruk -eq $fp })[0] }
+function Get-Rate($doc, $bp) { return @($doc.btw | Where-Object { $_.btw_bp -eq $bp })[0] }
+$fpO = 'a1' * 32
+[void](Invoke-Werkmap 'document' @('-Project', 'TS16-PRO', '-Vingerafdruk', $fpO))
+# An Offerte. At 6% with 5% Korting: 1.000,00 + 333,33 + 0,10 + 0,10 - 50,00 (minwerk) = 1.283,53; Korting 5% of that
+# sum = 64,1765, so 64,18 (per line it would be 50,00 + 16,67 + 0,01 + 0,01 - 2,50 = 64,19); after Korting 1.219,35;
+# VAT 6% = 73,161, so 73,16. At 21%: meerwerk 120,00, VAT 25,20. A Niet meegeteld option of 999,99 counts nowhere.
+# Bruto 1.403,53; Korting 64,18; excl. 1.339,35; VAT 98,36; incl. 1.437,71.
+$offerte = @"
+{ "vingerafdruk": "$fpO",
+  "posten": [
+    { "pagina": 1, "nummer": "1.1", "tekst": "Sloopwerk", "prijs_cent": 100000, "btw_bp": 600, "korting_bp": 500 },
+    { "pagina": 1, "nummer": "1.2", "tekst": "Muur", "prijs_cent": 33333, "btw_bp": 600, "korting_bp": 500 },
+    { "pagina": 1, "nummer": "1.3", "tekst": "Schroef", "prijs_cent": 10, "btw_bp": 600, "korting_bp": 500 },
+    { "pagina": 1, "nummer": "1.4", "tekst": "Plug", "prijs_cent": 10, "btw_bp": 600, "korting_bp": 500 },
+    { "pagina": 2, "nummer": "2.1", "tekst": "Optie dakraam", "prijs_cent": 99999, "btw_bp": 600, "korting_bp": 500, "meegeteld": false, "waarom_niet": "optie, vervangen door 2.2" },
+    { "pagina": 2, "nummer": "3.1", "tekst": "Extra stopcontact", "prijs_cent": 12000, "btw_bp": 2100, "soort": "meerwerk" },
+    { "pagina": 2, "nummer": "3.2", "tekst": "Geen plint", "prijs_cent": 5000, "btw_bp": 600, "korting_bp": 500, "soort": "minwerk" } ] }
+"@
+$r = Save-Lezing $offerte
+Test-That 'setup: the made-up Offerte is stored' ($r.code -eq 0) (Show $r)
+$t = Get-Totalen
+$d = Get-Doc $t $fpO
+Test-That 'EXP-03 totalen: bruto of a Document, minwerk taken off' ($d.bruto_cent -eq 140353) "$($d | ConvertTo-Json -Compress -Depth 5)"
+Test-That 'EXP-03 totalen: Korting once per rate over the sum, not per line' ($d.korting_cent -eq 6418)
+Test-That 'EXP-03 totalen: excl. after Korting' ($d.excl_cent -eq 133935)
+Test-That 'EXP-03 totalen: VAT per rate, after Korting' ((Get-Rate $d 600).btw_cent -eq 7316 -and (Get-Rate $d 2100).btw_cent -eq 2520 -and (Get-Rate $d 600).basis_cent -eq 121935)
+Test-That 'EXP-03 totalen: VAT and incl. of the Document' ($d.btw_cent -eq 9836 -and $d.incl_cent -eq 143771)
+Test-That 'EXP-03 totalen: meer- en minwerk apart' ($d.meerwerk_cent -eq 12000 -and $d.minwerk_cent -eq -5000)
+$nm = @($d.niet_meegeteld)
+Test-That 'EXP-06, XLS-04 totalen: a Niet meegeteld Post is in no total, listed with its reason' ($nm.Count -eq 1 -and $nm[0].bedrag_cent -eq 99999 -and $nm[0].waarom_niet -match 'optie')
+
+# Vorderingen. Vordering 1: Sloopwerk 60% of 1.000,00 = 600,00; Muur 33,33% of 333,33 = 111,098889, printed 111,10;
+# a Korting line -35,56; Stopcontact 100% = 120,00 at 21%. At 6%: 600,00 + 111,10 - 35,56 = 675,54, VAT 40,5324, so
+# 40,53; at 21%: VAT 25,20. Excl. 795,54; VAT 65,73; incl. 861,27. Vordering 2: Sloopwerk 40% = 400,00.
+# Vordering 9, Vervangen by Vordering 2: Muur 50% = 166,67; it counts for no Post.
+$fpV1 = 'b1' * 32; $fpV2 = 'b2' * 32; $fpV9 = 'b9' * 32; $fpX = 'c1' * 32
+foreach ($fp in @($fpV1, $fpV2, $fpV9, $fpX)) { [void](Invoke-Werkmap 'document' @('-Project', 'TS16-PRO', '-Vingerafdruk', $fp)) }
+function New-Vordering([string]$fp, [int]$nummer, [string]$regels) {
+    return Save-Lezing "{ `"vingerafdruk`": `"$fp`", `"vordering`": { `"project`": `"TS16-PRO`", `"nummer`": $nummer, `"regels`": [ $regels ] } }"
+}
+$r1 = New-Vordering $fpV1 1 (@(
+    '{ "nummer": "1.1", "tekst": "Sloopwerk", "aandeel_bp": 6000, "bedrag_cent": 60000, "btw_bp": 600 }',
+    '{ "nummer": "1.2", "tekst": "Muur", "aandeel_bp": 3333, "bedrag_cent": 11110, "btw_bp": 600 }',
+    '{ "tekst": "Korting", "bedrag_cent": -3556, "btw_bp": 600 }',
+    '{ "nummer": "3.1", "tekst": "Extra stopcontact", "aandeel_bp": 10000, "bedrag_cent": 12000, "btw_bp": 2100 }') -join ', ')
+$r2 = New-Vordering $fpV2 2 '{ "nummer": "1.1", "tekst": "Sloopwerk", "aandeel_bp": 4000, "bedrag_cent": 40000, "btw_bp": 600 }'
+$r9 = New-Vordering $fpV9 9 '{ "nummer": "1.2", "tekst": "Muur", "aandeel_bp": 5000, "bedrag_cent": 16667, "btw_bp": 600 }'
+# A Document with a line whose VAT rate is not known.
+$rX = Save-Lezing "{ `"vingerafdruk`": `"$fpX`", `"posten`": [ { `"tekst`": `"Huur container`", `"prijs_cent`": 25000 } ] }"
+Test-That 'setup: the made-up Vorderingen are stored' (($r1.code + $r2.code + $r9.code + $rX.code) -eq 0) "$(Show $r1) $(Show $r9) $(Show $rX)"
+[void](Invoke-Werkmap 'vervangen' @('-Vingerafdruk', $fpV9, '-Nieuw', $fpV2))
+$wv = Get-Json (Invoke-Werkmap 'waarden' @('-Project', 'TS16-PRO'))
+function Get-Id([string]$fp, [string]$nummer) {
+    $doc = @($wv.documenten | Where-Object { $_.vingerafdruk -eq $fp })[0]
+    $rows = if ($doc.vordering) { @($doc.vordering.regels) } else { @($doc.posten) }
+    return [string](@($rows | Where-Object { $_.nummer -eq $nummer })[0].id)
+}
+$post11 = Get-Id $fpO '1.1'; $post12 = Get-Id $fpO '1.2'; $post31 = Get-Id $fpO '3.1'
+foreach ($pair in @(@($fpV1, '1.1', $post11), @($fpV1, '1.2', $post12), @($fpV1, '3.1', $post31), @($fpV2, '1.1', $post11), @($fpV9, '1.2', $post12))) {
+    $k = Invoke-Werkmap 'koppel' @('-Tabel', 'vorderingsregels', '-Rij', (Get-Id $pair[0] $pair[1]), '-Post', $pair[2], '-Door', 'Claude')
+    if ($k.code -ne 0) { "setup koppel failed: $(Show $k)" }
+}
+$t = Get-Totalen
+$v1 = @($t.vorderingen | Where-Object { $_.nummer -eq 1 })[0]
+Test-That 'EXP-03 totalen: a Vordering in whole cents, VAT per rate' ($v1.excl_cent -eq 79554 -and $v1.btw_cent -eq 6573 -and $v1.incl_cent -eq 86127) "$($v1 | ConvertTo-Json -Compress -Depth 5)"
+$muur = @($v1.regels | Where-Object { $_.nummer -eq '1.2' })[0]
+Test-That 'EXP-03 totalen: the share of a line is the linked Post price x the share, rounded per line' ($muur.berekend_cent -eq 11110 -and $muur.verschil_cent -eq 0)
+$p11 = @($t.posten | Where-Object { [string]$_.id -eq $post11 })[0]
+$p12 = @($t.posten | Where-Object { [string]$_.id -eq $post12 })[0]
+Test-That 'EXP-03 totalen: shares of a Post add up over the Vorderingen (60% + 40% = 100%)' ($p11.aangerekend_bp -eq 10000 -and $p11.aangerekend_cent -eq 100000 -and $p11.rest_cent -eq 0) "$($p11 | ConvertTo-Json -Compress -Depth 5)"
+Test-That 'EXP-03 totalen: a Vervangen Vordering charges no Post' ($p12.aangerekend_bp -eq 3333 -and $p12.aangerekend_cent -eq 11110 -and $p12.rest_cent -eq 22223) "$($p12 | ConvertTo-Json -Compress -Depth 5)"
+$x = Get-Doc $t $fpX
+Test-That 'EXP-03 totalen: a line without a VAT rate leaves VAT and incl. empty (never guessed)' ($x.excl_cent -eq 25000 -and $null -eq $x.btw_cent -and $null -eq $x.incl_cent) "$($x | ConvertTo-Json -Compress -Depth 5)"
+
+# DB-04: the user corrects the price of Muur to 300,00. At 6%: 1.000,00 + 300,00 + 0,20 - 50,00 = 1.250,20; Korting
+# 62,51; after Korting 1.187,69; VAT 71,2614, so 71,26; with 21%: excl. 1.307,69, VAT 96,46, incl. 1.404,15.
+# Vordering 1, Muur: 33,33% of 300,00 = 99,99, printed 111,10, so 11,11 too much. Post Muur: 300,00 - 111,10 = 188,90.
+[void](Invoke-Werkmap 'correctie' @('-Tabel', 'posten', '-Rij', $post12, '-Veld', 'prijs_cent', '-Waarde', '30000', '-Reden', 'prijs volgens mail'))
+$t = Get-Totalen
+$d = Get-Doc $t $fpO
+Test-That 'DB-04 totalen: the user''s Correctie wins in the Document totals' ($d.excl_cent -eq 130769 -and $d.btw_cent -eq 9646 -and $d.incl_cent -eq 140415) "$($d | ConvertTo-Json -Compress -Depth 5)"
+$v1 = @($t.vorderingen | Where-Object { $_.nummer -eq 1 })[0]
+$muur = @($v1.regels | Where-Object { $_.nummer -eq '1.2' })[0]
+$p12 = @($t.posten | Where-Object { [string]$_.id -eq $post12 })[0]
+Test-That 'DB-04 totalen: the Correctie wins in the share of a line and the rest of a Post' ($muur.berekend_cent -eq 9999 -and $muur.verschil_cent -eq 1111 -and $p12.rest_cent -eq 18890) "$($muur | ConvertTo-Json -Compress)"
+
+# ---- EXP-14: nooitaangerekend, the Posten of a signed Offerte still at 0% in every Vordering 12 months on
+$fpS = 'd1' * 32; $fpT = 'd2' * 32; $fpV3 = 'b3' * 32; $fpV8 = 'b8' * 32
+foreach ($fp in @($fpS, $fpT, $fpV3, $fpV8)) { [void](Invoke-Werkmap 'document' @('-Project', 'TS16-PRO', '-Vingerafdruk', $fp)) }
+$rs = Save-Lezing @"
+{ "vingerafdruk": "$fpS",
+  "posten": [
+    { "nummer": "4.1", "tekst": "Kroonrand zink", "prijs_cent": 50000, "btw_bp": 600 },
+    { "nummer": "4.2", "tekst": "Goot", "prijs_cent": 30000, "btw_bp": 600 },
+    { "nummer": "4.3", "tekst": "Dakraam", "prijs_cent": 80000, "btw_bp": 600 },
+    { "nummer": "4.4", "tekst": "Optie zonnepaneel", "prijs_cent": 90000, "btw_bp": 600, "meegeteld": false, "waarom_niet": "optie" },
+    { "nummer": "4.5", "tekst": "Geen schouw", "prijs_cent": 20000, "btw_bp": 600, "soort": "minwerk" },
+    { "nummer": "4.6", "tekst": "Paneel", "prijs_cent": 10000, "btw_bp": 600 },
+    { "nummer": "4.7", "tekst": "Sloopwerk (zie offerte 1)", "prijs_cent": 100000, "btw_bp": 600 } ] }
+"@
+$rt = Save-Lezing "{ `"vingerafdruk`": `"$fpT`", `"posten`": [ { `"nummer`": `"5.1`", `"tekst`": `"Trap`", `"prijs_cent`": 40000, `"btw_bp`": 600 } ] }"
+# Vordering 3: Goot at 0%, Dakraam 50%. Vordering 8, Vervangen by Vordering 3: Paneel 100%.
+$r3 = New-Vordering $fpV3 3 (@('{ "nummer": "4.2", "tekst": "Goot", "aandeel_bp": 0, "bedrag_cent": 0, "btw_bp": 600 }',
+    '{ "nummer": "4.3", "tekst": "Dakraam", "aandeel_bp": 5000, "bedrag_cent": 40000, "btw_bp": 600 }') -join ', ')
+$r8 = New-Vordering $fpV8 8 '{ "nummer": "4.6", "tekst": "Paneel", "aandeel_bp": 10000, "bedrag_cent": 10000, "btw_bp": 600 }'
+Test-That 'setup: the signed Offertes and their Vorderingen are stored' (($rs.code + $rt.code + $r3.code + $r8.code) -eq 0) "$(Show $rs) $(Show $r3)"
+[void](Invoke-Werkmap 'vervangen' @('-Vingerafdruk', $fpV8, '-Nieuw', $fpV3))
+$wv = Get-Json (Invoke-Werkmap 'waarden' @('-Project', 'TS16-PRO'))
+foreach ($pair in @(@($fpV3, '4.2', (Get-Id $fpS '4.2')), @($fpV3, '4.3', (Get-Id $fpS '4.3')), @($fpV8, '4.6', (Get-Id $fpS '4.6')))) {
+    $k = Invoke-Werkmap 'koppel' @('-Tabel', 'vorderingsregels', '-Rij', (Get-Id $pair[0] $pair[1]), '-Post', $pair[2], '-Door', 'Claude')
+    if ($k.code -ne 0) { "setup koppel failed: $(Show $k)" }
+}
+# 4.7 counts as Sloopwerk of the first Offerte, which Vorderingen 1 and 2 charged.
+$k = Invoke-Werkmap 'koppel' @('-Tabel', 'posten', '-Rij', (Get-Id $fpS '4.7'), '-Post', $post11, '-Door', 'gebruiker')
+if ($k.code -ne 0) { "setup koppel failed: $(Show $k)" }
+$today = Get-Date
+$signed = $today.AddMonths(-13).ToString('yyyy-MM-dd')
+function Get-Nooit([string]$fp, [string]$datum) { return Invoke-Werkmap 'nooitaangerekend' @('-Vingerafdruk', $fp, '-Datum', $datum) }
+$r = Get-Nooit $fpS $signed
+$list = @((Get-Json $r).posten | Where-Object { $_ })
+$names = @($list | ForEach-Object { $_.nummer }) -join ','
+Test-That 'EXP-14 nooitaangerekend: a Post at 0% in every Vordering 12 months after the signature is listed' ($names -match '(^|,)4\.1(,|$)' -and $names -match '(^|,)4\.2(,|$)') "$names; $(Show $r)"
+$kroon = @($list | Where-Object { $_.nummer -eq '4.1' })[0]
+Test-That 'EXP-14 nooitaangerekend: listed as nooit aangerekend, a point to ask, with its amount' ($kroon.staat -eq 'nooit aangerekend' -and $kroon.prijs_cent -eq 50000 -and $r.out -notmatch '"Fout"|"fout"') (Show $r)
+Test-That 'EXP-14 nooitaangerekend: a Post charged in a Vordering is not listed' ($names -notmatch '4\.3') $names
+Test-That 'EXP-14 nooitaangerekend: a Post that counts as a charged Post of another Offerte is not listed' ($names -notmatch '4\.7') $names
+Test-That 'EXP-14 nooitaangerekend: a Niet meegeteld Post and a minwerk Post are not listed' ($names -notmatch '4\.4|4\.5') $names
+Test-That 'EXP-14 nooitaangerekend: a charge only in a Vervangen Vordering does not count' ($names -match '4\.6') $names
+Test-That 'EXP-14 nooitaangerekend: exactly the never-charged Posten' ($names -eq '4.1,4.2,4.6') $names
+$r = Get-Nooit $fpT $today.AddMonths(-6).ToString('yyyy-MM-dd')
+Test-That 'EXP-14 nooitaangerekend: signed less than 12 months ago lists nothing yet, and says from when' (@((Get-Json $r).posten | Where-Object { $_ }).Count -eq 0 -and (Get-Json $r).vanaf -eq $today.AddMonths(6).ToString('yyyy-MM-dd')) (Show $r)
+$r = Get-Nooit $fpT $today.AddMonths(-12).ToString('yyyy-MM-dd')
+Test-That 'EXP-14 nooitaangerekend: exactly 12 months after the signature it lists' (@((Get-Json $r).posten | Where-Object { $_ }).Count -eq 1) (Show $r)
+$r = Get-Nooit $fpT '2025-13-01'
+Test-That 'EXP-14 nooitaangerekend: a date that does not exist is refused' ($r.code -eq 1) (Show $r)
+$r = Get-Nooit $fpT ''
+Test-That 'EXP-14 nooitaangerekend: without the signature date it refuses' ($r.code -eq 1 -and $r.out -match 'Datum') (Show $r)
+$r = Get-Nooit $fpV3 $signed
+Test-That 'EXP-14 nooitaangerekend: a Vordering is no Offerte' ($r.code -eq 1) (Show $r)
+# DB-04: the user says Goot was charged 20% in Vordering 3 after all; then it is no longer listed.
+[void](Invoke-Werkmap 'correctie' @('-Tabel', 'vorderingsregels', '-Rij', (Get-Id $fpV3 '4.2'), '-Veld', 'aandeel_bp', '-Waarde', '2000', '-Reden', 'volgens de gebruiker'))
+$names = @((Get-Json (Get-Nooit $fpS $signed)).posten | Where-Object { $_ } | ForEach-Object { $_.nummer }) -join ','
+Test-That 'DB-04 nooitaangerekend: a Correctie on a share wins' ($names -eq '4.1,4.6') $names
+
+# ---- DLG-01: tel, the number of Documenten and pages of a job, and chat or helper
+$latin = [Text.Encoding]::GetEncoding(28591)
+$job = Join-Path $base 'job'
+[void][IO.Directory]::CreateDirectory($job)
+# A plain PDF: Catalog, one Pages node, $pages Page objects; an outline with /Count 99 must not count.
+function New-PlainPdf([string]$name, [int]$pages) {
+    $s = "%PDF-1.4`n1 0 obj`n<< /Type /Catalog /Pages 2 0 R /Outlines 3 0 R >>`nendobj`n"
+    $kids = @(1..$pages | ForEach-Object { "$($_ + 3) 0 R" }) -join ' '
+    $s += "2 0 obj`n<< /Type /Pages /Kids [ $kids ] /Count $pages >>`nendobj`n3 0 obj`n<< /Type /Outlines /Count 99 >>`nendobj`n"
+    foreach ($i in 1..$pages) { $s += "$($i + 3) 0 obj`n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>`nendobj`n" }
+    $s += "trailer`n<< /Root 1 0 R >>`n%%EOF`n"
+    $path = Join-Path $job $name
+    [IO.File]::WriteAllBytes($path, $latin.GetBytes($s))
+    return $path
+}
+# A PDF 1.5 whose Catalog, page tree (two levels: 10 + 15 pages) and Pages sit compressed in one object stream, so no
+# page shows in the plain bytes.
+function New-PackedPdf([string]$name) {
+    # String keys: an [int] key on an ordered dictionary is a position, not a name.
+    $objs = [ordered]@{ '1' = '<< /Type /Catalog /Pages 2 0 R >>'; '2' = '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 25 >>' }
+    $objs['3'] = '<< /Type /Pages /Parent 2 0 R /Kids [' + (@(5..14 | ForEach-Object { "$_ 0 R" }) -join ' ') + '] /Count 10 >>'
+    $objs['4'] = '<< /Type /Pages /Parent 2 0 R /Kids [' + (@(15..29 | ForEach-Object { "$_ 0 R" }) -join ' ') + '] /Count 15 >>'
+    foreach ($i in 5..29) { $objs["$i"] = "<</Type/Page/Parent $(if ($i -le 14) { 3 } else { 4 }) 0 R>>" }
+    $header = ''; $body = ''
+    foreach ($k in $objs.Keys) { $header += "$k $($body.Length) "; $body += $objs[$k] + "`n" }
+    $plain = $latin.GetBytes($header + $body)
+    $ms = New-Object IO.MemoryStream
+    $ms.WriteByte(0x78); $ms.WriteByte(0x9C)
+    $z = New-Object IO.Compression.DeflateStream $ms, ([IO.Compression.CompressionMode]::Compress), $true
+    $z.Write($plain, 0, $plain.Length); $z.Close()
+    $packed = $ms.ToArray()
+    $head = $latin.GetBytes("%PDF-1.5`n%" + [char]0xE2 + [char]0xE3 + "`n30 0 obj`n<< /Type /ObjStm /N $($objs.Count) /First $($header.Length) /Filter /FlateDecode /Length $($packed.Length) >>`nstream`r`n")
+    $tail = $latin.GetBytes("`r`nendstream`nendobj`ntrailer`n<< /Root 1 0 R >>`n%%EOF`n")
+    $path = Join-Path $job $name
+    [IO.File]::WriteAllBytes($path, [byte[]]($head + $packed + $tail))
+    return $path
+}
+function New-Bytes([string]$name, [string]$text) { $path = Join-Path $job $name; [IO.File]::WriteAllBytes($path, $latin.GetBytes($text)); return $path }
+function Invoke-Tel([string[]]$paths) {
+    $list = Join-Path $base ('tel-' + [guid]::NewGuid().ToString('N') + '.txt')
+    [IO.File]::WriteAllText($list, ($paths -join "`r`n"), (New-Object Text.UTF8Encoding $false))
+    return Invoke-Werkmap 'tel' @('-Bestand', $list)
+}
+function Get-Pages($t, [string]$path) { return @($t.bestanden | Where-Object { $_.pad -eq $path })[0].paginas }
+
+$plain3 = New-PlainPdf 'drie.pdf' 3
+$packed = New-PackedPdf 'gepakt.pdf'
+# An incremental update: page tree object 2 again, now with a third page.
+$grown = New-PlainPdf 'gegroeid.pdf' 2
+[IO.File]::AppendAllText($grown, "2 0 obj`n<< /Type /Pages /Kids [ 4 0 R 5 0 R 9 0 R ] /Count 3 >>`nendobj`n9 0 obj`n<< /Type /Page /Parent 2 0 R >>`nendobj`ntrailer`n<< /Root 1 0 R /Prev 0 >>`n%%EOF`n", $latin)
+$t = Get-Json (Invoke-Tel @($plain3, $packed, $grown))
+Test-That 'DLG-01 tel: pages of a plain PDF (an outline count is no page count)' ((Get-Pages $t $plain3) -eq 3) "$($t | ConvertTo-Json -Compress -Depth 4)"
+Test-That 'DLG-01 tel: pages of a PDF whose page tree is compressed in an object stream' ((Get-Pages $t $packed) -eq 25)
+Test-That 'DLG-01 tel: pages of a PDF after an incremental update (the last version counts)' ((Get-Pages $t $grown) -eq 3)
+Test-That 'DLG-01 tel: the number of Documenten and pages of the job' ($t.documenten -eq 3 -and $t.paginas -eq 31)
+
+# The line: more than 5 Documenten or more than 20 pages is a helper, else the chat. A photo is one page.
+$six = @(1..3 | ForEach-Object { New-PlainPdf "zes-$_.pdf" 6 })
+$photos = @(1..3 | ForEach-Object { New-Bytes "foto-$_.jpg" ([string][char]0xFF + [char]0xD8 + [char]0xFF + 'made-up') })
+$t = Get-Json (Invoke-Tel ($six + $photos[0..1]))
+Test-That 'DLG-01 tel: 5 Documenten and 20 pages stay in the chat' ($t.documenten -eq 5 -and $t.paginas -eq 20 -and $t.advies -eq 'chat') "$($t | ConvertTo-Json -Compress -Depth 4)"
+$t = Get-Json (Invoke-Tel ($six + $photos))
+Test-That 'DLG-01 tel: 6 Documenten go to a helper' ($t.documenten -eq 6 -and $t.paginas -eq 21 -and $t.advies -eq 'helper') "$($t | ConvertTo-Json -Compress -Depth 4)"
+$big = New-PlainPdf 'groot.pdf' 21
+$t = Get-Json (Invoke-Tel @($big))
+Test-That 'DLG-01 tel: 21 pages in one Document go to a helper' ($t.documenten -eq 1 -and $t.paginas -eq 21 -and $t.advies -eq 'helper') "$($t | ConvertTo-Json -Compress -Depth 4)"
+$broken = New-Bytes 'stuk.pdf' "%PDF-1.7`nnothing here`n"
+$fake = New-Bytes 'geen.pdf' 'just text'
+$t = Get-Json (Invoke-Tel @($plain3, $broken, $fake))
+Test-That 'DLG-01 tel: a PDF whose pages cannot be counted is unknown, and the job goes to a helper' ($null -eq (Get-Pages $t $broken) -and $null -eq (Get-Pages $t $fake) -and $t.onbekend -eq 2 -and $t.advies -eq 'helper') "$($t | ConvertTo-Json -Compress -Depth 4)"
+$r = Invoke-Tel @($plain3, (Join-Path $job 'bestaat-niet.pdf'))
+Test-That 'DLG-01 tel: a missing file is refused, naming it' ($r.code -eq 1 -and $r.out -match 'bestaat-niet\.pdf') (Show $r)
+$r = Invoke-Tel @('\\server\share\x.pdf')
+Test-That 'DLG-01 tel: a network path is refused' ($r.code -eq 1) (Show $r)
+$before = [IO.File]::ReadAllBytes($packed)
+[void](Invoke-Tel @($packed))
+Test-That 'DLG-01 tel: the files stay unchanged' ([Convert]::ToBase64String($before) -eq [Convert]::ToBase64String([IO.File]::ReadAllBytes($packed)))
+
+[void][IO.Directory]::Delete($base, $true)
+if ($fail -gt 0) { "$fail failed"; exit 1 }
+'all passed'

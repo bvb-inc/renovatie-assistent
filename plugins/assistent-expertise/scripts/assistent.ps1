@@ -6,6 +6,8 @@
 # Every text value goes to SQLite as hex bytes, so no text can change a statement.
 # Names (plan section 11, ADR 0011): every name, Projectcode and approved Alias is a search key in namen; zoek answers
 # gevonden (exact only), twijfel (with candidates, never picked) or nieuw, as one JSON line; zoeklijst does many at once.
+# Calculator (EXP-03): reken and totalen give every amount in whole cents, from the values of waarden (the user's
+# Correctie wins); nooitaangerekend lists the Posten never charged (EXP-14); tel sizes a reading job (DLG-01).
 # Use: assistent.ps1 <verb> -Werkmap <werkmap> [options]
 # Windows PowerShell 5.1 compatible; ASCII only.
 param(
@@ -64,7 +66,10 @@ $usage = "Gebruik: assistent.ps1 <opdracht> -Werkmap '<werkmap>' ...; opdrachten
     "correctie -Tabel posten|vorderingsregels -Rij -Veld -Waarde -Reden [-Fout]; koppel -Tabel -Rij -Post -Door Claude|gebruiker; " +
     "vervangen -Vingerafdruk <oud> -Nieuw <nieuw>; fout -Vingerafdruk [-Pagina] -WatErStaat [-Juist] [-Bedrag] -Waarom; " +
     "afhandeling -Fout -Afhandeling; fouten -Project; vragen [-Project]; beantwoord -Vraag -Antwoord [-Rij | -Keuze eigen|document]; " +
-    "gelijkend -Project; verschillend -Tabel -Rij -Post -Door; controle [-Project]."
+    "gelijkend -Project; verschillend -Tabel -Rij -Post -Door; controle [-Project]; " +
+    "reken -Bedrag <cent[;cent...]> [-Aandeel <honderdsten %> | -Project <code: zijn coordinatiefee>]; totalen -Project; " +
+    "nooitaangerekend -Vingerafdruk <getekende offerte> -Datum <handtekening jjjj-mm-dd>; " +
+    "tel -Bestand <lijst: JSON-lijst of een pad per regel>."
 
 function Stop-Assistent([string]$message) {
     [Console]::Out.WriteLine($message)
@@ -231,6 +236,17 @@ function Get-List($object, [string]$name) {
 
 function Get-Rounded([decimal]$value) { return [long][Math]::Round($value, 0, [MidpointRounding]::AwayFromZero) }
 
+# EXP-03: a share (hundredths of a percent) of an amount in cents, rounded once to whole cents, half away from zero.
+function Get-Share([long]$cents, [long]$bp) { return Get-Rounded ([decimal]$cents * [decimal]$bp / 10000) }
+
+# One or more amounts in whole cents from a text option ("1250" or "1250;-300;99"), or a refusal. A comma is no
+# separator: "10,50" reads as euros and cents, so it is refused rather than read as two amounts.
+function ConvertTo-Bedragen([string]$value) {
+    $parts = @(([string]$value).Split([char[]]@(';')) | ForEach-Object { $_.Trim() })
+    if (-not $value -or -not $value.Trim()) { Stop-Assistent "Niet gedaan: geef met -Bedrag een of meer bedragen in hele cent. $usage" }
+    return @($parts | ForEach-Object { ConvertTo-Whole $_ 'Bedrag (in hele cent)' })
+}
+
 # The sums a printed total can stand for, over a set of lines (LZR-03, XLS-05): the amount excl. VAT, the VAT
 # (rounded per line, or per rate), and the amount incl. VAT; each with and without the Korting taken off. A minwerk
 # line lowers the sum. Per Korting choice 5 sums: 0 excl., 1-2 VAT, 3-4 incl.; the second 5 have the Korting off.
@@ -267,10 +283,16 @@ function Get-Gaps($lines, $totals) {
         if ($label -match '(?i)\bincl|\btvac\b|\bttc\b') { $kinds = @(3, 4) }
         elseif ($label -match '(?i)\bexcl|\bzonder btw\b|\bhtva\b|\bhtv\b') { $kinds = @(0) }
         elseif ($label -match '(?i)\bbtw\b|\btva\b|\bvat\b') { $kinds = @(1, 2) }
-        $sets = @(, @($lines))
+        # A VAT line that names its rate ("Btw 6%") is the VAT of the lines at that rate only.
+        $scope = @($lines)
+        if ($kinds.Count -eq 2 -and $kinds[0] -eq 1 -and $label -match '([0-9]+)(?:[.,]([0-9]{1,2}))?\s*%') {
+            $rate = [long]$Matches[1] * 100 + $(if ($Matches[2]) { [long]$Matches[2].PadRight(2, '0') } else { 0 })
+            $scope = @($lines | Where-Object { $null -ne $_.btw_bp -and [long]$_.btw_bp -eq $rate })
+        }
+        $sets = @(, $scope)
         if ($null -ne $t.pagina) {
-            $sets += , @($lines | Where-Object { $_.pagina -eq $t.pagina })
-            $sets += , @($lines | Where-Object { $null -ne $_.pagina -and $_.pagina -le $t.pagina })
+            $sets += , @($scope | Where-Object { $_.pagina -eq $t.pagina })
+            $sets += , @($scope | Where-Object { $null -ne $_.pagina -and $_.pagina -le $t.pagina })
         }
         $match = $false
         foreach ($set in $sets) {
@@ -340,6 +362,135 @@ function Get-LineJson([string]$table, [string]$alias) {
     }
     return "json_object('tabel', 'vorderingsregels', 'id', $alias.id, 'document', (SELECT d.vingerafdruk FROM vorderingen v JOIN documenten d " +
         "ON d.id = v.document_id WHERE v.id = $alias.vordering_id), 'pagina', $alias.pagina, 'nummer', $alias.nummer, 'tekst', $alias.tekst, 'bedrag_cent', $alias.bedrag_cent)"
+}
+
+# DB-04: the one read of a Project's lines for every calculation and the Excel file, as JSON: each value with the
+# user's Correctie applied, his Correcties beside it, and the row ids that the decision verbs take. The verbs waarden,
+# totalen and nooitaangerekend all read through here, so a Correctie wins in every amount.
+function Get-WaardenJson([long]$projectId) {
+    $postFields = ($correctable.posten | ForEach-Object { "'$_', " + (Get-Effective 'posten' 'p' $_) }) -join ', '
+    $regelFields = ($correctable.vorderingsregels | ForEach-Object { "'$_', " + (Get-Effective 'vorderingsregels' 'r' $_) }) -join ', '
+    return (Invoke-Change @"
+SELECT json_object('project', pr.code, 'documenten', json((SELECT json_group_array(json_object(
+  'id', d.id, 'vingerafdruk', d.vingerafdruk, 'kopie', d.kopie_pad, 'datum', d.datum, 'staat', d.staat, 'leesstaat', d.leesstaat,
+  'vervangen_door', (SELECT vingerafdruk FROM documenten WHERE id = d.vervangen_door_id),
+  'posten', json((SELECT json_group_array(json_object('id', p.id, 'pagina', p.pagina, 'nummer', p.nummer, 'tekst', p.tekst,
+      $postFields, 'voorwaarden', p.voorwaarden, 'soort', p.soort,
+      'meegeteld', json(CASE p.meegeteld WHEN 1 THEN 'true' ELSE 'false' END), 'waarom_niet', p.waarom_niet, 'post_id', p.post_id,
+      'gekoppeld_door', p.gekoppeld_door, 'correcties', $(Get-CorrectiesJson 'posten' 'p')) ORDER BY p.volgorde, p.id) FROM posten p WHERE p.document_id = d.id)),
+  'totalen', json((SELECT json_group_array(json_object('pagina', t.pagina, 'label', t.label, 'gedrukt_cent', t.gedrukt_cent) ORDER BY t.id)
+    FROM totalen t WHERE t.document_id = d.id)),
+  'vordering', json((SELECT json_object('id', v.id, 'project', vp.code, 'nummer', v.nummer, 'datum', v.datum, 'fase', v.fase,
+      'regels', json((SELECT json_group_array(json_object('id', r.id, 'pagina', r.pagina, 'nummer', r.nummer, 'tekst', r.tekst, $regelFields,
+        'post_id', r.post_id, 'gekoppeld_door', r.gekoppeld_door, 'correcties', $(Get-CorrectiesJson 'vorderingsregels' 'r')) ORDER BY r.volgorde, r.id)
+        FROM vorderingsregels r WHERE r.vordering_id = v.id)))
+    FROM vorderingen v JOIN projecten vp ON vp.id = v.project_id WHERE v.document_id = d.id))) ORDER BY d.id)
+  FROM documenten d WHERE d.project_id = pr.id)))
+FROM projecten pr WHERE pr.id = $projectId;
+"@).Trim()
+}
+
+# EXP-03: the sums of one set of counted lines (bedrag, btw_bp, korting_bp; a minwerk amount is already negative).
+# The rounding rule (taken from the Vorderingen of a real dossier, 20 Dec): every line is in whole cents as stored;
+# the Korting is rounded once per VAT rate and Korting share, over the sum of those lines; the VAT once per rate, over
+# that rate's sum after Korting; incl. = excl. + VAT. A line without a VAT rate leaves VAT and incl. empty: the
+# calculator never guesses VAT.
+function Get-LineSums($lines) {
+    $rates = @{}
+    foreach ($l in $lines) {
+        $key = if ($null -eq $l.btw_bp) { 'geen' } else { [string]$l.btw_bp }
+        if (-not $rates.ContainsKey($key)) { $rates[$key] = @{ bruto = [long]0; kortingen = @{} } }
+        $rates[$key].bruto += [long]$l.bedrag
+        $k = if ($null -eq $l.korting_bp) { [long]0 } else { [long]$l.korting_bp }
+        if (-not $rates[$key].kortingen.ContainsKey($k)) { $rates[$key].kortingen[$k] = [long]0 }
+        $rates[$key].kortingen[$k] += [long]$l.bedrag
+    }
+    $out = @(); $bruto = [long]0; $korting = [long]0; $vat = [long]0; $vatKnown = $true
+    $keys = @($rates.Keys | Sort-Object { if ($_ -eq 'geen') { [long]::MaxValue } else { [long]$_ } })
+    foreach ($key in $keys) {
+        $g = $rates[$key]
+        $off = [long]0
+        foreach ($k in $g.kortingen.Keys) { $off += Get-Share $g.kortingen[$k] $k }
+        $basis = $g.bruto - $off
+        $rateVat = $null
+        if ($key -eq 'geen') { $vatKnown = $false } else { $rateVat = Get-Share $basis ([long]$key); $vat += $rateVat }
+        $out += [pscustomobject][ordered]@{ btw_bp = $(if ($key -eq 'geen') { $null } else { [long]$key }); bruto_cent = $g.bruto
+            korting_cent = $off; basis_cent = $basis; btw_cent = $rateVat }
+        $bruto += $g.bruto; $korting += $off
+    }
+    $excl = $bruto - $korting
+    return [pscustomobject][ordered]@{ bruto_cent = $bruto; korting_cent = $korting; excl_cent = $excl; btw = $out
+        btw_cent = $(if ($vatKnown) { $vat } else { $null }); incl_cent = $(if ($vatKnown) { $excl + $vat } else { $null }) }
+}
+
+# EXP-03, EXP-06, XLS-04: the sums of a Project from the values of Get-WaardenJson (parsed): per Document (a Niet
+# meegeteld Post counts in no total; minwerk lowers it), per Vordering line (the linked Post's price x the share),
+# and per Post over the Vorderingen of Documenten that are not Vervangen.
+function Get-Totalen($w) {
+    $docs = @($w.documenten | Where-Object { $_ })
+    $allPosts = @{}
+    foreach ($d in $docs) { foreach ($p in @($d.posten | Where-Object { $_ })) { $allPosts[[long]$p.id] = @{ p = $p; d = $d } } }
+    $charged = @{}
+    $docOut = @(); $claimOut = @()
+    foreach ($d in $docs) {
+        $lines = @(); $meer = [long]0; $min = [long]0; $left = @(); $noAmount = 0
+        foreach ($p in @($d.posten | Where-Object { $_ })) {
+            if (-not $p.meegeteld) {
+                $left += [pscustomobject][ordered]@{ id = $p.id; nummer = $p.nummer; tekst = $p.tekst; bedrag_cent = $p.prijs_cent; waarom_niet = $p.waarom_niet }
+                continue
+            }
+            if ($null -eq $p.prijs_cent) { $noAmount++ }
+            $amount = if ($null -eq $p.prijs_cent) { [long]0 } else { [long]$p.prijs_cent }
+            if ($p.soort -eq 'minwerk') { $amount = -[Math]::Abs($amount); $min += $amount }
+            if ($p.soort -eq 'meerwerk') { $meer += $amount }
+            $lines += [pscustomobject]@{ bedrag = $amount; btw_bp = $p.btw_bp; korting_bp = $p.korting_bp }
+        }
+        $regels = @()
+        if ($d.vordering) {
+            foreach ($r in @($d.vordering.regels | Where-Object { $_ })) {
+                if ($null -eq $r.bedrag_cent) { $noAmount++ }
+                $lines += [pscustomobject]@{ bedrag = $(if ($null -eq $r.bedrag_cent) { [long]0 } else { [long]$r.bedrag_cent }); btw_bp = $r.btw_bp; korting_bp = $null }
+                $price = $null; $computed = $null
+                if ($null -ne $r.post_id -and $allPosts.ContainsKey([long]$r.post_id)) { $price = $allPosts[[long]$r.post_id].p.prijs_cent }
+                if ($null -ne $price -and $null -ne $r.aandeel_bp) { $computed = Get-Share ([long]$price) ([long]$r.aandeel_bp) }
+                $regels += [pscustomobject][ordered]@{ id = $r.id; nummer = $r.nummer; tekst = $r.tekst; aandeel_bp = $r.aandeel_bp; bedrag_cent = $r.bedrag_cent
+                    post_id = $r.post_id; prijs_cent = $price; berekend_cent = $computed
+                    verschil_cent = $(if ($null -ne $computed -and $null -ne $r.bedrag_cent) { [long]$r.bedrag_cent - $computed } else { $null }) }
+                if ($null -ne $r.post_id -and $d.staat -ne 'vervangen') {
+                    $key = [long]$r.post_id
+                    if (-not $charged.ContainsKey($key)) { $charged[$key] = @() }
+                    $charged[$key] += [pscustomobject][ordered]@{ vordering = $d.vordering.nummer; document = $d.vingerafdruk; regel = $r.id; aandeel_bp = $r.aandeel_bp; bedrag_cent = $r.bedrag_cent }
+                }
+            }
+        }
+        $sums = Get-LineSums $lines
+        $entry = [ordered]@{ id = $d.id; vingerafdruk = $d.vingerafdruk; kopie = $d.kopie; staat = $d.staat
+            vordering = $(if ($d.vordering) { $d.vordering.nummer } else { $null }) }
+        foreach ($prop in $sums.PSObject.Properties) { $entry[$prop.Name] = $prop.Value }
+        $entry.meerwerk_cent = $meer; $entry.minwerk_cent = $min; $entry.niet_meegeteld = $left; $entry.zonder_bedrag = $noAmount
+        $docOut += [pscustomobject]$entry
+        if ($d.vordering) {
+            $claimOut += [pscustomobject][ordered]@{ nummer = $d.vordering.nummer; document = $d.vingerafdruk; staat = $d.staat
+                excl_cent = $sums.excl_cent; btw_cent = $sums.btw_cent; incl_cent = $sums.incl_cent; regels = $regels }
+        }
+    }
+    $postOut = @()
+    foreach ($id in @($allPosts.Keys | Sort-Object)) {
+        $p = $allPosts[$id].p
+        if ($null -ne $p.post_id) { continue }
+        $c = @(); if ($charged.ContainsKey($id)) { $c = @($charged[$id]) }
+        if (-not $p.meegeteld -and $c.Count -eq 0) { continue }
+        $share = [long]0; $amount = [long]0; $shareKnown = $true
+        foreach ($x in $c) {
+            if ($null -eq $x.aandeel_bp) { $shareKnown = $false } else { $share += [long]$x.aandeel_bp }
+            if ($null -ne $x.bedrag_cent) { $amount += [long]$x.bedrag_cent }
+        }
+        $postOut += [pscustomobject][ordered]@{ id = $p.id; document = $allPosts[$id].d.vingerafdruk; nummer = $p.nummer; tekst = $p.tekst
+            soort = $p.soort; meegeteld = $p.meegeteld; prijs_cent = $p.prijs_cent
+            aangerekend_bp = $(if ($shareKnown) { $share } else { $null }); aangerekend_cent = $amount
+            rest_cent = $(if ($null -ne $p.prijs_cent) { [long]$p.prijs_cent - $amount } else { $null }); vorderingen = $c }
+    }
+    return [pscustomobject][ordered]@{ project = $w.project; documenten = $docOut; vorderingen = $claimOut; posten = $postOut }
 }
 
 # DB-09, SQL inside the store transaction: pairs the earlier lines of a Document ($old: id, nummer, tekst, bedrag,
@@ -915,9 +1066,83 @@ function Find-Een([string]$soort, $dingen, [string]$invoer) {
     return [ordered]@{ soort = $soort; invoer = $invoer; uitkomst = $uitkomst; vraag = $vraag; kandidaten = $kandidaten }
 }
 
-# The inputs of the bulk verb (NAM-05): a JSON list of texts, or one text per line; empty lines are left out. The
-# answer has one result per input, in the same order, so each file of an inventory keeps its own result.
-function Read-Invoerlijst([string]$path) {
+# ---- size of a job (DLG-01): Documenten and pages, without reading what they say
+# The objects packed in one compressed object stream of a PDF (/Type /ObjStm, /FlateDecode only), unpacked with
+# .NET's DeflateStream: a list of @{ n = object number; body = its text }. Anything else gives an empty list.
+function Get-PackedObjects([string]$dict, [byte[]]$bytes, [string]$text, [int]$streamAt) {
+    if ($dict -notmatch '/Filter\s*\[?\s*/FlateDecode\s*\]?' -or $dict -match '/DecodeParms') { return @() }
+    if ($dict -notmatch '/N\s+([0-9]+)') { return @() }
+    $count = [int]$Matches[1]
+    if ($dict -notmatch '/First\s+([0-9]+)') { return @() }
+    $first = [int]$Matches[1]
+    $start = $streamAt + 6
+    if ($start -lt $text.Length -and $text[$start] -eq "`r") { $start++ }
+    if ($start -lt $text.Length -and $text[$start] -eq "`n") { $start++ }
+    $end = $text.IndexOf('endstream', $start)
+    if ($end -lt 0 -or $end - $start -lt 3) { return @() }
+    try {
+        # Two bytes of zlib header first; DeflateStream reads the raw data after them.
+        $in = [IO.MemoryStream]::new($bytes, $start + 2, $end - $start - 2, $false)
+        $z = New-Object IO.Compression.DeflateStream $in, ([IO.Compression.CompressionMode]::Decompress)
+        $out = New-Object IO.MemoryStream
+        $z.CopyTo($out); $z.Dispose()
+        $plain = [Text.Encoding]::GetEncoding(28591).GetString($out.ToArray())
+    } catch { return @() }
+    if ($first -gt $plain.Length) { return @() }
+    $numbers = @([regex]::Matches($plain.Substring(0, $first), '[0-9]+') | ForEach-Object { [int]$_.Value })
+    if ($numbers.Count -lt 2 * $count) { return @() }
+    $objs = @()
+    for ($i = 0; $i -lt $count; $i++) {
+        $from = $first + $numbers[2 * $i + 1]
+        $to = if ($i + 1 -lt $count) { $first + $numbers[2 * $i + 3] } else { $plain.Length }
+        if ($from -gt $plain.Length -or $to -gt $plain.Length -or $to -lt $from) { return @() }
+        $objs += @{ n = [string]$numbers[2 * $i]; body = $plain.Substring($from, $to - $from) }
+    }
+    return $objs
+}
+
+# DLG-01: the number of pages of a PDF from its structure alone, with PowerShell and .NET only (ADR 0006); no text of
+# a page is read. Every object "n g obj ... endobj" is collected, also those packed in compressed object streams; a
+# later definition of the same object number wins (an incremental update). The pages are the /Count of the page tree
+# that the Catalog names; without one, the number of /Type /Page objects. Not a PDF, broken, or nothing found: $null.
+function Get-PdfPages([string]$path) {
+    try {
+        $fs = New-Object IO.FileStream $path, ([IO.FileMode]::Open), ([IO.FileAccess]::Read), ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+        try {
+            $bytes = New-Object byte[] $fs.Length
+            $read = 0
+            while ($read -lt $bytes.Length) { $got = $fs.Read($bytes, $read, $bytes.Length - $read); if ($got -le 0) { break }; $read += $got }
+        } finally { $fs.Dispose() }
+    } catch { return $null }
+    $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+    $at = $text.IndexOf('%PDF-')
+    if ($at -lt 0 -or $at -gt 1024) { return $null }
+    $objects = @{}
+    foreach ($m in [regex]::Matches($text, '(?s)(?<![0-9])([0-9]+)[ \t\r\n]+[0-9]+[ \t\r\n]+obj\b(.*?)\bendobj')) {
+        $body = $m.Groups[2].Value
+        $s = $body.IndexOf('stream')
+        $dict = if ($s -ge 0) { $body.Substring(0, $s) } else { $body }
+        $objects[$m.Groups[1].Value] = $dict
+        if ($s -ge 0 -and $dict -match '/Type\s*/ObjStm\b') {
+            foreach ($o in (Get-PackedObjects $dict $bytes $text ($m.Groups[2].Index + $s))) { $objects[$o.n] = $o.body }
+        }
+    }
+    foreach ($o in $objects.Values) {
+        if ($o -match '/Type\s*/Catalog\b' -and $o -match '/Pages\s+([0-9]+)\s+[0-9]+\s+R') {
+            $root = $objects[$Matches[1]]
+            if ($root -and $root -match '/Type\s*/Pages(?![A-Za-z])' -and $root -match '/Count\s+([0-9]+)') {
+                if ([int]$Matches[1] -gt 0) { return [int]$Matches[1] }
+            }
+        }
+    }
+    $leaves = @($objects.Values | Where-Object { $_ -match '/Type\s*/Page(?![A-Za-z])' }).Count
+    if ($leaves -gt 0) { return $leaves }
+    return $null
+}
+
+# A list file for the bulk verbs (zoeklijst, NAM-05; tel, DLG-01): a JSON list of texts, or one text per line; empty
+# lines are left out. The answer has one result per input, in the same order.
+function Read-Lijst([string]$path) {
     if (-not $path -or -not (Test-FullPath $path) -or -not [IO.File]::Exists($path)) { Stop-Assistent "Niet gedaan: geef met -Bestand het volledige pad van een bestaande lijst. $usage" }
     $text = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8).Trim([char]0xFEFF).Trim()
     if ($text.StartsWith('{')) { Stop-Assistent "Niet gedaan: '$path' is een JSON-object, geen lijst. Geef een JSON-lijst of een naam per regel." }
@@ -931,6 +1156,12 @@ function Read-Invoerlijst([string]$path) {
         }
     } else { $items = @($text -split "`r?`n" | Where-Object { $_.Trim() }) }
     if ($items.Count -eq 0) { Stop-Assistent "Niet gedaan: de lijst in '$path' is leeg." }
+    return $items
+}
+
+# NAM-05: a list of names (Read-Lijst), each with letters or digits.
+function Read-Invoerlijst([string]$path) {
+    $items = @(Read-Lijst $path)
     for ($i = 0; $i -lt $items.Count; $i++) {
         if (-not (ConvertTo-Zoeksleutel $items[$i])) { Stop-Assistent "Niet gedaan: naam $($i + 1) van de lijst ('$($items[$i])') heeft geen letters of cijfers. Er is niets gezocht." }
     }
@@ -1240,31 +1471,10 @@ FROM projecten p JOIN klanten k ON k.id = p.klant_id WHERE p.id = $projectId;
         [Console]::Out.WriteLine("Document $id geregistreerd bij Project '$Project'.")
     }
     'opslaan' { Save-Lezing $Bestand }
-    'waarden' {
-        # DB-04: the one read of a Project's lines for every calculation and the Excel file: each value with the
-        # user's Correctie applied, his Correcties beside it, and the row ids that the decision verbs take.
-        $projectId = Get-ProjectId $Project
-        $postFields = ($correctable.posten | ForEach-Object { "'$_', " + (Get-Effective 'posten' 'p' $_) }) -join ', '
-        $regelFields = ($correctable.vorderingsregels | ForEach-Object { "'$_', " + (Get-Effective 'vorderingsregels' 'r' $_) }) -join ', '
-        $json = (Invoke-Change @"
-SELECT json_object('project', pr.code, 'documenten', json((SELECT json_group_array(json_object(
-  'id', d.id, 'vingerafdruk', d.vingerafdruk, 'kopie', d.kopie_pad, 'datum', d.datum, 'staat', d.staat, 'leesstaat', d.leesstaat,
-  'vervangen_door', (SELECT vingerafdruk FROM documenten WHERE id = d.vervangen_door_id),
-  'posten', json((SELECT json_group_array(json_object('id', p.id, 'pagina', p.pagina, 'nummer', p.nummer, 'tekst', p.tekst,
-      $postFields, 'voorwaarden', p.voorwaarden, 'soort', p.soort,
-      'meegeteld', json(CASE p.meegeteld WHEN 1 THEN 'true' ELSE 'false' END), 'waarom_niet', p.waarom_niet, 'post_id', p.post_id,
-      'gekoppeld_door', p.gekoppeld_door, 'correcties', $(Get-CorrectiesJson 'posten' 'p')) ORDER BY p.volgorde, p.id) FROM posten p WHERE p.document_id = d.id)),
-  'totalen', json((SELECT json_group_array(json_object('pagina', t.pagina, 'label', t.label, 'gedrukt_cent', t.gedrukt_cent) ORDER BY t.id)
-    FROM totalen t WHERE t.document_id = d.id)),
-  'vordering', json((SELECT json_object('id', v.id, 'project', vp.code, 'nummer', v.nummer, 'datum', v.datum, 'fase', v.fase,
-      'regels', json((SELECT json_group_array(json_object('id', r.id, 'pagina', r.pagina, 'nummer', r.nummer, 'tekst', r.tekst, $regelFields,
-        'post_id', r.post_id, 'gekoppeld_door', r.gekoppeld_door, 'correcties', $(Get-CorrectiesJson 'vorderingsregels' 'r')) ORDER BY r.volgorde, r.id)
-        FROM vorderingsregels r WHERE r.vordering_id = v.id)))
-    FROM vorderingen v JOIN projecten vp ON vp.id = v.project_id WHERE v.document_id = d.id))) ORDER BY d.id)
-  FROM documenten d WHERE d.project_id = pr.id)))
-FROM projecten pr WHERE pr.id = $projectId;
-"@).Trim()
-        [Console]::Out.WriteLine($json)
+    'waarden' { [Console]::Out.WriteLine((Get-WaardenJson (Get-ProjectId $Project))) }
+    'totalen' {
+        # EXP-03: the sums of a Project, from the values of waarden (the user's Correcties win, DB-04).
+        [Console]::Out.WriteLine((ConvertTo-Json (Get-Totalen (Get-WaardenJson (Get-ProjectId $Project) | ConvertFrom-Json)) -Depth 8 -Compress))
     }
     'vervangen' {
         # DB-05: Document -Nieuw replaces Document -Vingerafdruk (same Project). The open Correcties on the old one
@@ -1529,6 +1739,108 @@ ORDER BY pv.code, v.nummer;
             foreach ($line in $found) { [Console]::Out.WriteLine($line) }
         }
         if ($failures.Count -gt 0) { exit 1 }
+    }
+    'tel' {
+        # DLG-01: before a reading job, the number of its Documenten and pages; above 5 Documenten or 20 pages the job
+        # runs in a helper, else in the chat. A PDF is counted from its structure, a photo or other file is one page.
+        # A PDF whose pages cannot be counted is unknown, and then the job goes to a helper (the safe side).
+        $paths = @(Read-Lijst $Bestand)
+        $files = @()
+        foreach ($path in $paths) {
+            $path = $path.Trim()
+            if (-not (Test-FullPath $path) -or -not [IO.File]::Exists($path) -or (Test-Link $path)) {
+                Stop-Assistent "Niet gedaan: '$path' is geen bestaand, gewoon bestand met een volledig lokaal pad. Er is niets geteld."
+            }
+            $isPdf = [IO.Path]::GetExtension($path) -ieq '.pdf'
+            if (-not $isPdf) {
+                try {
+                    $fs = New-Object IO.FileStream $path, ([IO.FileMode]::Open), ([IO.FileAccess]::Read), ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+                    $head = New-Object byte[] 1024
+                    $got = $fs.Read($head, 0, 1024); $fs.Dispose()
+                    $isPdf = [Text.Encoding]::GetEncoding(28591).GetString($head, 0, $got).Contains('%PDF-')
+                } catch { $isPdf = $false }
+            }
+            $kind = 'ander'; $pages = 1
+            if ($isPdf) { $kind = 'pdf'; $pages = Get-PdfPages $path }
+            elseif ($path -match '(?i)\.(jpe?g|png|gif|bmp|heic|webp|tiff?)$') { $kind = 'foto' }
+            $files += [pscustomobject][ordered]@{ pad = $path; soort = $kind; paginas = $pages }
+        }
+        $known = @($files | Where-Object { $null -ne $_.paginas })
+        $total = [long]0
+        foreach ($f in $known) { $total += $f.paginas }
+        $unknown = $files.Count - $known.Count
+        $reasons = @()
+        if ($files.Count -gt 5) { $reasons += "meer dan 5 Documenten ($($files.Count))" }
+        if ($total -gt 20) { $reasons += "meer dan 20 pagina's ($total)" }
+        if ($unknown -gt 0) { $reasons += "$unknown Document(en) met een onbekend aantal pagina's" }
+        $advice = if ($reasons.Count -gt 0) { 'helper' } else { 'chat' }
+        $why = if ($reasons.Count -gt 0) { $reasons -join '; ' } else { "$($files.Count) Documenten en $total pagina's: niet meer dan 5 Documenten en 20 pagina's" }
+        [Console]::Out.WriteLine((ConvertTo-Json ([pscustomobject][ordered]@{ documenten = $files.Count; paginas = $total; onbekend = $unknown
+                    advies = $advice; reden = $why; bestanden = $files }) -Depth 4 -Compress))
+    }
+    'nooitaangerekend' {
+        # EXP-14: the Posten of a signed Offerte (-Vingerafdruk) that are at 0% in every Vordering 12 months after the
+        # signature (-Datum, from the Document): "nooit aangerekend", a point to ask, never a Fout. A Post counts as
+        # charged when a line of a Vordering that is not Vervangen, linked to it (or to the Post it counts as), has a
+        # share or an amount other than 0. Niet meegeteld and minwerk Posten are not listed. Values as in waarden.
+        if ($Vingerafdruk -notmatch '^[0-9A-Fa-f]{64}\z') { Stop-Assistent "Niet gedaan: geef met -Vingerafdruk de getekende Offerte (SHA-256). $usage" }
+        $signedOn = [datetime]::MinValue
+        if (-not [datetime]::TryParseExact([string]$Datum, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$signedOn)) {
+            Stop-Assistent "Niet gedaan: geef met -Datum de datum van de handtekening (jjjj-mm-dd), zoals ze op de Offerte staat. $usage"
+        }
+        $fp = $Vingerafdruk.ToLowerInvariant()
+        $projectId = (Invoke-Change ("SELECT project_id FROM documenten WHERE vingerafdruk = " + (ConvertTo-SqlText $fp) + ";")).Trim()
+        if (-not $projectId) { Stop-Assistent "Niet gedaan: er is geen Document met vingerafdruk $Vingerafdruk." }
+        $w = Get-WaardenJson ([long]$projectId) | ConvertFrom-Json
+        $doc = @($w.documenten | Where-Object { $_ -and $_.vingerafdruk -eq $fp })[0]
+        $lines = @($doc.posten | Where-Object { $_ })
+        if ($doc.vordering -or $lines.Count -eq 0) { Stop-Assistent "Niet gedaan: Document $($fp.Substring(0, 12))... is geen Offerte met Posten." }
+        $from = $signedOn.AddMonths(12)
+        $result = [ordered]@{ document = $fp; getekend = $signedOn.ToString('yyyy-MM-dd'); vanaf = $from.ToString('yyyy-MM-dd'); posten = @() }
+        if ((Get-Date).Date -lt $from) {
+            $result.bericht = "Nog geen 12 maanden na de handtekening; vanaf $($result.vanaf) telt een Post op 0% als nooit aangerekend."
+        } else {
+            $perPost = @{}
+            foreach ($p in @((Get-Totalen $w).posten)) { $perPost[[long]$p.id] = $p }
+            foreach ($p in $lines) {
+                if (-not $p.meegeteld -or $p.soort -eq 'minwerk') { continue }
+                $root = if ($null -ne $p.post_id) { [long]$p.post_id } else { [long]$p.id }
+                $charges = @()
+                if ($perPost.ContainsKey($root)) { $charges = @($perPost[$root].vorderingen | Where-Object { $_ }) }
+                $charged = @($charges | Where-Object { ($null -ne $_.aandeel_bp -and $_.aandeel_bp -ne 0) -or ($null -ne $_.bedrag_cent -and $_.bedrag_cent -ne 0) })
+                if ($charged.Count -gt 0) { continue }
+                $result.posten += [pscustomobject][ordered]@{ id = $p.id; pagina = $p.pagina; nummer = $p.nummer; tekst = $p.tekst; prijs_cent = $p.prijs_cent
+                    post_id = $root; vorderingsregels = $charges.Count; staat = 'nooit aangerekend' }
+            }
+        }
+        [Console]::Out.WriteLine((ConvertTo-Json ([pscustomobject]$result) -Depth 6 -Compress))
+    }
+    'reken' {
+        # EXP-03: the calculator for amounts that no stored line holds (a printed base, a sum of totals). -Bedrag: one
+        # or more amounts in whole cents, added; -Aandeel: a share in hundredths of a percent, taken of that sum and
+        # rounded once, half a cent away from zero.
+        $amounts = @(ConvertTo-Bedragen $Bedrag)
+        $sum = [long]0
+        foreach ($a in $amounts) { $sum += $a }
+        $result = [ordered]@{ bedragen_cent = $amounts; som_cent = $sum }
+        if ($Project) {
+            # EXP-15: the coordinatiefee share of the Project; never assumed.
+            if ($Aandeel) { Stop-Assistent "Niet gedaan: geef -Aandeel of -Project, niet allebei. $usage" }
+            $projectId = Get-ProjectId $Project
+            $fee = (Invoke-Change "SELECT coalesce(coordinatiefee_bp, '') || '|' || coalesce(coordinatiefee_telt, '') FROM projecten WHERE id = $projectId;").Trim()
+            $feeShare, $feeCounts = $fee.Split([char[]]@('|'), 2)
+            if (-not $feeShare) {
+                Stop-Assistent "Niet gedaan: Project '$Project' heeft nog geen coordinatiefee. Vraag de gebruiker eenmaal het aandeel en wat meetelt, en sla het op met: coordinatiefee -Code '$Project' -Aandeel <honderdsten %> -Telt <wat telt mee>."
+            }
+            $result.aandeel_bp = [long]$feeShare
+            $result.coordinatiefee_telt = $feeCounts
+            $result.uitkomst_cent = Get-Share $sum ([long]$feeShare)
+        } elseif ($Aandeel) {
+            $share = ConvertTo-Whole $Aandeel 'Aandeel (in honderdsten van een procent, 2000 = 20%)'
+            $result.aandeel_bp = $share
+            $result.uitkomst_cent = Get-Share $sum $share
+        } else { $result.uitkomst_cent = $sum }
+        [Console]::Out.WriteLine((ConvertTo-Json ([pscustomobject]$result) -Compress))
     }
     'lezing' {
         if ($Vingerafdruk -notmatch '^[0-9A-Fa-f]{64}\z') { Stop-Assistent "Niet gedaan: de vingerafdruk is geen SHA-256. $usage" }

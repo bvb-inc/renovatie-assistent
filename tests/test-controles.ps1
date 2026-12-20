@@ -85,6 +85,23 @@ $telt = @"
 "@
 $r = Save-Lezing $telt
 Test-That 'LZR-03 lines that add up (page, running total, Korting, VAT, minwerk, Niet meegeteld) are stored as gelezen' ($r.code -eq 0 -and (Get-Leesstaat $fpA) -eq 'gelezen') (Show $r)
+# Two VAT rates, each with its own printed VAT line: 100,00 at 6% (VAT 6,00) and 200,00 at 21% (VAT 42,00); excl.
+# 300,00, incl. 348,00. "Btw 6%" is the VAT of the 6% lines only, not of all lines.
+$fpR = 'e5' * 32
+[void](Invoke-Werkmap 'document' @('-Project', 'TS15-PRO', '-Vingerafdruk', $fpR))
+$r = Save-Lezing @"
+{ "vingerafdruk": "$fpR",
+  "posten": [ { "tekst": "Sloop", "prijs_cent": 10000, "btw_bp": 600 }, { "tekst": "Keuring", "prijs_cent": 20000, "btw_bp": 2100 } ],
+  "totalen": [ { "label": "Excl. btw", "gedrukt_cent": 30000 }, { "label": "Btw 6%", "gedrukt_cent": 600 },
+    { "label": "Btw 21%", "gedrukt_cent": 4200 }, { "label": "Totaal", "gedrukt_cent": 34800 } ] }
+"@
+Test-That 'LZR-03 a VAT line with its rate is checked against the lines of that rate' ($r.code -eq 0 -and (Get-Leesstaat $fpR) -eq 'gelezen') (Show $r)
+$r = Save-Lezing @"
+{ "vingerafdruk": "$fpR",
+  "posten": [ { "tekst": "Sloop", "prijs_cent": 10000, "btw_bp": 600 }, { "tekst": "Keuring", "prijs_cent": 20000, "btw_bp": 2100 } ],
+  "totalen": [ { "label": "Btw 21%", "gedrukt_cent": 600 } ] }
+"@
+Test-That 'LZR-03 a VAT line of one rate does not match the VAT of another rate' ($r.code -eq 1 -and $r.out -match 'telt niet op') (Show $r)
 
 # ---- DB-04: a Correctie keeps the Document's value and the user's value; the user's value wins
 function Get-Waarden { $r = Invoke-Werkmap 'waarden' @('-Project', 'TS15-PRO'); if ($r.code -ne 0) { return $null }; return $r.out | ConvertFrom-Json }
