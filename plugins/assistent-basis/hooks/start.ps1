@@ -5,15 +5,21 @@ $ErrorActionPreference = 'Stop'
 
 # Is $other the work folder $full? Claude Code may write it down in another form (a junction, a short 8.3 name, a
 # subst drive): as in install.ps1, a probe file made in the work folder's .claude must show up there too. The probe
-# is removed at once; without a .claude folder only the plain comparison counts.
+# is removed at once; without a .claude folder only the plain comparison counts. Any error (an entry of another project
+# on a drive that is gone, a path Windows refuses, a .claude that takes no file) means "not this folder", so the search
+# goes on with the next entry. Paths are joined with [IO.Path]::Combine: Join-Path fails on a drive that is gone.
 function Test-SameFolder([string]$other, [string]$full) {
-    if ([string]::Equals([IO.Path]::GetFullPath($other).TrimEnd('\'), $full, [StringComparison]::OrdinalIgnoreCase)) { return $true }
-    $claude = Join-Path $full '.claude'
+    try {
+        if ([string]::Equals([IO.Path]::GetFullPath($other).TrimEnd('\'), $full, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    } catch { return $false }
+    $claude = [IO.Path]::Combine($full, '.claude')
     if (-not [IO.Directory]::Exists($claude)) { return $false }
-    $name = 'ra-proef-' + [Guid]::NewGuid().ToString('N')
-    $probe = Join-Path $claude $name
-    [IO.File]::WriteAllText($probe, '')
-    try { return [IO.File]::Exists((Join-Path $other ('.claude\' + $name))) } finally { [IO.File]::Delete($probe) }
+    $probe = [IO.Path]::Combine($claude, 'ra-proef-' + [Guid]::NewGuid().ToString('N'))
+    try {
+        [IO.File]::WriteAllText($probe, '')
+        return [IO.File]::Exists([IO.Path]::Combine($other, '.claude', [IO.Path]::GetFileName($probe)))
+    } catch { return $false }
+    finally { try { if ([IO.File]::Exists($probe)) { [IO.File]::Delete($probe) } } catch { } }
 }
 
 # The output of the expertise plugin's start check (assistent.ps1 start) for this work folder, or '' when that plugin

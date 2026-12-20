@@ -108,6 +108,30 @@ try {
     [IO.Directory]::Delete($second, $false)
     $checks += @{ n='UPK-01: the plugin listed under another name of the work folder: the check still runs'; ok=($r2.code -eq 0 -and
         $r2.out -match '(?m)^Installatie onvolledig\.' -and @(Get-ChildItem -LiteralPath (Join-Path $werk '.claude') -Filter 'ra-proef-*').Count -eq 0) }
+
+    # Entries of other projects that cannot be probed never stop the search: one on a drive that is gone (a USB disk,
+    # a subst drive), and one under a second name while .claude takes no new file. The real entry after them counts.
+    $used = @([IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.Substring(0, 1).ToUpperInvariant() })
+    $free = @([char[]]'QRSTUVWXYZ' | Where-Object { $used -notcontains [string]$_ })[0]
+    [void](cmd /c mklink /J $second $werk)
+    $entry = { param($project) "{ `"scope`": `"project`", `"projectPath`": " + (ConvertTo-Json $project) + ", `"installPath`": " + (ConvertTo-Json $expertise) + ' }' }
+    $list = Join-Path $config 'plugins\installed_plugins.json'
+    $claudeDir = Join-Path $werk '.claude'
+    [IO.File]::WriteAllText($list, "{ `"version`": 2, `"plugins`": { `"assistent-expertise@renovatie-assistent`": [ " +
+        (& $entry "$($free):\weg\Werkmap") + ', ' + (& $entry $second) + ', ' + (& $entry $werk) + ' ] } }')
+    [void](icacls $claudeDir /deny "$($env:USERNAME):(WD,AD)")
+    try { $r2 = Invoke-StartCheck $werk } finally { [void](icacls $claudeDir /remove:d $env:USERNAME) }
+    $checks += @{ n="UPK-01: an entry on a drive that is gone ($($free):) and a .claude without write right: no crash, the real entry still runs the check"; ok=($r2.code -eq 0 -and
+        $r2.out -match 'Werkregels' -and $r2.out -match '(?m)^Installatie onvolledig\.' -and $r2.err -notmatch 'no start check') }
+    $checks += @{ n='UPK-01: ... and no probe file is left'; ok=(@(Get-ChildItem -LiteralPath $claudeDir -Filter 'ra-proef-*').Count -eq 0) }
+    # Only the entry under the second name, .claude without write right: no check, no crash (the plain comparison fails).
+    [IO.File]::WriteAllText($list, "{ `"version`": 2, `"plugins`": { `"assistent-expertise@renovatie-assistent`": [ " + (& $entry $second) + ' ] } }')
+    [void](icacls $claudeDir /deny "$($env:USERNAME):(WD,AD)")
+    try { $r2 = Invoke-StartCheck $werk } finally { [void](icacls $claudeDir /remove:d $env:USERNAME) }
+    [IO.Directory]::Delete($second, $false)
+    $checks += @{ n='UPK-01: a probe that cannot be written falls back to the plain comparison: rules, no check, no error'; ok=($r2.code -eq 0 -and
+        $r2.out -match 'Werkregels' -and $r2.out -notmatch 'Startcontrole' -and $r2.err -notmatch 'no start check' -and
+        @(Get-ChildItem -LiteralPath $claudeDir -Filter 'ra-proef-*').Count -eq 0) }
     Set-Installed @('assistent-basis@renovatie-assistent', 'assistent-expertise@renovatie-assistent')
     # A start check that breaks never blocks the session: the rules come, the error goes to stderr only.
     $broken = Join-Path $tmp 'kapot'
