@@ -238,11 +238,15 @@ function Get-Gelijkend { return ConvertFrom-JsonList (Invoke-Werkmap 'gelijkend'
 function Get-PairName($pair) { return (@($pair.regels | ForEach-Object { "$($_.document.Substring(0, 2)):$($_.nummer)" } | Sort-Object) -join '+') }
 $pairs = @(Get-Gelijkend)
 $names = @($pairs | ForEach-Object { Get-PairName $_ } | Sort-Object) -join ' '
-Test-That 'DB-10 gelijkend lists each pair of look-alike lines from two Documents' ($names -eq 'a1:1.1+b2:1.1 a1:1.1+c3:S.1 a1:1.2+b2:1.2 a1:2.1+b2:2.1 a1:3.1+b2:3.1 b2:1.1+c3:S.1') $names
+# The Vorderingsregel 1.1 'Afbraak' (its link was lost above) looks like 1.1 'Afbraak keuken' of both versions and S.1.
+Test-That 'DB-10 gelijkend lists each pair of look-alike lines from two Documents, Vorderingsregels too' ($names -eq 'a1:1.1+b2:1.1 a1:1.1+c3:S.1 a1:1.1+d4:1.1 a1:1.2+b2:1.2 a1:2.1+b2:2.1 a1:3.1+b2:3.1 b2:1.1+c3:S.1 b2:1.1+d4:1.1 c3:S.1+d4:1.1') $names
+$r = Invoke-Werkmap 'controle' @('-Project', 'TS15-PRO')
+Test-That 'XLS-05 the check fails while look-alike lines do not count as one Post, and lists them' ($r.code -eq 1 -and $r.out -match 'lijken op elkaar' -and $r.out -match 'S\.1') (Show $r)
 foreach ($nr in @('1.1', '1.2', '2.1', '3.1')) {
     [void](Invoke-Werkmap 'koppel' @('-Tabel', 'posten', '-Rij', [string](Get-Post $fpA $nr).id, '-Post', [string](Get-Post $fpB $nr).id, '-Door', 'Claude'))
 }
 [void](Invoke-Werkmap 'koppel' @('-Tabel', 'posten', '-Rij', [string](Get-Post $fpS 'S.1').id, '-Post', [string](Get-Post $fpB '1.1').id, '-Door', 'Claude'))
+[void](Invoke-Werkmap 'koppel' @('-Tabel', 'vorderingsregels', '-Rij', [string](Get-Regel).id, '-Post', [string](Get-Post $fpB '1.1').id, '-Door', 'Claude'))
 $pairs = @(Get-Gelijkend)
 Test-That 'DB-10 lines that count as one Post are no longer listed' ($pairs.Count -eq 0) (($pairs | ForEach-Object { Get-PairName $_ }) -join ' ')
 
@@ -270,6 +274,88 @@ $r = Invoke-Werkmap 'controle' @('-Project', 'TS15-PRO')
 Test-That 'XLS-05 after a good re-read the check passes again' ($r.code -eq 0 -and $r.out -match 'Geen problemen') (Show $r)
 $r = Invoke-Werkmap 'controle' @('-Project', 'GEEN-PRO')
 Test-That 'XLS-05 the check of an unknown Project is refused' ($r.code -eq 1 -and $r.out -match 'GEEN-PRO') (Show $r)
+# Another Document with a line 'Schilderwerk' too: two different jobs. Marked verschillend, the pair stops failing.
+$fpH = 'f6' * 32
+[void](Invoke-Werkmap 'document' @('-Project', 'TS15-PRO', '-Vingerafdruk', $fpH))
+$gevel = @"
+{ "vingerafdruk": "$fpH",
+  "posten": [ { "pagina": 1, "nummer": "9.1", "tekst": "Schilderwerk", "prijs_cent": 15000, "btw_bp": 600 } ],
+  "totalen": [ { "pagina": 1, "label": "Totaal", "gedrukt_cent": 15000 } ] }
+"@
+[void](Save-Lezing $gevel)
+$r = Invoke-Werkmap 'controle' @('-Project', 'TS15-PRO')
+Test-That 'XLS-05 a new look-alike pair fails the check' ($r.code -eq 1 -and $r.out -match 'Schilderwerk') (Show $r)
+$r = Invoke-Werkmap 'verschillend' @('-Tabel', 'posten', '-Rij', [string](Get-Post $fpH '9.1').id, '-Post', [string](Get-Post $fpG '7.1').id, '-Door', 'gebruiker')
+$r2 = Invoke-Werkmap 'controle' @('-Project', 'TS15-PRO')
+Test-That 'DB-10 a pair marked verschillend no longer fails the check' ($r.code -eq 0 -and $r2.code -eq 0 -and @(Get-Gelijkend).Count -eq 0) ((Show $r) + (Show $r2))
+[void](Save-Lezing $gevel); [void](Save-Lezing $schilder.Replace('"prijs_cent": 3000', '"prijs_cent": 4000'))
+$r = Invoke-Werkmap 'controle' @('-Project', 'TS15-PRO')
+Test-That 'DB-10 the mark verschillend survives a re-read of both Documents' ($r.code -eq 0) (Show $r)
+$r = Invoke-Werkmap 'koppel' @('-Tabel', 'posten', '-Rij', [string](Get-Post $fpG '7.2').id, '-Post', [string](Get-Post $fpG '7.1').id, '-Door', 'Claude')
+Test-That 'DB-10 a line cannot count as a Post of its own Document' ($r.code -eq 1 -and $r.out -match 'Niet gedaan') (Show $r)
+
+# ---- Fix round 1: the reviewer's probes, in a second Project
+[void](Invoke-Werkmap 'project' @('-Klant', $k, '-Naam', 'Zolder', '-Code', 'TS15-TWEE'))
+$fp1 = '11' * 32; $fp2 = '22' * 32; $fp3 = '33' * 32; $fp4 = '44' * 32
+foreach ($fp in @($fp1, $fp2, $fp3, $fp4)) { [void](Invoke-Werkmap 'document' @('-Project', 'TS15-TWEE', '-Vingerafdruk', $fp)) }
+function Get-Twee([string]$fp) { $r = Invoke-Werkmap 'waarden' @('-Project', 'TS15-TWEE'); return @(($r.out | ConvertFrom-Json).documenten | Where-Object { $_.vingerafdruk -eq $fp })[0] }
+function Get-TweeVragen { return ConvertFrom-JsonList (Invoke-Werkmap 'vragen' @('-Project', 'TS15-TWEE')).out }
+$r = Save-Lezing "{ `"vingerafdruk`": `"$fp3`", `"posten`": [], `"totalen`": [ { `"pagina`": 1, `"label`": `"Totaal`", `"gedrukt_cent`": 1200000 } ] }"
+Test-That 'LZR-03 a printed total without counted lines is a gap' ($r.code -eq 1 -and $r.out -match 'telt niet op' -and $r.out -match 'verschil 1200000\b') (Show $r)
+# True lines 50,00 + 50,00 at 21%; read from the incl. column as 60,50 + 60,50 = 121,00, which equals the printed
+# "Totaal incl. btw" 121,00 only when it is taken as a sum excl. VAT.
+$incl = "{ `"vingerafdruk`": `"$fp4`", `"posten`": [ { `"pagina`": 1, `"nummer`": `"1`", `"tekst`": `"X`", `"prijs_cent`": 6050, `"btw_bp`": 2100 }, { `"pagina`": 1, `"nummer`": `"2`", `"tekst`": `"Y`", `"prijs_cent`": 6050, `"btw_bp`": 2100 } ], `"totalen`": [ { `"pagina`": 1, `"label`": `"Totaal incl. btw`", `"gedrukt_cent`": 12100 } ] }"
+$r = Save-Lezing $incl
+# Incl. VAT of what was read, VAT per line: 21% of 60,50 = 12,705, rounded 12,71, twice = 25,42; 121,00 + 25,42 =
+# 146,42, so the gap shown is 121,00 - 146,42 = -25,42.
+Test-That 'LZR-03 a total labelled incl. is only compared with sums incl. VAT' ($r.code -eq 1 -and $r.out -match 'telt niet op' -and $r.out -match 'verschil -2542\b') (Show $r)
+$r = Save-Lezing $incl.Replace('6050', '5000').Replace('Totaal incl. btw', 'Totaal excl. btw').Replace('12100', '10000')
+Test-That 'LZR-03 a total labelled excl. matches the sum excl. VAT' ($r.code -eq 0) (Show $r)
+# Two equal lines 'Stelpost' 10,00 on page 1 (21%) and page 2 (6%); the user corrects the VAT of the page 1 line.
+$l1 = '{ "pagina": 1, "tekst": "Stelpost", "prijs_cent": 1000, "btw_bp": 2100 }'
+$l2 = '{ "pagina": 2, "tekst": "Stelpost", "prijs_cent": 1000, "btw_bp": 600 }'
+[void](Save-Lezing "{ `"vingerafdruk`": `"$fp1`", `"posten`": [ $l1, $l2 ], `"totalen`": [] }")
+$row1 = @((Get-Twee $fp1).posten)[0]
+[void](Invoke-Werkmap 'correctie' @('-Tabel', 'posten', '-Rij', [string]$row1.id, '-Veld', 'btw_bp', '-Waarde', '0', '-Reden', 'btw verlegd'))
+[void](Save-Lezing "{ `"vingerafdruk`": `"$fp1`", `"posten`": [ $l2, $l1 ], `"totalen`": [] }")
+$rows = @((Get-Twee $fp1).posten)
+$p1 = @($rows | Where-Object { $_.pagina -eq 1 })[0]; $p2 = @($rows | Where-Object { $_.pagina -eq 2 })[0]
+Test-That 'DB-09 equal lines pair on their page and rate too, so a Correctie never moves to the other line' ($p1.id -eq $row1.id -and $p1.btw_bp -eq 0 -and @($p1.correcties).Count -eq 1 -and @($p2.correcties).Count -eq 0 -and $p2.btw_bp -eq 600) ($rows | ConvertTo-Json -Compress -Depth 5)
+# A re-read that reads the corrected field of the same line otherwise: one question; the user value still wins.
+[void](Save-Lezing "{ `"vingerafdruk`": `"$fp1`", `"posten`": [ $($l1.Replace('2100', '1200')), $l2 ], `"totalen`": [] }")
+$p1 = @(@((Get-Twee $fp1).posten) | Where-Object { $_.pagina -eq 1 })[0]
+$qs = @(Get-TweeVragen | Where-Object { $_.soort -eq 'andere waarde' })
+Test-That 'DB-09 a re-read with another value in a corrected field asks once, never silently' ($p1.id -eq $row1.id -and $p1.btw_bp -eq 0 -and @($p1.correcties)[0].documentwaarde -eq 1200 -and $qs.Count -eq 1 -and $qs[0].gegevens.nieuwe_waarde -eq 1200 -and $qs[0].gegevens.documentwaarde -eq 2100) (($p1 | ConvertTo-Json -Compress -Depth 5) + ($qs | ConvertTo-Json -Compress -Depth 6))
+$r = Invoke-Werkmap 'beantwoord' @('-Vraag', [string]$qs[0].id, '-Antwoord', 'blijft 0', '-Keuze', 'eigen')
+Test-That 'DB-09 the answer eigen keeps the user value on that line' ($r.code -eq 0 -and @(@((Get-Twee $fp1).posten) | Where-Object { $_.pagina -eq 1 })[0].btw_bp -eq 0) (Show $r)
+# A replaced Document's Correctie, and a question whose new line a later re-read removes.
+[void](Save-Lezing "{ `"vingerafdruk`": `"$fp2`", `"posten`": [ { `"nummer`": `"9`", `"tekst`": `"Z`", `"prijs_cent`": 500 } ], `"totalen`": [] }")
+$z = @((Get-Twee $fp2).posten)[0]
+[void](Invoke-Werkmap 'correctie' @('-Tabel', 'posten', '-Rij', [string]$z.id, '-Veld', 'prijs_cent', '-Waarde', '400', '-Reden', 'r'))
+$r = Invoke-Werkmap 'vervangen' @('-Vingerafdruk', $fp2, '-Nieuw', $fp1)
+$l1b = $l1.Replace('2100', '1200')
+$z1 = "{ `"vingerafdruk`": `"$fp1`", `"posten`": [ $l2, $l1b, { `"nummer`": `"9`", `"tekst`": `"Z`", `"prijs_cent`": 450 } ], `"totalen`": [] }"
+[void](Save-Lezing $z1)
+$old = @(Get-TweeVragen | Where-Object { $_.soort -eq 'andere waarde' })
+[void](Save-Lezing $z1.Replace('450', '460'))
+$r = Invoke-Werkmap 'beantwoord' @('-Vraag', [string]$old[0].id, '-Antwoord', 'mijn', '-Keuze', 'eigen')
+$now = @(Get-TweeVragen | Where-Object { $_.soort -eq 'andere waarde' })
+$zRow = @(@((Get-Twee $fp1).posten) | Where-Object { $_.tekst -eq 'Z' })[0]
+Test-That 'DB-05 a question whose new line is gone can no longer move the Correctie' ($old.Count -eq 1 -and $r.code -eq 1 -and @((Get-Twee $fp2).posten)[0].prijs_cent -eq 400) ((Show $r) + ($old | ConvertTo-Json -Compress -Depth 6))
+Test-That 'DB-05 the re-read asks again, about the line that is there now' ($now.Count -eq 1 -and $now[0].gegevens.nieuwe_rij -eq $zRow.id -and $now[0].gegevens.nieuwe_waarde -eq 460) ($now | ConvertTo-Json -Compress -Depth 6)
+$r = Invoke-Werkmap 'vervangen' @('-Vingerafdruk', $fp1, '-Nieuw', $fp2)
+Test-That 'DB-05 vervangen refuses a loop (a replaced Document as the new one)' ($r.code -eq 1 -and $r.out -match 'Niet gedaan' -and (Get-Twee $fp1).staat -eq 'actief') (Show $r)
+$r = Invoke-Werkmap 'vervangen' @('-Vingerafdruk', $fp4, '-Nieuw', $fp2)
+Test-That 'DB-05 vervangen refuses a new Document that is itself replaced' ($r.code -eq 1 -and (Get-Twee $fp4).staat -eq 'actief') (Show $r)
+# A Correctie question: closing it needs the line (-Rij, in the same Project) or -Keuze document.
+[void](Save-Lezing "{ `"vingerafdruk`": `"$fp1`", `"posten`": [ $l2, { `"nummer`": `"9`", `"tekst`": `"Z`", `"prijs_cent`": 460 } ], `"totalen`": [] }")
+$cqs = @(Get-TweeVragen | Where-Object { $_.soort -eq 'correctie' })
+$r = Invoke-Werkmap 'beantwoord' @('-Vraag', [string]$cqs[0].id, '-Antwoord', 'weet ik niet')
+Test-That 'DB-09 a Correctie question does not close with only an answer text' ($cqs.Count -ge 1 -and $r.code -eq 1 -and @(Get-TweeVragen | Where-Object { $_.id -eq $cqs[0].id }).Count -eq 1) (Show $r)
+$r = Invoke-Werkmap 'beantwoord' @('-Vraag', [string]$cqs[0].id, '-Antwoord', 'die regel', '-Rij', [string](Get-Post $fpG '7.1').id)
+Test-That 'DB-09 the answer -Rij must name a line of the same Project' ($r.code -eq 1 -and @(Get-TweeVragen | Where-Object { $_.id -eq $cqs[0].id }).Count -eq 1) (Show $r)
+$r = Invoke-Werkmap 'beantwoord' @('-Vraag', [string]$cqs[0].id, '-Antwoord', 'laat maar', '-Keuze', 'document')
+Test-That 'DB-09 -Keuze document closes a Correctie question' ($r.code -eq 0 -and @(Get-TweeVragen | Where-Object { $_.id -eq $cqs[0].id }).Count -eq 0) (Show $r)
 
 if ([IO.Directory]::Exists($base)) { [IO.Directory]::Delete($base, $true) }
 "$fail failed"

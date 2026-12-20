@@ -57,7 +57,7 @@ $usage = "Gebruik: assistent.ps1 <opdracht> -Werkmap '<werkmap>' ...; opdrachten
     "correctie -Tabel posten|vorderingsregels -Rij -Veld -Waarde -Reden [-Fout]; koppel -Tabel -Rij -Post -Door Claude|gebruiker; " +
     "vervangen -Vingerafdruk <oud> -Nieuw <nieuw>; fout -Vingerafdruk [-Pagina] -WatErStaat [-Juist] [-Bedrag] -Waarom; " +
     "afhandeling -Fout -Afhandeling; fouten -Project; vragen [-Project]; beantwoord -Vraag -Antwoord [-Rij | -Keuze eigen|document]; " +
-    "gelijkend -Project; controle [-Project]."
+    "gelijkend -Project; verschillend -Tabel -Rij -Post -Door; controle [-Project]."
 
 function Stop-Assistent([string]$message) {
     [Console]::Out.WriteLine($message)
@@ -226,7 +226,7 @@ function Get-Rounded([decimal]$value) { return [long][Math]::Round($value, 0, [M
 
 # The sums a printed total can stand for, over a set of lines (LZR-03, XLS-05): the amount excl. VAT, the VAT
 # (rounded per line, or per rate), and the amount incl. VAT; each with and without the Korting taken off. A minwerk
-# line lowers the sum. The script checks; it never decides which kind a total is, so any of these may match.
+# line lowers the sum. Per Korting choice 5 sums: 0 excl., 1-2 VAT, 3-4 incl.; the second 5 have the Korting off.
 function Get-Sums($lines) {
     $sums = @()
     foreach ($netto in @($false, $true)) {
@@ -249,22 +249,31 @@ function Get-Sums($lines) {
 
 # The printed totals that no sum of the counted lines explains (LZR-03, XLS-05). A total on page p may cover the
 # lines of page p, of pages 1 to p, or of the whole Document. Lines: pagina, bedrag, btw_bp, korting_bp.
-# Each gap: pagina, label, printed, the nearest sum, and the difference (printed minus that sum).
+# A label that says incl., excl. or btw is compared only with that kind of sum; another label with any kind.
+# Without counted lines every sum is 0, so a printed total other than 0 is a gap.
+# Each gap: pagina, label, printed, the sum of its page, and the difference (printed minus that sum).
 function Get-Gaps($lines, $totals) {
     $gaps = @()
-    if (@($lines).Count -eq 0) { return $gaps }
     foreach ($t in $totals) {
+        $label = [string]$t.label
+        $kinds = @(0, 1, 2, 3, 4)
+        if ($label -match '(?i)\bincl|\btvac\b|\bttc\b') { $kinds = @(3, 4) }
+        elseif ($label -match '(?i)\bexcl|\bzonder btw\b|\bhtva\b|\bhtv\b') { $kinds = @(0) }
+        elseif ($label -match '(?i)\bbtw\b|\btva\b|\bvat\b') { $kinds = @(1, 2) }
         $sets = @(, @($lines))
         if ($null -ne $t.pagina) {
             $sets += , @($lines | Where-Object { $_.pagina -eq $t.pagina })
             $sets += , @($lines | Where-Object { $null -ne $_.pagina -and $_.pagina -le $t.pagina })
         }
         $match = $false
-        foreach ($set in $sets) { if ((Get-Sums $set) -contains [long]$t.gedrukt) { $match = $true } }
+        foreach ($set in $sets) {
+            $sums = @(Get-Sums $set)
+            foreach ($i in $kinds) { if ($sums[$i] -eq [long]$t.gedrukt -or $sums[$i + 5] -eq [long]$t.gedrukt) { $match = $true } }
+        }
         if (-not $match) {
-            # The gap is shown against the plain sum of the lines of its page (or of the Document without a page).
-            $plain = (Get-Sums $sets[-1])[0]
-            if ($null -ne $t.pagina) { $plain = (Get-Sums $sets[1])[0] }
+            # The gap is shown against the sum of the label's kind (excl. when any) over its page (or the Document).
+            $plain = (Get-Sums $sets[-1])[$kinds[0]]
+            if ($null -ne $t.pagina) { $plain = (Get-Sums $sets[1])[$kinds[0]] }
             $gaps += [pscustomobject]@{ pagina = $t.pagina; label = $t.label; gedrukt = [long]$t.gedrukt; regels = $plain; verschil = [long]$t.gedrukt - $plain }
         }
     }
@@ -296,6 +305,18 @@ function Get-Effective([string]$table, [string]$alias, [string]$field) {
         "AND c.veld = '$field' AND c.staat <> 'ingetrokken'), $alias.$field)"
 }
 
+# The Project id of one row of posten or vorderingsregels (SQL subquery); empty when the row does not exist.
+function Get-RowProjectSql([string]$table, [string]$row) {
+    if ($table -eq 'posten') { return "(SELECT d.project_id FROM posten s JOIN documenten d ON d.id = s.document_id WHERE s.id = $row)" }
+    return "(SELECT d.project_id FROM vorderingsregels s JOIN vorderingen v ON v.id = s.vordering_id JOIN documenten d ON d.id = v.document_id WHERE s.id = $row)"
+}
+
+# The Document id of one row of posten or vorderingsregels (SQL subquery).
+function Get-RowDocumentSql([string]$table, [string]$row) {
+    if ($table -eq 'posten') { return "(SELECT document_id FROM posten WHERE id = $row)" }
+    return "(SELECT v.document_id FROM vorderingsregels s JOIN vorderingen v ON v.id = s.vordering_id WHERE s.id = $row)"
+}
+
 # The Correcties of one row as a JSON array (SQL).
 function Get-CorrectiesJson([string]$table, [string]$alias) {
     return "json((SELECT json_group_array(json_object('id', c.id, 'veld', c.veld, 'documentwaarde', CAST(c.documentwaarde AS INTEGER), " +
@@ -315,17 +336,50 @@ function Get-LineJson([string]$table, [string]$alias) {
 }
 
 # DB-09, SQL inside the store transaction: pairs the earlier lines of a Document ($old: id, nummer, tekst, bedrag,
-# volgorde) with the new ones (temp.nieuw_<table>) by number + text + amount; equal lines pair in their order. A
-# paired line keeps its row, so every decision on it stays. temp.weg_<table> holds the rows that the new lezing no
-# longer has.
-function Get-PairSql([string]$table, [string]$old) {
+# volgorde and the $extra columns) with the new ones (temp.nieuw_<table>) by number + text + amount. First pass:
+# lines that also agree on page and the other read fields ($extra), so equal lines never swap rows; second pass: the
+# rest by number + text + amount alone, in their order. A paired line keeps its row, so every decision on it stays.
+# temp.weg_<table> holds the rows that the new lezing no longer has.
+function Get-PairSql([string]$table, [string]$old, [string[]]$extra) {
+    $cols = ($extra -join ', ')
+    $on = (@($extra | ForEach-Object { "o.$_ IS n.$_" }) -join ' AND ')
     return @"
 CREATE TEMP TABLE paar_$table AS
-  WITH o AS (SELECT id, nummer, tekst, bedrag, row_number() OVER (PARTITION BY nummer, tekst, bedrag ORDER BY volgorde, id) AS k FROM ($old)),
-       n AS (SELECT volg, nummer, tekst, bedrag, row_number() OVER (PARTITION BY nummer, tekst, bedrag ORDER BY volg) AS k FROM temp.nieuw_$table)
-  SELECT o.id AS id, n.volg AS volg FROM o JOIN n ON o.nummer IS n.nummer AND o.tekst = n.tekst AND o.bedrag IS n.bedrag AND o.k = n.k;
+  WITH o AS (SELECT id, nummer, tekst, bedrag, row_number() OVER (PARTITION BY nummer, tekst, bedrag, $cols ORDER BY volgorde, id) AS k, $cols FROM ($old)),
+       n AS (SELECT volg, nummer, tekst, bedrag, row_number() OVER (PARTITION BY nummer, tekst, bedrag, $cols ORDER BY volg) AS k, $cols FROM temp.nieuw_$table)
+  SELECT o.id AS id, n.volg AS volg FROM o JOIN n ON o.nummer IS n.nummer AND o.tekst = n.tekst AND o.bedrag IS n.bedrag AND $on AND o.k = n.k;
+INSERT INTO temp.paar_$table (id, volg)
+  WITH o AS (SELECT id, nummer, tekst, bedrag, row_number() OVER (PARTITION BY nummer, tekst, bedrag ORDER BY volgorde, id) AS k FROM ($old)
+             WHERE id NOT IN (SELECT id FROM temp.paar_$table)),
+       n AS (SELECT volg, nummer, tekst, bedrag, row_number() OVER (PARTITION BY nummer, tekst, bedrag ORDER BY volg) AS k FROM temp.nieuw_$table
+             WHERE volg NOT IN (SELECT volg FROM temp.paar_$table))
+  SELECT o.id, n.volg FROM o JOIN n ON o.nummer IS n.nummer AND o.tekst = n.tekst AND o.bedrag IS n.bedrag AND o.k = n.k;
 CREATE TEMP TABLE weg_$table AS SELECT id FROM ($old) WHERE id NOT IN (SELECT id FROM temp.paar_$table);
 "@
+}
+
+# DB-09, SQL inside the store transaction, after the paired rows took the new read values: a Correctie whose field
+# the new lezing reads otherwise gets that value as its Document value, and one question (the user value still wins).
+function Get-ReReadSql([string]$table, [long]$docId, [string]$today) {
+    $sql = New-Object Text.StringBuilder
+    foreach ($field in $correctable[$table]) {
+        [void]$sql.AppendLine(@"
+UPDATE vragen SET antwoord = 'vervallen: de regel is opnieuw gelezen', beantwoord_op = '$today'
+  WHERE soort = 'andere waarde' AND antwoord IS NULL AND correctie_id IN (SELECT c.id FROM correcties c JOIN $table x ON x.id = c.rij_id
+    WHERE c.tabel = '$table' AND c.veld = '$field' AND c.staat <> 'ingetrokken' AND c.rij_id IN (SELECT id FROM temp.paar_$table)
+      AND CAST(x.$field AS TEXT) IS NOT c.documentwaarde);
+INSERT INTO vragen (soort, document_id, correctie_id, gegevens, gesteld_op)
+  SELECT 'andere waarde', $docId, c.id, json_object('grond', 'herlezing', 'tabel', '$table', 'veld', c.veld, 'eigen_waarde', CAST(c.eigen_waarde AS INTEGER),
+    'datum', c.datum, 'reden', c.reden, 'documentwaarde', CAST(c.documentwaarde AS INTEGER), 'nieuwe_waarde', x.$field, 'nieuwe_rij', x.id), '$today'
+  FROM correcties c JOIN $table x ON x.id = c.rij_id
+  WHERE c.tabel = '$table' AND c.veld = '$field' AND c.staat <> 'ingetrokken' AND c.rij_id IN (SELECT id FROM temp.paar_$table)
+    AND CAST(x.$field AS TEXT) IS NOT c.documentwaarde ORDER BY c.id;
+UPDATE correcties SET documentwaarde = (SELECT CAST(x.$field AS TEXT) FROM $table x WHERE x.id = correcties.rij_id), staat = 'open', gesloten_door_id = NULL
+  WHERE tabel = '$table' AND veld = '$field' AND staat <> 'ingetrokken' AND rij_id IN (SELECT id FROM temp.paar_$table)
+    AND (SELECT CAST(x.$field AS TEXT) FROM $table x WHERE x.id = correcties.rij_id) IS NOT documentwaarde;
+"@)
+    }
+    return $sql.ToString()
 }
 
 # DB-09, SQL inside the store transaction: every decision on a row that goes becomes one question, and keeps its own
@@ -371,32 +425,74 @@ INSERT INTO temp.tegen SELECT c.id, '$t', x.id, $value
     [void]$sql.AppendLine(@"
 UPDATE correcties SET staat = 'bevestigd', gesloten_door_id = $newDoc
   WHERE id IN (SELECT t.correctie_id FROM temp.tegen t JOIN correcties k ON k.id = t.correctie_id WHERE CAST(t.nieuwe_waarde AS TEXT) IS k.eigen_waarde);
+UPDATE vragen SET antwoord = 'vervallen: opnieuw vergeleken', beantwoord_op = '$today'
+  WHERE soort = 'andere waarde' AND antwoord IS NULL AND document_id = $newDoc AND gegevens ->> '$.grond' = 'vervangen'
+    AND NOT EXISTS (SELECT 1 FROM temp.tegen t JOIN correcties c ON c.id = t.correctie_id WHERE t.correctie_id = vragen.correctie_id
+      AND t.nieuwe_rij = vragen.gegevens ->> '$.nieuwe_rij' AND t.nieuwe_waarde IS vragen.gegevens ->> '$.nieuwe_waarde' AND c.staat = 'open');
 INSERT INTO vragen (soort, document_id, correctie_id, gegevens, gesteld_op)
-  SELECT 'andere waarde', $newDoc, c.id, json_object('tabel', t.tabel, 'veld', c.veld, 'eigen_waarde', CAST(c.eigen_waarde AS INTEGER), 'datum', c.datum,
+  SELECT 'andere waarde', $newDoc, c.id, json_object('grond', 'vervangen', 'tabel', t.tabel, 'veld', c.veld, 'eigen_waarde', CAST(c.eigen_waarde AS INTEGER), 'datum', c.datum,
     'reden', c.reden, 'documentwaarde', CAST(c.documentwaarde AS INTEGER), 'oud_document', (SELECT vingerafdruk FROM documenten WHERE vervangen_door_id = $newDoc
     AND id = CASE t.tabel WHEN 'posten' THEN (SELECT document_id FROM posten WHERE id = c.rij_id)
       ELSE (SELECT v.document_id FROM vorderingsregels r JOIN vorderingen v ON v.id = r.vordering_id WHERE r.id = c.rij_id) END),
     'nieuwe_waarde', t.nieuwe_waarde, 'nieuwe_rij', t.nieuwe_rij), '$today'
   FROM temp.tegen t JOIN correcties c ON c.id = t.correctie_id
-  WHERE c.staat = 'open' AND NOT EXISTS (SELECT 1 FROM vragen q WHERE q.soort = 'andere waarde' AND q.correctie_id = c.id AND q.document_id = $newDoc)
+  WHERE c.staat = 'open' AND NOT EXISTS (SELECT 1 FROM vragen q WHERE q.soort = 'andere waarde' AND q.correctie_id = c.id AND q.document_id = $newDoc AND q.antwoord IS NULL)
   ORDER BY c.id;
 "@)
     return $sql.ToString()
 }
 
-# DB-10: pairs of look-alike lines (SQL rows a, b of posten) in Project $projectId that do not count as one Post:
-# both counted, from two Documenten, neither linked on to a Post; the same text (case and outer spaces aside), or the
-# same amount with the same number or one text inside the other.
+# DB-10: pairs of look-alike lines in Project $projectId that do not count as one Post and are not marked
+# verschillend (SQL rows: a_tabel, a_id, b_id; b is a line of posten). Two lines of posten: both counted, from two
+# Documenten, neither linked on to a Post; the same text (case and outer spaces aside), or the same amount with the
+# same number or one text inside the other. A Vorderingsregel without a Post and a line of posten of another
+# Document: the same text, or the same number with one text inside the other (a share amount is no price).
 function Get-LookAlikeSql([long]$projectId) {
+    $inside = "(instr(lower(trim({0}.tekst)), lower(trim(b.tekst))) > 0 OR instr(lower(trim(b.tekst)), lower(trim({0}.tekst))) > 0)"
     return @"
-SELECT a.*, b.id AS b_id FROM posten a JOIN posten b ON b.id > a.id AND b.document_id <> a.document_id
+SELECT 'posten' AS a_tabel, a.id AS a_id, b.id AS b_id FROM posten a JOIN posten b ON b.id > a.id AND b.document_id <> a.document_id
   JOIN documenten da ON da.id = a.document_id JOIN documenten db ON db.id = b.document_id
   WHERE da.project_id = $projectId AND db.project_id = $projectId AND a.meegeteld = 1 AND b.meegeteld = 1
     AND a.post_id IS NULL AND b.post_id IS NULL
     AND (lower(trim(a.tekst)) = lower(trim(b.tekst))
-      OR (a.prijs_cent = b.prijs_cent AND a.prijs_cent <> 0 AND (a.nummer = b.nummer
-        OR instr(lower(trim(a.tekst)), lower(trim(b.tekst))) > 0 OR instr(lower(trim(b.tekst)), lower(trim(a.tekst))) > 0)))
+      OR (a.prijs_cent = b.prijs_cent AND a.prijs_cent <> 0 AND (a.nummer = b.nummer OR $($inside -f 'a'))))
+    AND NOT EXISTS (SELECT 1 FROM verschillend m WHERE m.a_tabel = 'posten' AND ((m.a_id = a.id AND m.post_id = b.id) OR (m.a_id = b.id AND m.post_id = a.id)))
+UNION ALL
+SELECT 'vorderingsregels', r.id, b.id FROM vorderingsregels r JOIN vorderingen v ON v.id = r.vordering_id
+  JOIN documenten dr ON dr.id = v.document_id JOIN posten b ON b.document_id <> v.document_id JOIN documenten db ON db.id = b.document_id
+  WHERE dr.project_id = $projectId AND db.project_id = $projectId AND r.post_id IS NULL AND b.post_id IS NULL AND b.meegeteld = 1
+    AND (lower(trim(r.tekst)) = lower(trim(b.tekst)) OR (r.nummer = b.nummer AND $($inside -f 'r')))
+    AND NOT EXISTS (SELECT 1 FROM verschillend m WHERE m.a_tabel = 'vorderingsregels' AND m.a_id = r.id AND m.post_id = b.id)
 "@
+}
+
+# DB-10: the look-alike pairs of a Project as a JSON list: { regels: [line a, Post b] }.
+function Get-LookAlikeJson([long]$projectId) {
+    return (Invoke-Change @"
+SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('regels', json_array(
+    json(CASE l.a_tabel WHEN 'posten' THEN (SELECT $(Get-LineJson 'posten' 'a') FROM posten a WHERE a.id = l.a_id)
+      ELSE (SELECT $(Get-LineJson 'vorderingsregels' 'a') FROM vorderingsregels a WHERE a.id = l.a_id) END),
+    json((SELECT $(Get-LineJson 'posten' 'b') FROM posten b WHERE b.id = l.b_id)))) AS x
+  FROM ($(Get-LookAlikeSql $projectId)) l ORDER BY l.a_tabel DESC, l.a_id, l.b_id);
+"@).Trim()
+}
+
+# DB-10, SQL inside the store transaction: a mark verschillend on a line that goes becomes one question; the mark
+# stays, without that line.
+function Get-MarkQuestionSql([long]$docId, [string]$today) {
+    $sql = New-Object Text.StringBuilder
+    foreach ($t in @('posten', 'vorderingsregels')) {
+        [void]$sql.AppendLine(@"
+INSERT INTO vragen (soort, document_id, gegevens, gesteld_op)
+  SELECT 'verschillend', $docId, json_object('regel', json($(Get-LineJson $t 'x')), 'post', CASE WHEN p.id IS NULL THEN NULL ELSE json($(Get-LineJson 'posten' 'p')) END,
+    'door', m.door, 'datum', m.datum), '$today'
+  FROM verschillend m JOIN $t x ON x.id = m.a_id LEFT JOIN posten p ON p.id = m.post_id
+  WHERE m.a_tabel = '$t' AND (m.a_id IN (SELECT id FROM temp.weg_$t) OR m.post_id IN (SELECT id FROM temp.weg_posten)) ORDER BY m.id;
+UPDATE verschillend SET a_id = NULL WHERE a_tabel = '$t' AND a_id IN (SELECT id FROM temp.weg_$t);
+"@)
+    }
+    [void]$sql.AppendLine('UPDATE verschillend SET post_id = NULL WHERE post_id IN (SELECT id FROM temp.weg_posten);')
+    return $sql.ToString()
 }
 
 # XLS-05: what fails the check before an Excel file, as Dutch lines: a read Document whose stored lines do not add
@@ -431,6 +527,11 @@ SELECT 'Post ' || p.id || ' (' || trim(coalesce(p.nummer, '') || ' ' || p.tekst)
   FROM vorderingsregels r JOIN posten p ON p.id = r.post_id JOIN vorderingen v ON v.id = r.vordering_id
   WHERE v.project_id = $projectId GROUP BY r.vordering_id, r.post_id HAVING count(*) > 1;
 "@) -split "`r?`n" | Where-Object { $_ })
+    # DB-10: look-alike lines that neither count as one Post nor are marked verschillend.
+    foreach ($pair in @((Get-LookAlikeJson $projectId) | ConvertFrom-Json | ForEach-Object { $_ })) {
+        $names = @($pair.regels | ForEach-Object { "$($_.tabel) rij $($_.id) ($((("$($_.nummer) $($_.tekst)").Trim())), Document $($_.document.Substring(0, 12))...)" })
+        $failures += "Twee regels lijken op elkaar en tellen niet als een Post: $($names -join ' en '). Koppel ze (koppel) of markeer ze als verschillend (verschillend)."
+    }
     return $failures
 }
 
@@ -481,11 +582,12 @@ function Save-Lezing([string]$path) {
             $lines += New-Line $regel.pagina $regel.bedrag_cent $regel.btw_bp $null $false
         }
     }
-    [void]$sql.AppendLine((Get-PairSql 'posten' "SELECT id, nummer, tekst, prijs_cent AS bedrag, volgorde FROM posten WHERE document_id = $d"))
-    [void]$sql.AppendLine((Get-PairSql 'vorderingsregels' ("SELECT r.id, r.nummer, r.tekst, r.bedrag_cent AS bedrag, r.volgorde FROM vorderingsregels r " +
-        "JOIN vorderingen v ON v.id = r.vordering_id WHERE v.document_id = $d")))
+    [void]$sql.AppendLine((Get-PairSql 'posten' "SELECT id, nummer, tekst, prijs_cent AS bedrag, volgorde, pagina, btw_bp, korting_bp FROM posten WHERE document_id = $d" @('pagina', 'btw_bp', 'korting_bp')))
+    [void]$sql.AppendLine((Get-PairSql 'vorderingsregels' ("SELECT r.id, r.nummer, r.tekst, r.bedrag_cent AS bedrag, r.volgorde, r.pagina, r.aandeel_bp, r.btw_bp FROM vorderingsregels r " +
+        "JOIN vorderingen v ON v.id = r.vordering_id WHERE v.document_id = $d") @('pagina', 'aandeel_bp', 'btw_bp')))
     [void]$sql.AppendLine((Get-QuestionSql 'posten' $today $d))
     [void]$sql.AppendLine((Get-QuestionSql 'vorderingsregels' $today $d))
+    [void]$sql.AppendLine((Get-MarkQuestionSql $d $today))
     # Lines elsewhere that were linked to a Post that goes: one question each, then the link is cleared.
     $postJson = Get-LineJson 'posten' 'p'
     foreach ($t in @('posten', 'vorderingsregels')) {
@@ -528,6 +630,15 @@ DELETE FROM totalen WHERE document_id = $d;
         $state = 'telt niet op'
     }
     [void]$sql.AppendLine("UPDATE documenten SET leesstaat = '$state' WHERE id = $d;")
+    [void]$sql.AppendLine((Get-ReReadSql 'posten' $d $today))
+    [void]$sql.AppendLine((Get-ReReadSql 'vorderingsregels' $d $today))
+    # An open question about a line that is gone is out of date: it closes; the comparison below asks again if needed.
+    [void]$sql.AppendLine(@"
+UPDATE vragen SET antwoord = 'vervallen: de regel is opnieuw gelezen', beantwoord_op = '$today'
+  WHERE soort = 'andere waarde' AND antwoord IS NULL AND NOT EXISTS (
+    SELECT 1 FROM posten WHERE vragen.gegevens ->> '$.tabel' = 'posten' AND id = vragen.gegevens ->> '$.nieuwe_rij'
+    UNION ALL SELECT 1 FROM vorderingsregels WHERE vragen.gegevens ->> '$.tabel' = 'vorderingsregels' AND id = vragen.gegevens ->> '$.nieuwe_rij');
+"@)
     [void]$sql.AppendLine((Get-ConfirmSql $d $today))
     [void]$sql.AppendLine('SELECT count(*) FROM vragen WHERE id > (SELECT m FROM temp.begin_vragen);')
     [void]$sql.AppendLine('COMMIT;')
@@ -703,7 +814,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS correcties_een_per_veld ON correcties (tabel, 
 -- with another value. gegevens: JSON with both sides. Open while antwoord is empty.
 CREATE TABLE IF NOT EXISTS vragen (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  soort TEXT NOT NULL CHECK (soort IN ('correctie', 'koppeling', 'andere waarde')),
+  soort TEXT NOT NULL CHECK (soort IN ('correctie', 'koppeling', 'andere waarde', 'verschillend')),
   document_id INTEGER NOT NULL REFERENCES documenten (id),
   correctie_id INTEGER REFERENCES correcties (id),
   gegevens TEXT NOT NULL,
@@ -712,6 +823,18 @@ CREATE TABLE IF NOT EXISTS vragen (
   beantwoord_op TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS vragen_open ON vragen (id) WHERE antwoord IS NULL;
+-- DB-10: two look-alike lines that are two different things (a decision of the user or Claude): line a (posten or
+-- vorderingsregels) and Post post_id. A side is empty only after a re-read removed that line (then a question).
+CREATE TABLE IF NOT EXISTS verschillend (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  a_tabel TEXT NOT NULL CHECK (a_tabel IN ('posten', 'vorderingsregels')),
+  a_id INTEGER,
+  post_id INTEGER REFERENCES posten (id) ON DELETE SET NULL,
+  door TEXT NOT NULL CHECK (door IN ('Claude', 'gebruiker')),
+  datum TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS verschillend_a ON verschillend (a_tabel, a_id);
+CREATE INDEX IF NOT EXISTS verschillend_post ON verschillend (post_id);
 '@
 
 # ---- the work folder and the database
@@ -809,13 +932,15 @@ FROM projecten pr WHERE pr.id = $projectId;
         # DB-05: Document -Nieuw replaces Document -Vingerafdruk (same Project). The open Correcties on the old one
         # are compared with the new one at once; when the new one is read later, the store verb compares them then.
         foreach ($v in @($Vingerafdruk, $Nieuw)) { if ($v -notmatch '^[0-9A-Fa-f]{64}\z') { Stop-Assistent "Niet gedaan: '$v' is geen vingerafdruk (SHA-256). $usage" } }
-        $ids = (Invoke-Change ("SELECT o.id || '|' || n.id || '|' || (o.project_id = n.project_id) || '|' || coalesce(o.vervangen_door_id, 0) FROM documenten o, documenten n WHERE o.vingerafdruk = " +
+        $ids = (Invoke-Change ("SELECT o.id || '|' || n.id || '|' || (o.project_id = n.project_id) || '|' || coalesce(o.vervangen_door_id, 0) || '|' || coalesce(n.vervangen_door_id, 0) FROM documenten o, documenten n WHERE o.vingerafdruk = " +
             (ConvertTo-SqlText $Vingerafdruk.ToLowerInvariant()) + " AND n.vingerafdruk = " + (ConvertTo-SqlText $Nieuw.ToLowerInvariant()) + ";")).Trim()
         if (-not $ids) { Stop-Assistent "Niet gedaan: een van beide Documenten bestaat niet." }
-        $old, $new, $sameProject, $before = $ids.Split('|')
+        $old, $new, $sameProject, $before, $newReplaced = $ids.Split('|')
         if ($old -eq $new) { Stop-Assistent "Niet gedaan: een Document vervangt zichzelf niet." }
         if ($sameProject -ne '1') { Stop-Assistent "Niet gedaan: de twee Documenten horen bij een ander Project." }
         if ($before -ne '0' -and $before -ne $new) { Stop-Assistent "Niet gedaan: dit Document is al vervangen door een ander Document." }
+        # A new Document that is itself replaced would make a chain or a loop: the newest version replaces.
+        if ($newReplaced -ne '0') { Stop-Assistent "Niet gedaan: het nieuwe Document is zelf al vervangen; geef de nieuwste versie." }
         $today = (Get-Date).ToString('yyyy-MM-dd')
         $out = (Invoke-Change @"
 BEGIN IMMEDIATE;
@@ -881,8 +1006,8 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
         if (@('Claude', 'gebruiker') -cnotcontains $Door) { Stop-Assistent "Niet gedaan: -Door '$Door' kan niet; kies Claude of gebruiker." }
         $row = ConvertTo-Whole $Rij 'Rij'
         $target = ConvertTo-Whole $Post 'Post'
-        $sourceProject = if ($Tabel -eq 'posten') { "(SELECT d.project_id FROM posten s JOIN documenten d ON d.id = s.document_id WHERE s.id = $row)" }
-            else { "(SELECT d.project_id FROM vorderingsregels s JOIN vorderingen v ON v.id = s.vordering_id JOIN documenten d ON d.id = v.document_id WHERE s.id = $row)" }
+        $sourceProject = Get-RowProjectSql $Tabel $row
+        $sourceDoc = Get-RowDocumentSql $Tabel $row
         $check = @"
 CASE
   WHEN NOT EXISTS (SELECT 1 FROM $Tabel WHERE id = $row) THEN '$Tabel heeft geen rij $row'
@@ -890,6 +1015,7 @@ CASE
   WHEN (SELECT post_id FROM posten WHERE id = $target) IS NOT NULL THEN 'rij $target telt zelf al als een andere Post; koppel aan die Post'
   WHEN '$Tabel' = 'posten' AND $row = $target THEN 'een regel telt niet als zichzelf'
   WHEN '$Tabel' = 'posten' AND EXISTS (SELECT 1 FROM posten WHERE post_id = $row) THEN 'andere regels tellen al als rij $row; koppel eerst die'
+  WHEN $sourceDoc = (SELECT document_id FROM posten WHERE id = $target) THEN 'een regel telt niet als een Post van haar eigen Document'
   WHEN $sourceProject IS NOT (SELECT d.project_id FROM posten p JOIN documenten d ON d.id = p.document_id WHERE p.id = $target) THEN 'de regel en de Post horen bij een ander Project'
   ELSE 'ok' END
 "@
@@ -917,8 +1043,12 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
     WHEN 'koppeling' THEN 'De regel ' || coalesce(q.gegevens ->> '$.regel.nummer', '') || ' ' || (q.gegevens ->> '$.regel.tekst') ||
       ' telde als Post ' || coalesce(q.gegevens ->> '$.post.nummer', '') || ' ' || (q.gegevens ->> '$.post.tekst') ||
       '; een van beide staat niet meer in de nieuwe lezing. Als welke Post telt de regel nu?'
+    WHEN 'verschillend' THEN 'De regel ' || coalesce(q.gegevens ->> '$.regel.nummer', '') || ' ' || (q.gegevens ->> '$.regel.tekst') ||
+      ' en Post ' || coalesce(q.gegevens ->> '$.post.nummer', '') || ' ' || coalesce(q.gegevens ->> '$.post.tekst', '') ||
+      ' waren als verschillend gemarkeerd; een van beide staat niet meer in de nieuwe lezing. Kijk opnieuw (gelijkend).'
     ELSE 'Correctie ' || q.correctie_id || ': de gebruiker gaf ' || (q.gegevens ->> '$.veld') || ' ' || (q.gegevens ->> '$.eigen_waarde') ||
-      ' (' || (q.gegevens ->> '$.datum') || '); het nieuwe Document zegt ' || coalesce(q.gegevens ->> '$.nieuwe_waarde', 'niets') ||
+      ' (' || (q.gegevens ->> '$.datum') || '); ' || CASE q.gegevens ->> '$.grond' WHEN 'herlezing' THEN 'een nieuwe lezing van het Document'
+      ELSE 'het nieuwe Document' END || ' zegt ' || coalesce(q.gegevens ->> '$.nieuwe_waarde', 'niets') ||
       '. Welke waarde geldt?' END) AS x
   FROM vragen q JOIN documenten d ON d.id = q.document_id WHERE q.antwoord IS NULL $filter ORDER BY q.id);
 "@).Trim()
@@ -930,32 +1060,38 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
         $question = ConvertTo-Whole $Vraag 'Vraag'
         if (-not $Antwoord -or -not $Antwoord.Trim()) { Stop-Assistent "Niet gedaan: geef het antwoord van de gebruiker met -Antwoord. $usage" }
         if ($Keuze -and @('eigen', 'document') -cnotcontains $Keuze) { Stop-Assistent "Niet gedaan: -Keuze '$Keuze' kan niet; kies eigen of document." }
-        $info = (Invoke-Change "SELECT q.soort, coalesce(q.correctie_id, 0), coalesce(c.tabel, ''), coalesce(c.veld, ''), coalesce(q.gegevens ->> '$.nieuwe_rij', 0) FROM vragen q LEFT JOIN correcties c ON c.id = q.correctie_id WHERE q.id = $question AND q.antwoord IS NULL;").Trim()
+        $info = (Invoke-Change "SELECT q.soort, coalesce(q.correctie_id, 0), coalesce(c.tabel, ''), coalesce(c.veld, ''), coalesce(q.gegevens ->> '$.nieuwe_rij', 0), d.project_id FROM vragen q JOIN documenten d ON d.id = q.document_id LEFT JOIN correcties c ON c.id = q.correctie_id WHERE q.id = $question AND q.antwoord IS NULL;").Trim()
         if (-not $info) { Stop-Assistent "Niet gedaan: er is geen open vraag $question." }
-        $soort, $cid, $table, $field, $newRow = $info.Split('|')
+        $soort, $cid, $table, $field, $newRow, $questionProject = $info.Split('|')
+        if ($cid -ne '0' -and (-not $correctable.ContainsKey($table) -or $correctable[$table] -cnotcontains $field)) { Stop-Assistent "Niet gedaan: de Correctie van vraag $question is stuk." }
         $today = (Get-Date).ToString('yyyy-MM-dd')
         $change = ''
+        if ($Rij -and $Keuze) { Stop-Assistent "Niet gedaan: geef -Rij of -Keuze, niet allebei." }
         if ($Rij) {
-            if ($soort -ne 'correctie' -or -not $correctable.ContainsKey($table) -or $correctable[$table] -cnotcontains $field) { Stop-Assistent "Niet gedaan: -Rij past alleen bij een vraag over een Correctie zonder regel." }
-            if ($Keuze) { Stop-Assistent "Niet gedaan: geef -Rij of -Keuze, niet allebei." }
+            if ($soort -ne 'correctie') { Stop-Assistent "Niet gedaan: -Rij past alleen bij een vraag over een Correctie zonder regel." }
             $row = ConvertTo-Whole $Rij 'Rij'
-            $exists = (Invoke-Change "SELECT count(*) FROM $table WHERE id = $row;").Trim()
-            if ($exists -ne '1') { Stop-Assistent "Niet gedaan: $table heeft geen rij $row. Er is niets veranderd." }
+            $project = (Invoke-Change "SELECT $(Get-RowProjectSql $table $row);").Trim()
+            if (-not $project) { Stop-Assistent "Niet gedaan: $table heeft geen rij $row. Er is niets veranderd." }
+            if ($project -ne $questionProject) { Stop-Assistent "Niet gedaan: $table rij $row hoort bij een ander Project dan de vraag. Er is niets veranderd." }
             $change = "UPDATE correcties SET rij_id = $row, documentwaarde = (SELECT CAST($field AS TEXT) FROM $table WHERE id = $row) WHERE id = $cid;"
         } elseif ($Keuze -eq 'document') {
             if ($cid -eq '0') { Stop-Assistent "Niet gedaan: vraag $question gaat niet over een Correctie." }
             $change = "UPDATE correcties SET staat = 'ingetrokken' WHERE id = $cid;"
         } elseif ($Keuze -eq 'eigen') {
             if ($soort -ne 'andere waarde') { Stop-Assistent "Niet gedaan: -Keuze eigen past alleen bij een vraag over een andere waarde." }
-            # His value stays and now sits on the line of the replacing Document, beside that Document's value.
+            $exists = (Invoke-Change "SELECT count(*) FROM $table WHERE id = $newRow;").Trim()
+            if ($exists -ne '1') { Stop-Assistent "Niet gedaan: de regel van vraag $question staat niet meer in de database; de vraag blijft open. Vraag de lijst opnieuw op (vragen)." }
+            # His value stays and now sits on the line the question names, beside that line's Document value.
             $change = "UPDATE correcties SET rij_id = $newRow, documentwaarde = (SELECT CAST($field AS TEXT) FROM $table WHERE id = $newRow) WHERE id = $cid;"
         } elseif ($soort -eq 'andere waarde') {
             Stop-Assistent "Niet gedaan: vraag $question vraagt welke waarde geldt; geef -Keuze eigen of -Keuze document."
+        } elseif ($soort -eq 'correctie') {
+            Stop-Assistent "Niet gedaan: vraag $question gaat over een Correctie zonder regel; geef de regel met -Rij, of -Keuze document als de waarde van het Document geldt."
         }
         [void](Invoke-Change @"
 BEGIN IMMEDIATE;
 $change
-UPDATE vragen SET antwoord = $(ConvertTo-SqlText $Antwoord), beantwoord_op = '$today' WHERE id = $question;
+UPDATE vragen SET antwoord = $(ConvertTo-SqlText $Antwoord), beantwoord_op = '$today' WHERE id = $question AND antwoord IS NULL;
 COMMIT;
 "@)
         [Console]::Out.WriteLine("Vraag $question beantwoord: $Antwoord")
@@ -1001,13 +1137,32 @@ COMMIT;
         # DB-10: look-alike lines of a Project that do not count as one Post, as a JSON list of pairs; Claude links
         # them (koppel) or puts an unclear pair in the question block.
         $projectId = Get-ProjectId $Project
-        $line = "json_object('id', {0}.id, 'document', (SELECT vingerafdruk FROM documenten WHERE id = {0}.document_id), 'pagina', {0}.pagina, " +
-            "'nummer', {0}.nummer, 'tekst', {0}.tekst, 'prijs_cent', {0}.prijs_cent)"
-        $json = (Invoke-Change @"
-SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('regels', json_array(json($($line -f 'a')), json($($line -f 'b')))) AS x
-  FROM ($(Get-LookAlikeSql $projectId)) a JOIN posten b ON b.id = a.b_id ORDER BY a.id, b.id);
+        [Console]::Out.WriteLine((Get-LookAlikeJson $projectId))
+    }
+    'verschillend' {
+        # DB-10: two look-alike lines are two different things; the mark stops the check before Excel from failing on
+        # them. -Tabel/-Rij: a line of posten or a Vorderingsregel; -Post: a line of posten of another Document.
+        if (-not $correctable.ContainsKey($Tabel)) { Stop-Assistent "Niet gedaan: -Tabel '$Tabel' kan niet; kies posten of vorderingsregels." }
+        if (@('Claude', 'gebruiker') -cnotcontains $Door) { Stop-Assistent "Niet gedaan: -Door '$Door' kan niet; kies Claude of gebruiker." }
+        $row = ConvertTo-Whole $Rij 'Rij'
+        $target = ConvertTo-Whole $Post 'Post'
+        $check = @"
+CASE
+  WHEN $(Get-RowProjectSql $Tabel $row) IS NULL THEN '$Tabel heeft geen rij $row'
+  WHEN $(Get-RowProjectSql 'posten' $target) IS NULL THEN 'er is geen Post met rij $target'
+  WHEN $(Get-RowProjectSql $Tabel $row) <> $(Get-RowProjectSql 'posten' $target) THEN 'de twee regels horen bij een ander Project'
+  WHEN $(Get-RowDocumentSql $Tabel $row) = $(Get-RowDocumentSql 'posten' $target) THEN 'de twee regels staan in hetzelfde Document'
+  ELSE 'ok' END
+"@
+        $out = (Invoke-Change @"
+BEGIN IMMEDIATE;
+SELECT $check;
+INSERT INTO verschillend (a_tabel, a_id, post_id, door, datum) SELECT '$Tabel', $row, $target, '$Door', '$((Get-Date).ToString('yyyy-MM-dd'))'
+  WHERE ($check) = 'ok' AND NOT EXISTS (SELECT 1 FROM verschillend WHERE a_tabel = '$Tabel' AND a_id = $row AND post_id = $target);
+COMMIT;
 "@).Trim()
-        [Console]::Out.WriteLine($json)
+        if ($out -ne 'ok') { Stop-Assistent "Niet gedaan: $out. Er is niets veranderd." }
+        [Console]::Out.WriteLine("Gemarkeerd als verschillend: $Tabel rij $row en Post $target (door $Door).")
     }
     'controle' {
         # DB-03: a Vordering's Project equals its Document's Project (reported). XLS-05, with -Project: the check
@@ -1018,7 +1173,6 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('regel
             $projectId = Get-ProjectId $Project
             $filter = "AND $projectId IN (v.project_id, d.project_id)"
             $failures = @(Get-CheckFailures $projectId)
-            $alike = (Invoke-Change "SELECT count(*) FROM ($(Get-LookAlikeSql $projectId));").Trim()
         }
         $found = @((Invoke-Change @"
 SELECT 'Vordering ' || v.nummer || ' van Project ' || pv.code || ': haar Document (' ||
@@ -1036,7 +1190,6 @@ ORDER BY pv.code, v.nummer;
             [Console]::Out.WriteLine("$($found.Count) probleem/problemen:")
             foreach ($line in $found) { [Console]::Out.WriteLine($line) }
         }
-        if ($Project -and $alike -ne '0') { [Console]::Out.WriteLine("$alike paar/paren gelijkende regels tellen nog niet als een Post (zie: gelijkend).") }
         if ($failures.Count -gt 0) { exit 1 }
     }
     'lezing' {
