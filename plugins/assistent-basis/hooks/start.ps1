@@ -3,6 +3,19 @@
 # Windows PowerShell 5.1 compatible; ASCII only (the rules file itself is UTF-8).
 $ErrorActionPreference = 'Stop'
 
+# Is $other the work folder $full? Claude Code may write it down in another form (a junction, a short 8.3 name, a
+# subst drive): as in install.ps1, a probe file made in the work folder's .claude must show up there too. The probe
+# is removed at once; without a .claude folder only the plain comparison counts.
+function Test-SameFolder([string]$other, [string]$full) {
+    if ([string]::Equals([IO.Path]::GetFullPath($other).TrimEnd('\'), $full, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    $claude = Join-Path $full '.claude'
+    if (-not [IO.Directory]::Exists($claude)) { return $false }
+    $name = 'ra-proef-' + [Guid]::NewGuid().ToString('N')
+    $probe = Join-Path $claude $name
+    [IO.File]::WriteAllText($probe, '')
+    try { return [IO.File]::Exists((Join-Path $other ('.claude\' + $name))) } finally { [IO.File]::Delete($probe) }
+}
+
 # The output of the expertise plugin's start check (assistent.ps1 start) for this work folder, or '' when that plugin
 # is not installed for it. Claude Code lists each installed plugin with its folder in plugins\installed_plugins.json of
 # its config folder (as install.ps1 reads it); a project install names the work folder in projectPath.
@@ -17,8 +30,7 @@ function Get-StartCheck {
     $full = [IO.Path]::GetFullPath($werkmap).TrimEnd('\')
     $script = $null
     foreach ($p in @($installed.plugins.PSObject.Properties | Where-Object { $_.Name -ceq 'assistent-expertise@renovatie-assistent' } | ForEach-Object { @($_.Value) })) {
-        if ($p.projectPath -is [string] -and $p.installPath -is [string] -and
-            [string]::Equals([IO.Path]::GetFullPath($p.projectPath).TrimEnd('\'), $full, [StringComparison]::OrdinalIgnoreCase)) {
+        if ($p.projectPath -is [string] -and $p.installPath -is [string] -and (Test-SameFolder $p.projectPath $full)) {
             $candidate = Join-Path $p.installPath 'scripts\assistent.ps1'
             if ([IO.File]::Exists($candidate)) { $script = $candidate; break }
         }

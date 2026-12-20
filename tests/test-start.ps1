@@ -99,6 +99,16 @@ try {
         $r.out -match "(?m)^Installatie onvolledig\. Klik opnieuw op de installatielink\.\r?$") }
     $checks += @{ n='GRD-13: the session mark is still written with the start check'; ok=(Test-Path -LiteralPath (Join-Path $werk '.claude\bewaking-sessies\upk-1') -PathType Leaf) }
     $checks += @{ n='UPK-01: rules plus check stay under 10000 characters'; ok=($r.out.Length -lt 10000) }
+    # Claude Code may list the work folder in another form (here a second name through a junction): still found,
+    # and the probe file used to compare the two leaves no trace.
+    $second = Join-Path $tmp 'TweedeNaam'
+    [void](cmd /c mklink /J $second $werk)
+    $real = $werk; $werk = $second; Set-Installed @('assistent-expertise@renovatie-assistent'); $werk = $real
+    $r2 = Invoke-StartCheck $werk
+    [IO.Directory]::Delete($second, $false)
+    $checks += @{ n='UPK-01: the plugin listed under another name of the work folder: the check still runs'; ok=($r2.code -eq 0 -and
+        $r2.out -match '(?m)^Installatie onvolledig\.' -and @(Get-ChildItem -LiteralPath (Join-Path $werk '.claude') -Filter 'ra-proef-*').Count -eq 0) }
+    Set-Installed @('assistent-basis@renovatie-assistent', 'assistent-expertise@renovatie-assistent')
     # A start check that breaks never blocks the session: the rules come, the error goes to stderr only.
     $broken = Join-Path $tmp 'kapot'
     New-Item -ItemType Directory -Force -Path (Join-Path $broken 'scripts') | Out-Null
@@ -144,7 +154,7 @@ try {
     $checks += @{ n="UPK-01: the start hook with the check takes under 3 seconds (slowest of 3: $($slowest.ToString('0.00')) s)"; ok=($slowest -lt 3) }
     [IO.File]::Delete((Join-Path $werk 'P7\kopie-7.pdf'))
     $r = Invoke-StartCheck $werk
-    $checks += @{ n='UPK-01: a missing copy reaches Claude as one line after the rules'; ok=($r.out -match '(?m)^1 kopie ontbreekt in de werkmap: P7\\kopie-7\.pdf\.\r?$') }
+    $checks += @{ n='UPK-01: a missing copy reaches Claude as one line after the rules'; ok=($r.out -match "(?m)^1 kopie ontbreekt in de werkmap: 'P7\\kopie-7\.pdf'\.\r?$") }
 } finally {
     Get-ChildItem -LiteralPath $tmp -Recurse -Force | ForEach-Object { $_.Attributes = 'Normal' }
     [IO.Directory]::Delete($tmp, $true)
