@@ -283,11 +283,12 @@ function Get-Gaps($lines, $totals) {
         if ($label -match '(?i)\bincl|\btvac\b|\bttc\b') { $kinds = @(3, 4) }
         elseif ($label -match '(?i)\bexcl|\bzonder btw\b|\bhtva\b|\bhtv\b') { $kinds = @(0) }
         elseif ($label -match '(?i)\bbtw\b|\btva\b|\bvat\b') { $kinds = @(1, 2) }
-        # A VAT line that names its rate ("Btw 6%") is the VAT of the lines at that rate only.
+        # A VAT line that names its rates ("Btw 6%", "Btw 6% + 21%") is the VAT of the lines at those rates only.
         $scope = @($lines)
-        if ($kinds.Count -eq 2 -and $kinds[0] -eq 1 -and $label -match '([0-9]+)(?:[.,]([0-9]{1,2}))?\s*%') {
-            $rate = [long]$Matches[1] * 100 + $(if ($Matches[2]) { [long]$Matches[2].PadRight(2, '0') } else { 0 })
-            $scope = @($lines | Where-Object { $null -ne $_.btw_bp -and [long]$_.btw_bp -eq $rate })
+        $named = @([regex]::Matches($label, '([0-9]+)(?:[.,]([0-9]{1,2}))?\s*%'))
+        if ($kinds.Count -eq 2 -and $kinds[0] -eq 1 -and $named.Count -gt 0) {
+            $rates = @($named | ForEach-Object { [long]$_.Groups[1].Value * 100 + $(if ($_.Groups[2].Success) { [long]$_.Groups[2].Value.PadRight(2, '0') } else { 0 }) })
+            $scope = @($lines | Where-Object { $null -ne $_.btw_bp -and $rates -contains [long]$_.btw_bp })
         }
         $sets = @(, $scope)
         if ($null -ne $t.pagina) {
@@ -423,14 +424,38 @@ function Get-LineSums($lines) {
         btw_cent = $(if ($vatKnown) { $vat } else { $null }); incl_cent = $(if ($vatKnown) { $excl + $vat } else { $null }) }
 }
 
-# EXP-03, EXP-06, XLS-04: the sums of a Project from the values of Get-WaardenJson (parsed): per Document (a Niet
-# meegeteld Post counts in no total; minwerk lowers it), per Vordering line (the linked Post's price x the share),
-# and per Post over the Vorderingen of Documenten that are not Vervangen.
-function Get-Totalen($w) {
+# EXP-03, EXP-14: every line of posten of a Project by id (@{ p; d }), and every charge of a Vordering that is not
+# Vervangen, filed under the top Post its line counts as: the linked Post, followed up its own links (a database from
+# before koppel refused chains may hold one). Returns @{ posten; aangerekend = top Post id -> charges }.
+function Get-Aanrekeningen($w) {
     $docs = @($w.documenten | Where-Object { $_ })
     $allPosts = @{}
     foreach ($d in $docs) { foreach ($p in @($d.posten | Where-Object { $_ })) { $allPosts[[long]$p.id] = @{ p = $p; d = $d } } }
     $charged = @{}
+    foreach ($d in @($docs | Where-Object { $_.vordering -and $_.staat -ne 'vervangen' })) {
+        foreach ($r in @($d.vordering.regels | Where-Object { $_ -and $null -ne $_.post_id })) {
+            $key = Get-TopPost $allPosts ([long]$r.post_id)
+            if (-not $charged.ContainsKey($key)) { $charged[$key] = @() }
+            $charged[$key] += [pscustomobject][ordered]@{ vordering = $d.vordering.nummer; document = $d.vingerafdruk; regel = $r.id; aandeel_bp = $r.aandeel_bp; bedrag_cent = $r.bedrag_cent }
+        }
+    }
+    return @{ posten = $allPosts; aangerekend = $charged }
+}
+
+# The top Post that line of posten $id counts as: its links followed up (at most 10 steps, so a loop ends).
+function Get-TopPost($allPosts, [long]$id) {
+    for ($i = 0; $i -lt 10 -and $allPosts.ContainsKey($id) -and $null -ne $allPosts[$id].p.post_id; $i++) { $id = [long]$allPosts[$id].p.post_id }
+    return $id
+}
+
+# EXP-03, EXP-06, XLS-04: the sums of a Project from the values of Get-WaardenJson (parsed): per Document (a Niet
+# meegeteld Post counts in no total; minwerk lowers it), per Vordering line (the linked Post's price x the share),
+# and per Post over the Vorderingen of Documenten that are not Vervangen. Posten of a Vervangen Offerte are left out
+# of the per-Post sums: only the current version counts.
+function Get-Totalen($w) {
+    $docs = @($w.documenten | Where-Object { $_ })
+    $book = Get-Aanrekeningen $w
+    $allPosts = $book.posten; $charged = $book.aangerekend
     $docOut = @(); $claimOut = @()
     foreach ($d in $docs) {
         $lines = @(); $meer = [long]0; $min = [long]0; $left = @(); $noAmount = 0
@@ -456,11 +481,6 @@ function Get-Totalen($w) {
                 $regels += [pscustomobject][ordered]@{ id = $r.id; nummer = $r.nummer; tekst = $r.tekst; aandeel_bp = $r.aandeel_bp; bedrag_cent = $r.bedrag_cent
                     post_id = $r.post_id; prijs_cent = $price; berekend_cent = $computed
                     verschil_cent = $(if ($null -ne $computed -and $null -ne $r.bedrag_cent) { [long]$r.bedrag_cent - $computed } else { $null }) }
-                if ($null -ne $r.post_id -and $d.staat -ne 'vervangen') {
-                    $key = [long]$r.post_id
-                    if (-not $charged.ContainsKey($key)) { $charged[$key] = @() }
-                    $charged[$key] += [pscustomobject][ordered]@{ vordering = $d.vordering.nummer; document = $d.vingerafdruk; regel = $r.id; aandeel_bp = $r.aandeel_bp; bedrag_cent = $r.bedrag_cent }
-                }
             }
         }
         $sums = Get-LineSums $lines
@@ -477,7 +497,7 @@ function Get-Totalen($w) {
     $postOut = @()
     foreach ($id in @($allPosts.Keys | Sort-Object)) {
         $p = $allPosts[$id].p
-        if ($null -ne $p.post_id) { continue }
+        if ($null -ne $p.post_id -or $allPosts[$id].d.staat -eq 'vervangen') { continue }
         $c = @(); if ($charged.ContainsKey($id)) { $c = @($charged[$id]) }
         if (-not $p.meegeteld -and $c.Count -eq 0) { continue }
         $share = [long]0; $amount = [long]0; $shareKnown = $true
@@ -1078,7 +1098,7 @@ function Get-PackedObjects([string]$dict, [byte[]]$bytes, [string]$text, [int]$s
     $start = $streamAt + 6
     if ($start -lt $text.Length -and $text[$start] -eq "`r") { $start++ }
     if ($start -lt $text.Length -and $text[$start] -eq "`n") { $start++ }
-    $end = $text.IndexOf('endstream', $start)
+    $end = $text.IndexOf('endstream', $start, [StringComparison]::Ordinal)
     if ($end -lt 0 -or $end - $start -lt 3) { return @() }
     try {
         # Two bytes of zlib header first; DeflateStream reads the raw data after them.
@@ -1105,28 +1125,35 @@ function Get-PackedObjects([string]$dict, [byte[]]$bytes, [string]$text, [int]$s
 # a page is read. Every object "n g obj ... endobj" is collected, also those packed in compressed object streams; a
 # later definition of the same object number wins (an incremental update). The pages are the /Count of the page tree
 # that the Catalog names; without one, the number of /Type /Page objects. Not a PDF, broken, or nothing found: $null.
+# A file above 50 MB, or an object search that takes more than 2 seconds per match or 10 in all, is unknown too.
 function Get-PdfPages([string]$path) {
     try {
         $fs = New-Object IO.FileStream $path, ([IO.FileMode]::Open), ([IO.FileAccess]::Read), ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
         try {
+            if ($fs.Length -gt 50MB) { return $null }
             $bytes = New-Object byte[] $fs.Length
             $read = 0
             while ($read -lt $bytes.Length) { $got = $fs.Read($bytes, $read, $bytes.Length - $read); if ($got -le 0) { break }; $read += $got }
         } finally { $fs.Dispose() }
+        $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
     } catch { return $null }
-    $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
-    $at = $text.IndexOf('%PDF-')
+    $at = $text.IndexOf('%PDF-', [StringComparison]::Ordinal)
     if ($at -lt 0 -or $at -gt 1024) { return $null }
     $objects = @{}
-    foreach ($m in [regex]::Matches($text, '(?s)(?<![0-9])([0-9]+)[ \t\r\n]+[0-9]+[ \t\r\n]+obj\b(.*?)\bendobj')) {
-        $body = $m.Groups[2].Value
-        $s = $body.IndexOf('stream')
-        $dict = if ($s -ge 0) { $body.Substring(0, $s) } else { $body }
-        $objects[$m.Groups[1].Value] = $dict
-        if ($s -ge 0 -and $dict -match '/Type\s*/ObjStm\b') {
-            foreach ($o in (Get-PackedObjects $dict $bytes $text ($m.Groups[2].Index + $s))) { $objects[$o.n] = $o.body }
+    $search = [regex]::new('(?<![0-9])([0-9]+)[ \t\r\n]+[0-9]+[ \t\r\n]+obj\b(.*?)\bendobj', [Text.RegularExpressions.RegexOptions]::Singleline, [TimeSpan]::FromSeconds(2))
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        foreach ($m in $search.Matches($text)) {
+            if ($clock.Elapsed.TotalSeconds -gt 10) { return $null }
+            $body = $m.Groups[2].Value
+            $s = $body.IndexOf('stream', [StringComparison]::Ordinal)
+            $dict = if ($s -ge 0) { $body.Substring(0, $s) } else { $body }
+            $objects[$m.Groups[1].Value] = $dict
+            if ($s -ge 0 -and $dict -match '/Type\s*/ObjStm\b') {
+                foreach ($o in (Get-PackedObjects $dict $bytes $text ($m.Groups[2].Index + $s))) { $objects[$o.n] = $o.body }
+            }
         }
-    }
+    } catch { return $null }
     foreach ($o in $objects.Values) {
         if ($o -match '/Type\s*/Catalog\b' -and $o -match '/Pages\s+([0-9]+)\s+[0-9]+\s+R') {
             $root = $objects[$Matches[1]]
@@ -1562,7 +1589,8 @@ CASE
   WHEN NOT EXISTS (SELECT 1 FROM posten WHERE id = $target) THEN 'er is geen Post met rij $target'
   WHEN (SELECT post_id FROM posten WHERE id = $target) IS NOT NULL THEN 'rij $target telt zelf al als een andere Post; koppel aan die Post'
   WHEN '$Tabel' = 'posten' AND $row = $target THEN 'een regel telt niet als zichzelf'
-  WHEN '$Tabel' = 'posten' AND EXISTS (SELECT 1 FROM posten WHERE post_id = $row) THEN 'andere regels tellen al als rij $row; koppel eerst die'
+  WHEN '$Tabel' = 'posten' AND EXISTS (SELECT 1 FROM posten WHERE post_id = $row UNION ALL SELECT 1 FROM vorderingsregels WHERE post_id = $row)
+    THEN 'andere regels tellen al als rij $row; koppel eerst die'
   WHEN $sourceDoc = (SELECT document_id FROM posten WHERE id = $target) THEN 'een regel telt niet als een Post van haar eigen Document'
   WHEN $sourceProject IS NOT (SELECT d.project_id FROM posten p JOIN documenten d ON d.id = p.document_id WHERE p.id = $target) THEN 'de regel en de Post horen bij een ander Project'
   ELSE 'ok' END
@@ -1742,8 +1770,8 @@ ORDER BY pv.code, v.nummer;
     }
     'tel' {
         # DLG-01: before a reading job, the number of its Documenten and pages; above 5 Documenten or 20 pages the job
-        # runs in a helper, else in the chat. A PDF is counted from its structure, a photo or other file is one page.
-        # A PDF whose pages cannot be counted is unknown, and then the job goes to a helper (the safe side).
+        # runs in a helper, else in the chat. A PDF is counted from its structure, a photo is one page. Any other file
+        # (Word, Excel, ...) and a PDF that cannot be counted are unknown, and then the job goes to a helper.
         $paths = @(Read-Lijst $Bestand)
         $files = @()
         foreach ($path in $paths) {
@@ -1760,9 +1788,9 @@ ORDER BY pv.code, v.nummer;
                     $isPdf = [Text.Encoding]::GetEncoding(28591).GetString($head, 0, $got).Contains('%PDF-')
                 } catch { $isPdf = $false }
             }
-            $kind = 'ander'; $pages = 1
+            $kind = 'ander'; $pages = $null
             if ($isPdf) { $kind = 'pdf'; $pages = Get-PdfPages $path }
-            elseif ($path -match '(?i)\.(jpe?g|png|gif|bmp|heic|webp|tiff?)$') { $kind = 'foto' }
+            elseif ($path -match '(?i)\.(jpe?g|png|gif|bmp|heic|webp|tiff?)$') { $kind = 'foto'; $pages = 1 }
             $files += [pscustomobject][ordered]@{ pad = $path; soort = $kind; paginas = $pages }
         }
         $known = @($files | Where-Object { $null -ne $_.paginas })
@@ -1800,13 +1828,12 @@ ORDER BY pv.code, v.nummer;
         if ((Get-Date).Date -lt $from) {
             $result.bericht = "Nog geen 12 maanden na de handtekening; vanaf $($result.vanaf) telt een Post op 0% als nooit aangerekend."
         } else {
-            $perPost = @{}
-            foreach ($p in @((Get-Totalen $w).posten)) { $perPost[[long]$p.id] = $p }
+            $book = Get-Aanrekeningen $w
             foreach ($p in $lines) {
                 if (-not $p.meegeteld -or $p.soort -eq 'minwerk') { continue }
-                $root = if ($null -ne $p.post_id) { [long]$p.post_id } else { [long]$p.id }
+                $root = Get-TopPost $book.posten ([long]$p.id)
                 $charges = @()
-                if ($perPost.ContainsKey($root)) { $charges = @($perPost[$root].vorderingen | Where-Object { $_ }) }
+                if ($book.aangerekend.ContainsKey($root)) { $charges = @($book.aangerekend[$root]) }
                 $charged = @($charges | Where-Object { ($null -ne $_.aandeel_bp -and $_.aandeel_bp -ne 0) -or ($null -ne $_.bedrag_cent -and $_.bedrag_cent -ne 0) })
                 if ($charged.Count -gt 0) { continue }
                 $result.posten += [pscustomobject][ordered]@{ id = $p.id; pagina = $p.pagina; nummer = $p.nummer; tekst = $p.tekst; prijs_cent = $p.prijs_cent
@@ -1837,6 +1864,7 @@ ORDER BY pv.code, v.nummer;
             $result.uitkomst_cent = Get-Share $sum ([long]$feeShare)
         } elseif ($Aandeel) {
             $share = ConvertTo-Whole $Aandeel 'Aandeel (in honderdsten van een procent, 2000 = 20%)'
+            if ($share -lt 0 -or $share -gt 10000) { Stop-Assistent "Niet gedaan: Aandeel $share ligt niet tussen 0 en 10000 (0% en 100%)." }
             $result.aandeel_bp = $share
             $result.uitkomst_cent = Get-Share $sum $share
         } else { $result.uitkomst_cent = $sum }

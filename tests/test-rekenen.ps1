@@ -206,8 +206,11 @@ Test-That 'EXP-14 nooitaangerekend: a Post that counts as a charged Post of anot
 Test-That 'EXP-14 nooitaangerekend: a Niet meegeteld Post and a minwerk Post are not listed' ($names -notmatch '4\.4|4\.5') $names
 Test-That 'EXP-14 nooitaangerekend: a charge only in a Vervangen Vordering does not count' ($names -match '4\.6') $names
 Test-That 'EXP-14 nooitaangerekend: exactly the never-charged Posten' ($names -eq '4.1,4.2,4.6') $names
-$r = Get-Nooit $fpT $today.AddMonths(-6).ToString('yyyy-MM-dd')
-Test-That 'EXP-14 nooitaangerekend: signed less than 12 months ago lists nothing yet, and says from when' (@((Get-Json $r).posten | Where-Object { $_ }).Count -eq 0 -and (Get-Json $r).vanaf -eq $today.AddMonths(6).ToString('yyyy-MM-dd')) (Show $r)
+# Signed on the 15th of last month (a day every month has): from the same day one year later, on any test day.
+$recent = (Get-Date -Day 15).AddMonths(-1)
+$expectedFrom = '{0:0000}-{1:00}-15' -f ($recent.Year + 1), $recent.Month
+$r = Get-Nooit $fpT $recent.ToString('yyyy-MM-dd')
+Test-That 'EXP-14 nooitaangerekend: signed less than 12 months ago lists nothing yet, and says from when' (@((Get-Json $r).posten | Where-Object { $_ }).Count -eq 0 -and (Get-Json $r).vanaf -eq $expectedFrom) "$expectedFrom; $(Show $r)"
 $r = Get-Nooit $fpT $today.AddMonths(-12).ToString('yyyy-MM-dd')
 Test-That 'EXP-14 nooitaangerekend: exactly 12 months after the signature it lists' (@((Get-Json $r).posten | Where-Object { $_ }).Count -eq 1) (Show $r)
 $r = Get-Nooit $fpT '2025-13-01'
@@ -307,6 +310,60 @@ Test-That 'DLG-01 tel: a network path is refused' ($r.code -eq 1) (Show $r)
 $before = [IO.File]::ReadAllBytes($packed)
 [void](Invoke-Tel @($packed))
 Test-That 'DLG-01 tel: the files stay unchanged' ([Convert]::ToBase64String($before) -eq [Convert]::ToBase64String([IO.File]::ReadAllBytes($packed)))
+# A file with 50.000 times "1 0 obj " and no endobj: the object search gives up fast; pages unknown, so a helper.
+$slow = New-Bytes 'traag.pdf' ("%PDF-1.4`n" + ('1 0 obj ' * 50000))
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$t = Get-Json (Invoke-Tel @($slow))
+$clock.Stop()
+Test-That 'DLG-01 tel: a PDF that makes the object search slow is unknown within seconds' ($null -eq (Get-Pages $t $slow) -and $t.advies -eq 'helper' -and $clock.Elapsed.TotalSeconds -lt 30) "$([int]$clock.Elapsed.TotalSeconds) s; $($t | ConvertTo-Json -Compress -Depth 4)"
+# Word, Excel and other files that are no PDF or photo: their pages are unknown, so a helper.
+$word = New-Bytes 'brief.docx' 'PK made-up'
+$sheet = New-Bytes 'lijst.xlsx' 'PK made-up'
+$t = Get-Json (Invoke-Tel @($plain3, $word, $sheet))
+Test-That 'DLG-01 tel: a Word or Excel file has unknown pages, and the job goes to a helper' ($null -eq (Get-Pages $t $word) -and $null -eq (Get-Pages $t $sheet) -and $t.onbekend -eq 2 -and $t.paginas -eq 3 -and $t.advies -eq 'helper') "$($t | ConvertTo-Json -Compress -Depth 4)"
+
+# ---- review fix round 1
+# EXP-03: a share outside 0% to 100% is refused, as for the coordinatiefee.
+$r = Invoke-Werkmap 'reken' @('-Bedrag', '10000', '-Aandeel', '-1')
+Test-That 'EXP-03 reken: a share below 0 is refused' ($r.code -eq 1) (Show $r)
+$r = Invoke-Werkmap 'reken' @('-Bedrag', '10000', '-Aandeel', '10001')
+Test-That 'EXP-03 reken: a share above 10000 (100%) is refused' ($r.code -eq 1) (Show $r)
+
+# DB-10, EXP-03, EXP-14: a Vordering line counts as Post B of a trade Offerte; then B is linked on to Post A of the
+# summary Offerte. That would leave the charge on B, two levels below A: koppel refuses it.
+$fpA = 'e1' * 32; $fpB = 'e2' * 32; $fpV4 = 'b4' * 32
+foreach ($fp in @($fpA, $fpB, $fpV4)) { [void](Invoke-Werkmap 'document' @('-Project', 'TS16-PRO', '-Vingerafdruk', $fp)) }
+$ra = Save-Lezing "{ `"vingerafdruk`": `"$fpA`", `"posten`": [ { `"nummer`": `"6.1`", `"tekst`": `"Gevel`", `"prijs_cent`": 100000, `"btw_bp`": 600 } ] }"
+$rb = Save-Lezing "{ `"vingerafdruk`": `"$fpB`", `"posten`": [ { `"nummer`": `"6.1`", `"tekst`": `"Gevel`", `"prijs_cent`": 100000, `"btw_bp`": 600 } ] }"
+$r4 = New-Vordering $fpV4 4 '{ "nummer": "6.1", "tekst": "Gevel", "aandeel_bp": 5000, "bedrag_cent": 50000, "btw_bp": 600 }'
+Test-That 'setup: the chain probe is stored' (($ra.code + $rb.code + $r4.code) -eq 0) "$(Show $ra) $(Show $r4)"
+$wv = Get-Json (Invoke-Werkmap 'waarden' @('-Project', 'TS16-PRO'))
+$postA = Get-Id $fpA '6.1'; $postB = Get-Id $fpB '6.1'
+$k = Invoke-Werkmap 'koppel' @('-Tabel', 'vorderingsregels', '-Rij', (Get-Id $fpV4 '6.1'), '-Post', $postB, '-Door', 'Claude')
+Test-That 'setup: the Vordering line counts as Post B' ($k.code -eq 0) (Show $k)
+$k = Invoke-Werkmap 'koppel' @('-Tabel', 'posten', '-Rij', $postB, '-Post', $postA, '-Door', 'Claude')
+Test-That 'DB-10 koppel: a Post that Vordering lines count as is not linked on to another Post' ($k.code -eq 1 -and $k.out -match 'koppel eerst') (Show $k)
+# A database from before this check may hold such a chain (written here straight into the file): the charge still
+# lands on the top Post A, and neither Offerte lists Gevel as never charged.
+$chain = & $env:ASSISTENT_SQLITE3 (Join-Path $w 'assistent.db') "UPDATE posten SET post_id = $postA, gekoppeld_door = 'Claude' WHERE id = $postB; SELECT changes();"
+Test-That 'setup: an old chain is in the database' ("$chain".Trim() -eq '1') "$chain"
+$t = Get-Totalen
+$pa = @($t.posten | Where-Object { [string]$_.id -eq $postA })[0]
+Test-That 'EXP-03 totalen: a charge on a Post that counts as another lands on the top Post' ($pa.aangerekend_bp -eq 5000 -and $pa.aangerekend_cent -eq 50000) "$($pa | ConvertTo-Json -Compress -Depth 5)"
+$na = @((Get-Json (Get-Nooit $fpA $signed)).posten | Where-Object { $_ }).Count
+$nb = @((Get-Json (Get-Nooit $fpB $signed)).posten | Where-Object { $_ }).Count
+Test-That 'EXP-14 nooitaangerekend: a charge through an old chain counts for both Offertes' ($na -eq 0 -and $nb -eq 0) "A $na, B $nb"
+
+# EXP-03: the Posten of a Vervangen Offerte leave the per-Post sums; only the current Offerte's Posten count.
+$fpQ1 = 'f1' * 32; $fpQ2 = 'f2' * 32
+foreach ($fp in @($fpQ1, $fpQ2)) {
+    [void](Invoke-Werkmap 'document' @('-Project', 'TS16-PRO', '-Vingerafdruk', $fp))
+    [void](Save-Lezing "{ `"vingerafdruk`": `"$fp`", `"posten`": [ { `"nummer`": `"7.1`", `"tekst`": `"Dakgoot`", `"prijs_cent`": 20000, `"btw_bp`": 600 } ] }")
+}
+[void](Invoke-Werkmap 'vervangen' @('-Vingerafdruk', $fpQ1, '-Nieuw', $fpQ2))
+$t = Get-Totalen
+$docsOf = @($t.posten | Where-Object { $_.tekst -eq 'Dakgoot' } | ForEach-Object { $_.document })
+Test-That 'EXP-03 totalen: a Post of a Vervangen Offerte is left out of the per-Post sums' ($docsOf.Count -eq 1 -and $docsOf[0] -eq $fpQ2) ($docsOf -join ', ')
 
 [void][IO.Directory]::Delete($base, $true)
 if ($fail -gt 0) { "$fail failed"; exit 1 }
