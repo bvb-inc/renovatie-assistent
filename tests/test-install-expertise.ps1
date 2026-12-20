@@ -112,6 +112,14 @@ try {
         -not (Test-Path -LiteralPath (Join-Path $wv 'assistent.db')) -and @(Get-ChildItem -LiteralPath $tmp -Force).Count -eq 0 -and
         -not ($sv.enabledPlugins.PSObject.Properties.Name -contains 'assistent-expertise@renovatie-assistent') -and $xFolders -notcontains $wv) ($xFolders -join ';')
     Test-That 'INS-06: after a wrong fingerprint utilities stays on' ($sv.enabledPlugins.'assistent-basis@renovatie-assistent' -eq $true)
+    # A download that fails stops with one line too, and leaves no expertise behind.
+    $wg = Join-Path $root 'home\GeenDownload'
+    $env:ASSISTENT_SQLITE3_ZIP = Join-Path $root 'bestaat-niet.zip'
+    try { $r = Invoke-Script $install (Get-InstallArgs $wg 'utilities+expertise') } finally { $env:ASSISTENT_SQLITE3_ZIP = $zip }
+    $sg = [IO.File]::ReadAllText((Join-Path $wg '.claude\settings.json')) | ConvertFrom-Json
+    Test-That 'INS-06: a failed download stops with one line and leaves no expertise' ($r.code -eq 1 -and $r.out -match 'niet downloaden' -and
+        @($r.out.Trim() -split "`n").Count -eq 1 -and -not ($sg.enabledPlugins.PSObject.Properties.Name -contains 'assistent-expertise@renovatie-assistent') -and
+        -not (Test-Path -LiteralPath (Join-Path $wg 'assistent.db'))) $r.out
 
     # INS-05, LRN-02: a second run repairs what is missing and lists what it did. A module that is there stays, also
     # when the run names only utilities. CLAUDE.md, the database and the copies stay byte for byte.
@@ -218,6 +226,8 @@ try {
     $r = Invoke-Script $undo @('-Werkmap', $wb, '-Bureaublad', $desk, '-Wat', 'expertise', '-Ja')
     Test-That 'UND-01: expertise cannot go where it is not installed, nothing changed' ($r.code -eq 1 -and @($r.out.Trim() -split "`n").Count -eq 1 -and
         (Test-Same $state (Get-StatePrints $wb))) $r.out
+    $r = Invoke-Script $undo @('-Werkmap', $wb, '-Bureaublad', $desk, '-Ja')
+    Test-That 'UND-01: ja without a choice changes nothing' ($r.code -eq 1 -and $r.out -match 'Kies wat weg mag' -and (Test-Same $state (Get-StatePrints $wb))) $r.out
 
     # UND-03: undo of expertise after ja: the module and sqlite3.exe go; utilities, its allow rules and its guard stay;
     # CLAUDE.md, the database, the copies and the Excel files stay byte for byte.
