@@ -32,6 +32,17 @@ if ($pin.Success -and $print.Success) {
     $current = (& git -C $repo rev-parse 'HEAD:./install.ps1') 2>$null
     Test-That 'the pinned install.ps1 is the newest one' ($pinned -and $pinned -eq $current)
 }
+# INS-02: the request offers the modules with the question tool, utilities or utilities + expertise, never expertise
+# alone, and passes the choice to the script.
+Test-That 'INS-02: the request asks "Welke modules?" with the question tool' ($request -match 'vraagtool "Welke modules\?"')
+Test-That 'INS-02: the request offers utilities or utilities + expertise, and passes the choice' ($request -match 'utilities, of utilities \+ expertise' -and
+    $request -match '-Modules utilities ' -and $request -match '-Modules utilities\+expertise')
+Test-That 'INS-02: the request never offers expertise alone' (-not ($request -match '-Modules expertise|keuzes?: expertise'))
+# INS-07: after the steps from the script, one search in the mail; a failure goes on with one line.
+Test-That 'INS-07: the request runs one search after the Outlook steps, and goes on when it fails' ($request -match 'Outlook koppelen:' -and
+    $request -match 'zoek dan .*een keer in mijn mail' -and $request -match 'Outlook antwoordt niet\. De archivaris werkt zonder inbox\.' -and $request -match 'Ga dan verder')
+# INS-05: a second run lists what it repaired, so the whole result is shown, Klaar last.
+Test-That 'INS-05: the request shows what the script reports, Klaar last' ($request -match 'toon wat het script meldt' -and $request -match 'toon de regel die met Klaar begint\.$')
 Test-That 'nothing loaded from outside' (-not ($html -match '(?i)(src|href)\s*=\s*"(https?:)?//'))
 Test-That 'no outside requests allowed' ($html -match "default-src 'none'")
 Test-That 'never opens Claude by itself (no script)' (-not ($html -match '(?i)<script'))
