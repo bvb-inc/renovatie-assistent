@@ -71,7 +71,7 @@ $usage = "Gebruik: assistent.ps1 <opdracht> -Werkmap '<werkmap>' ...; opdrachten
     "gelijkend -Project; verschillend -Tabel -Rij -Post -Door; controle [-Project]; " +
     "reken -Bedrag <cent[;cent...]> [-Aandeel <honderdsten %> | -Aantal <hoeveelheid, punt, max 3 decimalen> | -Project <code: zijn coordinatiefee>]; totalen -Project; " +
     "nooitaangerekend -Vingerafdruk <getekende offerte> -Datum <handtekening jjjj-mm-dd>; " +
-    "tel -Bestand <lijst: JSON-lijst of een pad per regel>."
+    "tel -Bestand <lijst: JSON-lijst of een pad per regel>; excel -Project <code> [-Bestand <volledig pad .xlsx>]."
 
 function Stop-Assistent([string]$message) {
     [Console]::Out.WriteLine($message)
@@ -1494,6 +1494,402 @@ ALTER TABLE vorderingen_nieuw RENAME TO vorderingen;
     Stop-Assistent "Niet gedaan: de database kon niet bijgewerkt worden naar de nieuwe indeling: $($r.err). Er is niets veranderd."
 }
 
+# ---- the Excel report (XLS-01 to XLS-05, plan section 9, ADR 0003): written by hand as Open XML parts in a zip, with
+# .NET only (no Excel, no Python). Every text is an inline string, never a formula, so a text that starts with =, +, -
+# or @ stays text. Amounts are whole cents, written as numbers with 2 decimals from the cents (no float on the way).
+# The same database gives the same file, byte for byte: fixed times in the zip and in docProps, no date in a cell.
+$xlMain = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+$xlRel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+$xlPkgRel = 'http://schemas.openxmlformats.org/package/2006/relationships'
+# Cell styles: their index in cellXfs of styles.xml (Get-XlStyles keeps the same order).
+$xlStyle = @{ gewoon = 0; kop = 1; bedrag = 2; grijs = 3; grijsbedrag = 4; fout = 5; link = 6; titel = 7; procent = 8; grijsprocent = 9; grijslink = 10; vetbedrag = 11 }
+
+# Text for an XML part: characters that XML forbids are left out, a literal _xHHHH_ keeps its underscore (Excel would
+# read it as an escaped character), and & < > " are escaped. A cell holds at most 32767 characters.
+function ConvertTo-XmlText([string]$text) {
+    $clean = [regex]::Replace($text, '[\x00-\x08\x0B\x0C\x0E-\x1F￾￿]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]', '')
+    if ($clean.Length -gt 32767) { $clean = $clean.Substring(0, 32767) }
+    $clean = [regex]::Replace($clean, '_(x[0-9A-Fa-f]{4}_)', '_x005F_$1')
+    return $clean.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;').Replace('"', '&quot;')
+}
+
+# Whole hundredths (cents, or hundredths of a percent) as a number text with 2 decimals: 123456 -> 1234.56.
+function Format-Hundredths([long]$value) {
+    $rest = [long]0
+    $whole = [Math]::DivRem($value, [long]100, [ref]$rest)
+    $sign = if ($value -lt 0) { '-' } else { '' }
+    return $sign + [Math]::Abs($whole).ToString([Globalization.CultureInfo]::InvariantCulture) + '.' + [Math]::Abs($rest).ToString('00', [Globalization.CultureInfo]::InvariantCulture)
+}
+
+# Cells: a text, an amount in cents, a share in hundredths of a percent. An empty value gives no cell.
+function New-XlText($value, [string]$style = 'gewoon', [string]$link = $null) { return @{ k = 't'; v = $value; s = $style; link = $link } }
+function New-XlCent($value, [string]$style = 'bedrag') { return @{ k = 'n'; v = $value; s = $style } }
+function New-XlShare($value, [string]$style = 'procent') { return @{ k = 'n'; v = $value; s = $style } }
+
+function New-Blad([string]$name, [int[]]$widths) { return @{ naam = $name; rijen = (New-Object Collections.ArrayList); breedtes = $widths } }
+function Add-Rij($blad, [object[]]$cells) { [void]$blad.rijen.Add(@($cells)) }
+
+function ConvertTo-ColumnName([int]$n) {
+    $name = ''
+    while ($n -gt 0) { $n--; $name = [char](65 + $n % 26) + $name; $n = [Math]::Floor($n / 26) }
+    return $name
+}
+
+# One worksheet part and its hyperlinks: @{ xml; links = list of targets, rId1.. in order }.
+function Get-XlSheet($blad, [bool]$selected) {
+    $sb = New-Object Text.StringBuilder
+    $links = New-Object Collections.ArrayList
+    $refs = New-Object Collections.ArrayList
+    [void]$sb.Append("<?xml version=`"1.0`" encoding=`"UTF-8`" standalone=`"yes`"?>`r`n<worksheet xmlns=`"$xlMain`" xmlns:r=`"$xlRel`">")
+    [void]$sb.Append('<sheetViews><sheetView workbookViewId="0"' + $(if ($selected) { ' tabSelected="1"' } else { '' }) + '/></sheetViews>')
+    [void]$sb.Append('<sheetFormatPr defaultRowHeight="15"/><cols>')
+    for ($i = 0; $i -lt $blad.breedtes.Count; $i++) { [void]$sb.Append("<col min=`"$($i + 1)`" max=`"$($i + 1)`" width=`"$($blad.breedtes[$i])`" customWidth=`"1`"/>") }
+    [void]$sb.Append('</cols><sheetData>')
+    $rowNumber = 0
+    foreach ($row in $blad.rijen) {
+        $rowNumber++
+        $cells = New-Object Text.StringBuilder
+        for ($i = 0; $i -lt $row.Count; $i++) {
+            $c = $row[$i]
+            if ($null -eq $c -or $null -eq $c.v -or ($c.k -eq 't' -and [string]$c.v -eq '')) { continue }
+            $ref = (ConvertTo-ColumnName ($i + 1)) + $rowNumber
+            $style = $xlStyle[$c.s]
+            if ($c.k -eq 'n') { [void]$cells.Append("<c r=`"$ref`" s=`"$style`"><v>$(Format-Hundredths ([long]$c.v))</v></c>"); continue }
+            [void]$cells.Append("<c r=`"$ref`" s=`"$style`" t=`"inlineStr`"><is><t xml:space=`"preserve`">$(ConvertTo-XmlText ([string]$c.v))</t></is></c>")
+            if ($c.link) { [void]$links.Add($c.link); [void]$refs.Add($ref) }
+        }
+        if ($cells.Length -gt 0) { [void]$sb.Append("<row r=`"$rowNumber`">").Append($cells.ToString()).Append('</row>') }
+    }
+    [void]$sb.Append('</sheetData>')
+    if ($links.Count -gt 0) {
+        [void]$sb.Append('<hyperlinks>')
+        for ($i = 0; $i -lt $links.Count; $i++) { [void]$sb.Append("<hyperlink ref=`"$($refs[$i])`" r:id=`"rId$($i + 1)`"/>") }
+        [void]$sb.Append('</hyperlinks>')
+    }
+    [void]$sb.Append('</worksheet>')
+    return @{ xml = $sb.ToString(); links = $links }
+}
+
+function Get-XlStyles {
+    $font = { param($extra) "<font>$extra<sz val=`"11`"/><name val=`"Calibri`"/><family val=`"2`"/></font>" }
+    $fonts = @((& $font ''), (& $font '<b/>'), (& $font '<i/><color rgb="FF808080"/>'), (& $font '<b/><color rgb="FFC00000"/>'),
+        (& $font '<u/><color rgb="FF0563C1"/>'), '<font><b/><sz val="14"/><name val="Calibri"/><family val="2"/></font>', (& $font '<i/><u/><color rgb="FF808080"/>'))
+    # Per style in $xlStyle order: numFmtId (4 = #,##0.00 and 2 = 0.00, built in), font, fill (2 = light grey).
+    $xfs = @(@(0, 0, 0), @(0, 1, 0), @(4, 0, 0), @(0, 2, 2), @(4, 2, 2), @(0, 3, 0), @(0, 4, 0), @(0, 5, 0), @(2, 0, 0), @(2, 2, 2), @(0, 6, 2), @(4, 1, 0))
+    $xfText = ($xfs | ForEach-Object { "<xf numFmtId=`"$($_[0])`" fontId=`"$($_[1])`" fillId=`"$($_[2])`" borderId=`"0`" xfId=`"0`"" +
+            $(if ($_[0]) { ' applyNumberFormat="1"' } else { '' }) + $(if ($_[1]) { ' applyFont="1"' } else { '' }) + $(if ($_[2]) { ' applyFill="1"' } else { '' }) + '/>' }) -join ''
+    return "<?xml version=`"1.0`" encoding=`"UTF-8`" standalone=`"yes`"?>`r`n<styleSheet xmlns=`"$xlMain`">" +
+        "<fonts count=`"$($fonts.Count)`">$($fonts -join '')</fonts>" +
+        '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>' +
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFE7E6E6"/><bgColor indexed="64"/></patternFill></fill></fills>' +
+        '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+        "<cellXfs count=`"$($xfs.Count)`">$xfText</cellXfs>" +
+        '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>'
+}
+
+# The .xlsx file of a list of sheets, as bytes: the parts in a fixed order, each with the same fixed time.
+function Get-XlsxBytes($bladen, [string]$title) {
+    Add-Type -AssemblyName System.IO.Compression
+    $head = "<?xml version=`"1.0`" encoding=`"UTF-8`" standalone=`"yes`"?>`r`n"
+    $parts = New-Object Collections.ArrayList
+    $types = "<Default Extension=`"rels`" ContentType=`"application/vnd.openxmlformats-package.relationships+xml`"/><Default Extension=`"xml`" ContentType=`"application/xml`"/>" +
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+        '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>'
+    $sheets = ''; $wbRels = ''
+    for ($i = 1; $i -le $bladen.Count; $i++) {
+        $types += "<Override PartName=`"/xl/worksheets/sheet$i.xml`" ContentType=`"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml`"/>"
+        $sheets += "<sheet name=`"$(ConvertTo-XmlText $bladen[$i - 1].naam)`" sheetId=`"$i`" r:id=`"rId$i`"/>"
+        $wbRels += "<Relationship Id=`"rId$i`" Type=`"$xlRel/worksheet`" Target=`"worksheets/sheet$i.xml`"/>"
+    }
+    $wbRels += "<Relationship Id=`"rId$($bladen.Count + 1)`" Type=`"$xlRel/styles`" Target=`"styles.xml`"/>"
+    [void]$parts.Add(@('[Content_Types].xml', "$head<Types xmlns=`"http://schemas.openxmlformats.org/package/2006/content-types`">$types</Types>"))
+    $rootRels = "$head<Relationships xmlns=`"$xlPkgRel`"><Relationship Id=`"rId1`" Type=`"$xlRel/officeDocument`" Target=`"xl/workbook.xml`"/>" +
+        "<Relationship Id=`"rId2`" Type=`"$xlPkgRel/metadata/core-properties`" Target=`"docProps/core.xml`"/></Relationships>"
+    [void]$parts.Add(@('_rels/.rels', $rootRels))
+    $core = "$head<cp:coreProperties xmlns:cp=`"http://schemas.openxmlformats.org/package/2006/metadata/core-properties`" " +
+        'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">' +
+        "<dc:title>$(ConvertTo-XmlText $title)</dc:title><dc:creator>Renovatie-assistent</dc:creator>" +
+        '<dcterms:created xsi:type="dcterms:W3CDTF">2000-01-01T00:00:00Z</dcterms:created><dcterms:modified xsi:type="dcterms:W3CDTF">2000-01-01T00:00:00Z</dcterms:modified></cp:coreProperties>'
+    [void]$parts.Add(@('docProps/core.xml', $core))
+    [void]$parts.Add(@('xl/workbook.xml', "$head<workbook xmlns=`"$xlMain`" xmlns:r=`"$xlRel`"><bookViews><workbookView/></bookViews><sheets>$sheets</sheets></workbook>"))
+    [void]$parts.Add(@('xl/_rels/workbook.xml.rels', "$head<Relationships xmlns=`"$xlPkgRel`">$wbRels</Relationships>"))
+    [void]$parts.Add(@('xl/styles.xml', (Get-XlStyles)))
+    for ($i = 1; $i -le $bladen.Count; $i++) {
+        $sheet = Get-XlSheet $bladen[$i - 1] ($i -eq 1)
+        [void]$parts.Add(@("xl/worksheets/sheet$i.xml", $sheet.xml))
+        if ($sheet.links.Count -gt 0) {
+            $rels = ''
+            for ($j = 0; $j -lt $sheet.links.Count; $j++) {
+                $rels += "<Relationship Id=`"rId$($j + 1)`" Type=`"$xlRel/hyperlink`" Target=`"$(ConvertTo-XmlText $sheet.links[$j])`" TargetMode=`"External`"/>"
+            }
+            [void]$parts.Add(@("xl/worksheets/_rels/sheet$i.xml.rels", "$head<Relationships xmlns=`"$xlPkgRel`">$rels</Relationships>"))
+        }
+    }
+    $fixed = New-Object DateTimeOffset 2000, 1, 1, 0, 0, 0, ([TimeSpan]::Zero)
+    $utf8 = New-Object Text.UTF8Encoding $false
+    $memory = New-Object IO.MemoryStream
+    $zip = New-Object IO.Compression.ZipArchive -ArgumentList $memory, ([IO.Compression.ZipArchiveMode]::Create), $true
+    foreach ($part in $parts) {
+        $entry = $zip.CreateEntry($part[0], [IO.Compression.CompressionLevel]::Optimal)
+        $entry.LastWriteTime = $fixed
+        $bytes = $utf8.GetBytes($part[1])
+        $stream = $entry.Open(); $stream.Write($bytes, 0, $bytes.Length); $stream.Dispose()
+    }
+    $zip.Dispose()
+    return , $memory.ToArray()
+}
+
+# XLS-03: true when another program holds the file open (Excel keeps it locked while it is open). A file that may not
+# be written for another reason (read-only, no right) is not bezet: writing it fails later with that reason.
+function Test-Bezet([string]$path) {
+    if (-not [IO.File]::Exists($path)) { return $false }
+    try { $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None); $fs.Dispose(); return $false }
+    catch [UnauthorizedAccessException] { return $false }
+    catch { return $true }
+}
+
+# XLS-03: writes the file through a temp file next to it, then replaces it, so a failed write leaves the old file as
+# it was. Returns 'bezet' when the file was opened in the meantime, else $null after writing.
+function Write-Rapport([string]$path, [byte[]]$bytes) {
+    $temp = Join-Path ([IO.Path]::GetDirectoryName($path)) ('~' + [IO.Path]::GetFileName($path) + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::WriteAllBytes($temp, $bytes)
+        if ([IO.File]::Exists($path)) { [IO.File]::Replace($temp, $path, [NullString]::Value) } else { [IO.File]::Move($temp, $path) }
+    } catch {
+        if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+        if (Test-Bezet $path) { return 'bezet' }
+        Stop-Assistent "Niet gedaan: '$path' kon ik niet schrijven: $($_.Exception.Message) Er is niets veranderd."
+    }
+    return $null
+}
+
+# XLS-01: the cell that names a Document and links to its copy: the copy's file name (else the start of its
+# Vingerafdruk), with a file link when the copy has a full local path (a relative one is taken from the work folder).
+function New-XlDocument($vingerafdruk, $kopie, [bool]$grey = $false) {
+    $name = 'Document ' + ([string]$vingerafdruk).Substring(0, [Math]::Min(12, ([string]$vingerafdruk).Length))
+    $link = $null
+    if ($kopie) {
+        $name = [IO.Path]::GetFileName([string]$kopie)
+        $full = [string]$kopie
+        if ($full -notmatch '^[A-Za-z]:\\') { $full = Join-Path $Werkmap $full.TrimStart('\') }
+        if (Test-FullPath $full) { $link = (New-Object Uri $full).AbsoluteUri }
+        if ($link -and $link.Length -gt 2000) { $link = $null }
+    }
+    $style = if ($grey) { if ($link) { 'grijslink' } else { 'grijs' } } elseif ($link) { 'link' } else { 'gewoon' }
+    return New-XlText $name $style $link
+}
+
+# Whole hundredths as Dutch text (1234,56), for an amount inside a sentence.
+function Format-Euro($value) { if ($null -eq $value) { return '' }; return (Format-Hundredths ([long]$value)).Replace('.', ',') }
+
+# DB-03: Vorderingen whose Document belongs to another Project, as Dutch lines; $filter limits it to one Project.
+function Get-ProjectMismatches([string]$filter) {
+    return @((Invoke-Change @"
+SELECT 'Vordering ' || v.nummer || ' van Project ' || pv.code || ': haar Document (' ||
+  coalesce(d.kopie_pad, substr(d.vingerafdruk, 1, 12)) || ') hoort bij Project ' || pd.code || '.'
+FROM vorderingen v
+JOIN documenten d ON d.id = v.document_id
+JOIN projecten pv ON pv.id = v.project_id
+JOIN projecten pd ON pd.id = d.project_id
+WHERE v.project_id <> d.project_id $filter
+ORDER BY pv.code, CAST(v.nummer AS INTEGER), CASE instr(v.nummer, '.') WHEN 0 THEN 0 ELSE CAST(substr(v.nummer, instr(v.nummer, '.') + 1) AS INTEGER) END;
+"@) -split "`r?`n" | Where-Object { $_ })
+}
+
+# The Fouten of a Project as a JSON list, with the user's Afhandeling and the Correctie that settled each.
+function Get-FoutenJson([long]$projectId) {
+    return (Invoke-Change @"
+SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', f.id, 'document', d.vingerafdruk, 'kopie', d.kopie_pad,
+  'pagina', f.pagina, 'wat_er_staat', f.wat_er_staat, 'juiste_waarde', f.juiste_waarde, 'bedrag_cent', f.bedrag_cent, 'waarom', f.waarom,
+  'afhandeling', f.afhandeling, 'correctie_id', (SELECT min(c.id) FROM correcties c WHERE c.fout_id = f.id)) AS x
+  FROM fouten f JOIN documenten d ON d.id = f.document_id WHERE d.project_id = $projectId ORDER BY f.id);
+"@).Trim()
+}
+
+# A Vordering number as a sort key: 7 before 7.1 before 7.2 before 8.
+function Get-NummerKey($nummer) {
+    $parts = ([string]$nummer).Split('.')
+    $minor = if ($parts.Count -gt 1) { [long]$parts[1] } else { -1 }
+    return ('{0:D9}.{1:D9}' -f [long]$parts[0], ($minor + 1))
+}
+
+# XLS-01 to XLS-05: the sheets of the report of one Project, from the same reads as every calculation: waarden (the
+# user's Correcties win, DB-04) and totalen (a Niet meegeteld line is in no total, EXP-06). Read-only: it changes nothing.
+function Get-RapportBladen([long]$projectId) {
+    $w = Get-WaardenJson $projectId | ConvertFrom-Json
+    $t = Get-Totalen $w
+    $book = Get-Aanrekeningen $w
+    $info = (Invoke-Change "SELECT json_object('code', p.code, 'naam', p.naam, 'klant', k.naam) FROM projecten p JOIN klanten k ON k.id = p.klant_id WHERE p.id = $projectId;").Trim() | ConvertFrom-Json
+    $van = (Invoke-Change @"
+SELECT coalesce(json_group_object(d.id, f.naam || CASE WHEN r.rol IS NULL THEN '' ELSE ' (' || lower(r.rol) || ')' END), '{}')
+  FROM documenten d JOIN firmas f ON f.id = d.firma_id LEFT JOIN rollen r ON r.project_id = d.project_id AND r.firma_id = d.firma_id
+  WHERE d.project_id = $projectId;
+"@).Trim() | ConvertFrom-Json
+    $invoices = @((Invoke-Change @"
+SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', f.id, 'vordering_id', f.vordering_id, 'nummer', f.nummer,
+  'excl_cent', f.excl_btw_cent, 'btw_cent', f.btw_cent, 'telt_mee', f.telt_mee, 'document_id', d.id, 'vingerafdruk', d.vingerafdruk, 'kopie', d.kopie_pad) AS x
+  FROM facturen f JOIN documenten d ON d.id = f.document_id WHERE d.project_id = $projectId ORDER BY f.id);
+"@).Trim() | ConvertFrom-Json | ForEach-Object { $_ })
+    $script:roundingNotes = @()
+    $failures = @(Get-CheckFailures $projectId) + @(Get-ProjectMismatches "AND $projectId IN (v.project_id, d.project_id)")
+    $script:rapportFailures = $failures.Count
+    $foutList = @((Get-FoutenJson $projectId) | ConvertFrom-Json | ForEach-Object { $_ })
+    $docs = @($w.documenten | Where-Object { $_ })
+    $current = @($docs | Where-Object { $_.staat -ne 'vervangen' })
+    $docTotals = @{}; foreach ($d in $t.documenten) { $docTotals[[long]$d.id] = $d }
+    $postTotals = @{}; foreach ($p in $t.posten) { $postTotals[[long]$p.id] = $p }
+    $vanOf = { param($docId) $prop = $van.PSObject.Properties[[string]$docId]; if ($prop) { $prop.Value } else { $null } }
+
+    # Posten: every line of posten of a current Document; then the Niet meegeteld Vorderingsregels (XLS-04).
+    $posten = New-Blad 'Posten' @(30, 8, 10, 40, 14, 14, 8, 10, 30, 30, 14, 14, 14, 18, 34, 40)
+    Add-Rij $posten @((New-XlText "Posten $($info.code)" 'titel'))
+    Add-Rij $posten @((New-XlText 'Bedragen excl. btw. Een grijze regel is niet meegeteld: ze telt in geen enkel totaal.'))
+    Add-Rij $posten @('Document', 'Pagina', 'Nummer', 'Tekst', 'Soort', 'Prijs excl. btw', 'Btw %', 'Korting %', 'Voorwaarden', 'Telt als Post',
+        'Aangerekend %', 'Aangerekend', 'Rest', 'Meegeteld', 'Waarom', 'Bron' | ForEach-Object { New-XlText $_ 'kop' })
+    $left = 0
+    foreach ($d in $current) {
+        foreach ($p in @($d.posten | Where-Object { $_ })) {
+            $grey = -not $p.meegeteld
+            $tx = if ($grey) { 'grijs' } else { 'gewoon' }; $cx = if ($grey) { 'grijsbedrag' } else { 'bedrag' }; $px = if ($grey) { 'grijsprocent' } else { 'procent' }
+            $top = $null
+            if ($null -ne $p.post_id) {
+                $topId = Get-TopPost $book.posten ([long]$p.id)
+                if ($book.posten.ContainsKey($topId)) {
+                    $tp = $book.posten[$topId]
+                    $top = ("$($tp.p.nummer) $($tp.p.tekst)").Trim() + ' (' + (New-XlDocument $tp.d.vingerafdruk $tp.d.kopie).v + ')'
+                }
+            }
+            $charged = $postTotals[[long]$p.id]
+            $sources = @(@($p.correcties | Where-Object { $_ -and $_.staat -ne 'ingetrokken' }) | ForEach-Object {
+                    "gebruiker, $($_.datum) ($($_.veld); Document: $(if ($null -eq $_.documentwaarde) { 'leeg' } else { Format-Euro $_.documentwaarde }))" })
+            if ($grey) { $left++ }
+            Add-Rij $posten @((New-XlDocument $d.vingerafdruk $d.kopie $grey), (New-XlText $(if ($null -ne $p.pagina) { [string]$p.pagina }) $tx),
+                (New-XlText $p.nummer $tx), (New-XlText $p.tekst $tx), (New-XlText $p.soort $tx), (New-XlCent $p.prijs_cent $cx), (New-XlShare $p.btw_bp $px),
+                (New-XlShare $p.korting_bp $px), (New-XlText $p.voorwaarden $tx), (New-XlText $top $tx),
+                $(if ($charged) { New-XlShare $charged.aangerekend_bp $px }), $(if ($charged) { New-XlCent $charged.aangerekend_cent $cx }),
+                $(if ($charged) { New-XlCent $charged.rest_cent $cx }), (New-XlText $(if ($grey) { 'NIET MEEGETELD' } else { 'ja' }) $tx),
+                (New-XlText $p.waarom_niet $tx), (New-XlText $(if ($sources.Count) { $sources -join '; ' } else { 'Document' }) $tx))
+        }
+    }
+    foreach ($d in @($current | Where-Object { $_.vordering })) {
+        foreach ($r in @($d.vordering.regels | Where-Object { $_ -and -not $_.meegeteld })) {
+            $left++
+            Add-Rij $posten @((New-XlDocument $d.vingerafdruk $d.kopie $true), (New-XlText $(if ($null -ne $r.pagina) { [string]$r.pagina }) 'grijs'),
+                (New-XlText $r.nummer 'grijs'), (New-XlText $r.tekst 'grijs'), (New-XlText "Vordering $($d.vordering.nummer)" 'grijs'),
+                (New-XlCent $r.bedrag_cent 'grijsbedrag'), (New-XlShare $r.btw_bp 'grijsprocent'), $null, $null, $null, (New-XlShare $r.aandeel_bp 'grijsprocent'), $null, $null,
+                (New-XlText 'NIET MEEGETELD' 'grijs'), (New-XlText $r.waarom_niet 'grijs'), (New-XlText 'Document' 'grijs'))
+        }
+    }
+
+    # Meer- en minprijzen: per Post, the Offerte amount against the final amount (the newest line that counts as it,
+    # plus its meerwerk, minus its minwerk); a Post that changed, or meerwerk or minwerk of its own.
+    $meermin = New-Blad 'Meer- en minprijzen' @(30, 10, 40, 16, 16, 16, 8, 40)
+    Add-Rij $meermin @((New-XlText "Meer- en minprijzen $($info.code)" 'titel'))
+    Add-Rij $meermin @((New-XlText 'Offerte = de prijs van de Post in haar Offerte; Eindstand = de nieuwste regel die als deze Post telt, met haar meer- en minwerk. Bedragen excl. btw.'))
+    Add-Rij $meermin @('Document', 'Nummer', 'Post', 'Offerte', 'Eindstand', 'Verschil', 'Type', 'Eindstand uit' | ForEach-Object { New-XlText $_ 'kop' })
+    foreach ($pt in $t.posten) {
+        $top = $book.posten[[long]$pt.id]
+        if (-not $top.p.meegeteld -or $null -eq $top.p.prijs_cent) { continue }
+        $linked = @($book.posten.Values | Where-Object { $_.p.meegeteld -and $_.d.staat -ne 'vervangen' -and [long]$_.p.id -ne [long]$pt.id -and
+                $null -ne $_.p.post_id -and (Get-TopPost $book.posten ([long]$_.p.id)) -eq [long]$pt.id } | Sort-Object { [string]$_.d.datum }, { [long]$_.d.id }, { [long]$_.p.id })
+        $offer = if ($top.p.soort -eq 'offerte') { [long]$top.p.prijs_cent } else { [long]0 }
+        $final = if ($top.p.soort -eq 'minwerk') { -[Math]::Abs([long]$top.p.prijs_cent) } else { [long]$top.p.prijs_cent }
+        $from = @()
+        $newest = @($linked | Where-Object { $_.p.soort -eq 'offerte' -and $null -ne $_.p.prijs_cent }) | Select-Object -Last 1
+        if ($newest) { $final = [long]$newest.p.prijs_cent; $from += (New-XlDocument $newest.d.vingerafdruk $newest.d.kopie).v }
+        foreach ($x in @($linked | Where-Object { $_.p.soort -ne 'offerte' -and $null -ne $_.p.prijs_cent })) {
+            if ($x.p.soort -eq 'minwerk') { $final -= [Math]::Abs([long]$x.p.prijs_cent) } else { $final += [long]$x.p.prijs_cent }
+            $from += (New-XlDocument $x.d.vingerafdruk $x.d.kopie).v
+        }
+        if ($final -eq $offer -and $linked.Count -eq 0) { continue }
+        $diff = $final - $offer
+        Add-Rij $meermin @((New-XlDocument $top.d.vingerafdruk $top.d.kopie), (New-XlText $top.p.nummer), (New-XlText $top.p.tekst), (New-XlCent $offer),
+            (New-XlCent $final), (New-XlCent $diff), (New-XlText $(if ($diff -gt 0) { 'Meer' } elseif ($diff -lt 0) { 'Min' } else { '=' })),
+            (New-XlText $(if ($from.Count) { ($from | Select-Object -Unique) -join '; ' } else { 'Offerte' })))
+    }
+
+    # Facturen (XLS-02): one row per Vordering with its Factuur, Van (company and role) and telt mee; then the Facturen
+    # of no Vordering of this Project (a Voorschot, a Derde).
+    $facturen = New-Blad 'Facturen' @(12, 12, 14, 30, 14, 14, 14, 14, 16, 14, 30, 30, 10)
+    Add-Rij $facturen @((New-XlText "Facturen $($info.code)" 'titel'))
+    Add-Rij $facturen @((New-XlText 'Een rij per Vordering met haar Factuur. Telt mee: of de Factuur meetelt in het totaal.'))
+    Add-Rij $facturen @('Vordering', 'Datum', 'Fase', 'Document', 'Excl. btw', 'Btw', 'Incl. btw', 'Factuur', 'Factuur excl. btw', 'Factuur btw',
+        'Factuurdocument', 'Van', 'Telt mee' | ForEach-Object { New-XlText $_ 'kop' })
+    $claimIds = @{}
+    $invoiceRow = {
+        param($f)
+        return @((New-XlText $f.nummer), (New-XlCent $f.excl_cent), (New-XlCent $f.btw_cent), (New-XlDocument $f.vingerafdruk $f.kopie),
+            (New-XlText (& $vanOf $f.document_id)), (New-XlText $(if ($f.telt_mee) { 'ja' } else { 'nee' })))
+    }
+    foreach ($d in @($docs | Where-Object { $_.vordering } | Sort-Object { Get-NummerKey $_.vordering.nummer }, { [long]$_.id })) {
+        $v = $d.vordering
+        $claimIds[[long]$v.id] = $true
+        $sums = $docTotals[[long]$d.id]
+        $claim = @((New-XlText "Vordering $($v.nummer)"), (New-XlText $v.datum), (New-XlText $(if ($d.staat -eq 'vervangen') { 'vervangen' } else { $v.fase })),
+            (New-XlDocument $d.vingerafdruk $d.kopie), (New-XlCent $sums.excl_cent), (New-XlCent $sums.btw_cent), (New-XlCent $sums.incl_cent))
+        $own = @($invoices | Where-Object { $null -ne $_.vordering_id -and [long]$_.vordering_id -eq [long]$v.id })
+        if ($own.Count -eq 0) {
+            $row = $claim + @($null, $null, $null, $null, (New-XlText (& $vanOf $d.id)), $null)
+            Add-Rij $facturen $row
+        }
+        foreach ($f in $own) { Add-Rij $facturen ($claim + (& $invoiceRow $f)) }
+    }
+    foreach ($f in @($invoices | Where-Object { $null -eq $_.vordering_id -or -not $claimIds.ContainsKey([long]$_.vordering_id) })) {
+        Add-Rij $facturen (@((New-XlText 'geen'), $null, $null, $null, $null, $null, $null) + (& $invoiceRow $f))
+    }
+
+    # Fouten: as stored, with the user's Afhandeling from the database.
+    $fouten = New-Blad 'Fouten' @(6, 30, 8, 40, 30, 14, 40, 30, 10)
+    Add-Rij $fouten @((New-XlText "Fouten $($info.code)" 'titel'))
+    Add-Rij $fouten @((New-XlText 'De Afhandeling is wat de gebruiker besliste; zeg het aan Claude, dan staat het in het volgende rapport.'))
+    Add-Rij $fouten @('Nr', 'Document', 'Pagina', 'Wat er staat', 'Juiste waarde', 'Bedrag', 'Waarom', 'Afhandeling', 'Correctie' | ForEach-Object { New-XlText $_ 'kop' })
+    foreach ($f in $foutList) {
+        Add-Rij $fouten @((New-XlText ([string]$f.id)), (New-XlDocument $f.document $f.kopie), (New-XlText $(if ($null -ne $f.pagina) { [string]$f.pagina })),
+            (New-XlText $f.wat_er_staat), (New-XlText $f.juiste_waarde), (New-XlCent $f.bedrag_cent), (New-XlText $f.waarom), (New-XlText $f.afhandeling),
+            (New-XlText $(if ($null -ne $f.correctie_id) { [string]$f.correctie_id })))
+    }
+
+    # Overzicht: the check first (XLS-05), the count of Niet meegeteld lines (XLS-04), then the totals.
+    $overzicht = New-Blad 'Overzicht' @(60, 16, 16, 16, 40)
+    Add-Rij $overzicht @((New-XlText "Overzicht $($info.code): $($info.naam) ($($info.klant))" 'titel'))
+    if ($failures.Count -gt 0) {
+        Add-Rij $overzicht @((New-XlText "CONTROLE MISLUKT: $($failures.Count) probleem/problemen. De totalen hieronder kloppen pas als ze opgelost zijn." 'fout'))
+        foreach ($line in $failures) { Add-Rij $overzicht @((New-XlText $line 'fout')) }
+    } else { Add-Rij $overzicht @((New-XlText 'Controle: geen problemen gevonden.')) }
+    foreach ($line in $script:roundingNotes) { Add-Rij $overzicht @((New-XlText $line)) }
+    Add-Rij $overzicht @((New-XlText "$left regels niet meegeteld, zie Posten"))
+    Add-Rij $overzicht @()
+    Add-Rij $overzicht @('', 'Excl. btw', 'Btw', 'Incl. btw', 'Document' | ForEach-Object { New-XlText $_ 'kop' })
+    Add-Rij $overzicht @((New-XlText 'Offertes' 'kop'))
+    foreach ($d in @($current | Where-Object { -not $_.vordering -and @($_.posten | Where-Object { $_ }).Count -gt 0 })) {
+        $s = $docTotals[[long]$d.id]
+        $doc = New-XlDocument $d.vingerafdruk $d.kopie
+        Add-Rij $overzicht @((New-XlText $doc.v), (New-XlCent $s.excl_cent), (New-XlCent $s.btw_cent), (New-XlCent $s.incl_cent), $doc)
+        if ($s.meerwerk_cent) { Add-Rij $overzicht @((New-XlText '   waarvan meerwerk'), (New-XlCent $s.meerwerk_cent)) }
+        if ($s.minwerk_cent) { Add-Rij $overzicht @((New-XlText '   waarvan minwerk'), (New-XlCent $s.minwerk_cent)) }
+    }
+    Add-Rij $overzicht @((New-XlText 'Vorderingen' 'kop'))
+    $sumExcl = [long]0; $sumVat = [long]0; $vatKnown = $true
+    foreach ($d in @($current | Where-Object { $_.vordering } | Sort-Object { Get-NummerKey $_.vordering.nummer }, { [long]$_.id })) {
+        $s = $docTotals[[long]$d.id]
+        $sumExcl += [long]$s.excl_cent
+        if ($null -eq $s.btw_cent) { $vatKnown = $false } else { $sumVat += [long]$s.btw_cent }
+        Add-Rij $overzicht @((New-XlText ("Vordering $($d.vordering.nummer)" + $(if ($d.vordering.fase) { " ($($d.vordering.fase))" } else { '' }))),
+            (New-XlCent $s.excl_cent), (New-XlCent $s.btw_cent), (New-XlCent $s.incl_cent), (New-XlDocument $d.vingerafdruk $d.kopie))
+    }
+    Add-Rij $overzicht @((New-XlText 'Totaal Vorderingen' 'kop'), (New-XlCent $sumExcl 'vetbedrag'), $(if ($vatKnown) { New-XlCent $sumVat 'vetbedrag' }),
+        $(if ($vatKnown) { New-XlCent ($sumExcl + $sumVat) 'vetbedrag' }))
+    $fExcl = [long]0; $fVat = [long]0
+    foreach ($f in @($invoices | Where-Object { $_.telt_mee })) { $fExcl += [long]$f.excl_cent; $fVat += [long]$f.btw_cent }
+    Add-Rij $overzicht @((New-XlText 'Facturen die meetellen' 'kop'), (New-XlCent $fExcl 'vetbedrag'), (New-XlCent $fVat 'vetbedrag'), (New-XlCent ($fExcl + $fVat) 'vetbedrag'))
+    $open = @($foutList | Where-Object { -not $_.afhandeling }).Count
+    $foutSum = [long]0; foreach ($f in $foutList) { if ($null -ne $f.bedrag_cent) { $foutSum += [long]$f.bedrag_cent } }
+    Add-Rij $overzicht @((New-XlText "Fouten: $($foutList.Count), waarvan $open zonder Afhandeling (zie Fouten)" 'kop'), (New-XlCent $foutSum 'vetbedrag'))
+    return @($overzicht, $posten, $meermin, $facturen, $fouten)
+}
+
 # ---- the work folder and the database
 if (-not $Werkmap -or -not (Test-FullPath $Werkmap) -or -not [IO.Directory]::Exists($Werkmap) -or (Test-Link $Werkmap)) {
     Stop-Assistent "Niet gedaan: de werkmap '$Werkmap' is geen bestaande, gewone map. $usage"
@@ -1680,14 +2076,7 @@ COMMIT;
     }
     'fouten' {
         # The Fouten of a Project as a JSON list, with the user's Afhandeling and the Correctie that settled each.
-        $projectId = Get-ProjectId $Project
-        $json = (Invoke-Change @"
-SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', f.id, 'document', d.vingerafdruk, 'kopie', d.kopie_pad,
-  'pagina', f.pagina, 'wat_er_staat', f.wat_er_staat, 'juiste_waarde', f.juiste_waarde, 'bedrag_cent', f.bedrag_cent, 'waarom', f.waarom,
-  'afhandeling', f.afhandeling, 'correctie_id', (SELECT min(c.id) FROM correcties c WHERE c.fout_id = f.id)) AS x
-  FROM fouten f JOIN documenten d ON d.id = f.document_id WHERE d.project_id = $projectId ORDER BY f.id);
-"@).Trim()
-        [Console]::Out.WriteLine($json)
+        [Console]::Out.WriteLine((Get-FoutenJson (Get-ProjectId $Project)))
     }
     'koppel' {
         # DB-10: a link answer: this line counts as that Post (a line of posten that no other line counts as, in the
@@ -1866,17 +2255,7 @@ COMMIT;
             $filter = "AND $projectId IN (v.project_id, d.project_id)"
             $failures = @(Get-CheckFailures $projectId)
         }
-        $found = @((Invoke-Change @"
-SELECT 'Vordering ' || v.nummer || ' van Project ' || pv.code || ': haar Document (' ||
-  coalesce(d.kopie_pad, substr(d.vingerafdruk, 1, 12)) || ') hoort bij Project ' || pd.code || '.'
-FROM vorderingen v
-JOIN documenten d ON d.id = v.document_id
-JOIN projecten pv ON pv.id = v.project_id
-JOIN projecten pd ON pd.id = d.project_id
-WHERE v.project_id <> d.project_id $filter
-ORDER BY pv.code, CAST(v.nummer AS INTEGER), CASE instr(v.nummer, '.') WHEN 0 THEN 0 ELSE CAST(substr(v.nummer, instr(v.nummer, '.') + 1) AS INTEGER) END;
-"@) -split "`r?`n" | Where-Object { $_ })
-        $found = @($failures) + $found
+        $found = @($failures) + @(Get-ProjectMismatches $filter)
         if ($found.Count -eq 0) { [Console]::Out.WriteLine('Geen problemen gevonden.') }
         else {
             [Console]::Out.WriteLine("$($found.Count) probleem/problemen:")
@@ -1998,6 +2377,21 @@ ORDER BY pv.code, CAST(v.nummer AS INTEGER), CASE instr(v.nummer, '.') WHEN 0 TH
             $result.uitkomst_cent = Get-Rounded ([decimal]$sum * $quantity)
         } else { $result.uitkomst_cent = $sum }
         [Console]::Out.WriteLine((ConvertTo-Json ([pscustomobject]$result) -Compress))
+    }
+    'excel' {
+        # XLS-01 to XLS-05: the report of a Project, rebuilt from the database each time. -Bestand: the full path of the
+        # .xlsx file; default '<werkmap>\Rapport <Projectcode>.xlsx'. An open file is left as it is: "bezet" (XLS-03).
+        $projectId = Get-ProjectId $Project
+        $path = if ($Bestand) { $Bestand } else { Join-Path $Werkmap "Rapport $Project.xlsx" }
+        if (-not (Test-FullPath $path) -or $path -notmatch '(?i)\.xlsx\z' -or -not [IO.Directory]::Exists([IO.Path]::GetDirectoryName($path))) {
+            Stop-Assistent "Niet gedaan: '$path' is geen volledig pad van een .xlsx-bestand in een bestaande map. $usage"
+        }
+        if ([IO.File]::Exists($path) -and (Test-Link $path)) { Stop-Assistent "Niet gedaan: '$path' is een koppeling, geen gewoon bestand." }
+        if (Test-Bezet $path) { Stop-Assistent "Bezet: '$path' is open. Sluit het bestand, dan schrijf ik het opnieuw. Er is niets geschreven." }
+        $bytes = Get-XlsxBytes (Get-RapportBladen $projectId) "Rapport $Project"
+        if ((Write-Rapport $path $bytes) -eq 'bezet') { Stop-Assistent "Bezet: '$path' is open. Sluit het bestand, dan schrijf ik het opnieuw. Er is niets geschreven." }
+        $note = if ($script:rapportFailures -gt 0) { " Let op: de controle vond $($script:rapportFailures) probleem/problemen; ze staan bovenaan Overzicht (zie: controle -Project)." } else { '' }
+        [Console]::Out.WriteLine("Excel geschreven: '$path'.$note")
     }
     'lezing' {
         if ($Vingerafdruk -notmatch '^[0-9A-Fa-f]{64}\z') { Stop-Assistent "Niet gedaan: de vingerafdruk is geen SHA-256. $usage" }
