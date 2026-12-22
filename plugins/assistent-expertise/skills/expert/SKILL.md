@@ -75,7 +75,7 @@ Document, pagina, wat er staat, wat juist is, het bedrag en één zin waarom. Ee
 
 ## Het rapport
 
-Als de reviewer akkoord is, de database bij is en het Excel nieuw is: meld in één bericht hoeveel fouten, samen hoeveel euro, de grootste, en dan je vragen. Ook als er vragen open blijven, komt dat bericht: eerst de fouten, dan het vraagblok. De taak is pas Klaar als er geen vraag meer open staat.
+Als de reviewer akkoord is, de database bij is en het Excel nieuw is: meld alles in één bericht. De eerste zin: "‹n› fouten, samen ‹bedrag›; de grootste: ‹post›, ‹bedrag›." Dan de fouten met hun bron, dan je vragen. Ook als er vragen open blijven, komt dat bericht: eerst de fouten, dan het vraagblok. De taak is pas Klaar als er geen vraag meer open staat.
 
 ## Mail
 
