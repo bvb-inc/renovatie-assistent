@@ -101,8 +101,8 @@ try {
     $checks += @{ n='UPK-01: rules plus check stay under 10000 characters'; ok=($r.out.Length -lt 10000) }
     # ARC-09 (TASK-20): with expertise, Claude gets the call of its store script, so it can read the date of the last
     # search run (projectgegevens) without looking for the script; utilities only: no such line.
-    $checks += @{ n='ARC-09: expertise: the store script call is in the context'; ok=($r.out.Contains("-File '$assistent' projectgegevens -Code") -and
-        $r.out.Contains("-Werkmap '$werk'")) }
+    $checks += @{ n='ARC-09: expertise: the store script call is in the context, and projectgegevens gives the last search'; ok=($r.out.Contains("-File '$assistent' <opdracht>") -and
+        $r.out.Contains("-Werkmap '$werk'") -and $r.out -match 'laatste_zoektocht. \(.projectgegevens') }
     # A ' in a path (a profile such as O'Testers) is doubled inside the single quotes (review 1 of TASK-20).
     $real = $werk; $werk = Join-Path $tmp "Werk O'Testers"
     New-Item -ItemType Directory -Force -Path (Join-Path $werk '.claude') | Out-Null
@@ -117,7 +117,7 @@ try {
     $checks += @{ n='GRD-14: the project rules give the store script call with its real path and work folder'; ok=($r.out.Contains("-File '$assistent' <opdracht> -<naam> '<waarde>' -Werkmap '$werk'")) }
     $checks += @{ n='TAK-03: the project rules give the write script call for a Klaar Taak'; ok=($r.out.Contains("-File `"$(Join-Path $pluginRoot 'scripts\schrijf.ps1')`" -Werkmap '$werk' map '<bord>\completed' verplaats")) }
     $checks += @{ n='the project rules leave no placeholder'; ok=($r.out -notmatch '\{(ARCHIEF|WERKMAP|PLUGIN)\}') }
-    $checks += @{ n="the project rules double a ' in the work folder (call line, rules head, Klaar move)"; ok=(([regex]::Matches($rq.out, [regex]::Escape("-Werkmap '" + $tmp + "\Werk O''Testers'"))).Count -ge 3) }
+    $checks += @{ n="the project rules double a ' in the work folder (rules head, Klaar move)"; ok=(([regex]::Matches($rq.out, [regex]::Escape("-Werkmap '" + $tmp + "\Werk O''Testers'"))).Count -ge 2) }
     Set-Installed @('assistent-basis@renovatie-assistent')
     $ru = Invoke-StartCheck $werk
     $checks += @{ n='ARC-09: utilities only: no store script line'; ok=($ru.out -notmatch 'assistent\.ps1') }
@@ -203,6 +203,26 @@ try {
     [IO.File]::Delete((Join-Path $werk 'P7\kopie-7.pdf'))
     $r = Invoke-StartCheck $werk
     $checks += @{ n='UPK-01: a missing copy reaches Claude as one line after the rules'; ok=($r.out -match "(?m)^1 kopie ontbreekt in de werkmap: 'P7\\kopie-7\.pdf'\.\r?$") }
+
+    # Review 1 of TASK-22: the biggest start output stays under the 10,000 characters Claude Code takes from a hook:
+    # a long OneDrive-like work folder path (made up), the project rules, 30 missing copies and 60 items with long names
+    # in _te_verwijderen. The delete question names at most 5 items and says how many more there are.
+    $real = $werk
+    $werk = Join-Path $tmp 'OneDrive - Testbedrijf Renovaties BV\Documenten\Werkmap van de renovatie-assistent proef'
+    New-Item -ItemType Directory -Force -Path (Join-Path $werk '.claude'), (Join-Path $werk '_te_verwijderen') | Out-Null
+    Set-Installed @('assistent-basis@renovatie-assistent', 'assistent-expertise@renovatie-assistent')
+    $null = & powershell -NoProfile -ExecutionPolicy Bypass -File $assistent aanmaken -Werkmap $werk
+    $long = 'Oude kopie van een offerte met een heel lange naam zoals Windows die maakt'
+    for ($d = 1; $d -le 60; $d++) { [IO.File]::WriteAllText((Join-Path $werk "_te_verwijderen\$long $d.pdf"), 'x') }
+    $values = @(for ($d = 1; $d -le 30; $d++) { "(1, '$($d.ToString('x64'))', 'klanten\Klant Proef\Project\Offertes\$long $d.pdf')" }) -join ', '
+    Invoke-Sqlite ("INSERT INTO klanten (naam) VALUES ('Klant Proef'); INSERT INTO projecten (klant_id, naam, code) VALUES (1, 'Project', 'P1-PRF');" +
+        "INSERT INTO documenten (project_id, vingerafdruk, kopie_pad) VALUES $values;")
+    $r = Invoke-StartCheck $werk
+    $werk = $real
+    $checks += @{ n="the biggest start output stays under 10000 characters ($($r.out.Length))"; ok=($r.code -eq 0 -and $r.out.Length -lt 10000 -and
+        $r.out -match 'Werkregels voor projecten' -and $r.out -match '30 kopie.n ontbreken' -and $r.out -match 'Leegmaken\? \(ja/nee\)') }
+    $checks += @{ n='UPK-02: the delete question names at most 5 items and the number of the others'; ok=($r.out -match 'staan 60 items' -and
+        $r.out -match 'en 55 andere' -and ([regex]::Matches($r.out, [regex]::Escape($long))).Count -le 10) }
 } finally {
     Get-ChildItem -LiteralPath $tmp -Recurse -Force | ForEach-Object { $_.Attributes = 'Normal' }
     [IO.Directory]::Delete($tmp, $true)

@@ -103,6 +103,32 @@ Test-That 'TAK-02 vandaag: each line names its Project and the days it waits' ((
     (@($v | Where-Object { $_.titel -eq 'Meetstaat van de aannemer' })[0].dagen -eq 20)) (Show $r)
 $r = Invoke-Werkmap 'vandaag' @('-Project', 'PV2-TES')
 Test-That 'TAK-02 vandaag -Project: only that Project' ($r.code -eq 0 -and @(Read-Json $r).Count -eq 1 -and @(Read-Json $r)[0].titel -eq 'Prijs tuinhuis kiezen') (Show $r)
+$broken = @($v | Where-Object { $_.status -eq 'onbekend' })
+Test-That 'TAK-02 vandaag lists a Taak whose status cannot be read (onbekend), so no work is lost' ($broken.Count -eq 1 -and $broken[0].titel -eq 'taak-7 - Kapot') (Show $r)
+
+# Review 1: one Bord that cannot be read (a link) skips only that Project, with one line about it; the rest is listed.
+[void](Invoke-Werkmap 'project' @('-Klant', $k, '-Naam', 'Kapot Bord', '-Code', 'KB3-TES'))
+$elders = Join-Path $base 'elders'
+[void][IO.Directory]::CreateDirectory($elders)
+New-Item -ItemType Junction -Path (Join-Path $w 'klanten\Testklant Bord\Kapot Bord\backlog') -Value $elders | Out-Null
+$r = Invoke-Werkmap 'vandaag'
+$v = Read-Json $r
+$skip = @($v | Where-Object { $_.project -eq 'KB3-TES' })
+Test-That 'TAK-02 vandaag: a Bord through a link is skipped with one line; the other Projects are still listed' ($r.code -eq 0 -and $skip.Count -eq 1 -and
+    $skip[0].probleem -match 'Bord' -and @($v | Where-Object { $_.titel -eq 'Prijs tuinhuis kiezen' }).Count -eq 1) (Show $r)
+$r = Invoke-Werkmap 'taken' @('-Project', 'KB3-TES')
+Test-That 'STA-04 taken of that one Project is refused with one Dutch line' ($r.code -eq 1 -and $r.out -match '^Niet gedaan') (Show $r)
+[IO.Directory]::Delete((Join-Path $w 'klanten\Testklant Bord\Kapot Bord\backlog'))
+
+# Review 1: Taken in natural order (taak-2 before taak-10); a quoted title as YAML reads it ('' is one ').
+New-Taak $bord 'taak-10 - Tien.md' "'Taak van de vennoot''s werf'" 'Open' (Get-Day 1)
+[IO.File]::WriteAllText((Join-Path $bord 'taak-11 - Elf.md'), "---`r`ntitle: Dak' goot`r`nstatus: `"Open`"`r`n---`r`n", $utf8)
+$t = Read-Json (Invoke-Werkmap 'taken' @('-Project', 'PH7-TES'))
+$names = @($t | ForEach-Object { [IO.Path]::GetFileName($_.bestand) })
+Test-That 'STA-04 taken in natural order: taak-2 before taak-10' ([array]::IndexOf($names, 'taak-2 - Antwoord-op-koppeling.md') -lt [array]::IndexOf($names, 'taak-10 - Tien.md') -and
+    [array]::IndexOf($names, 'taak-10 - Tien.md') -lt [array]::IndexOf($names, 'taak-11 - Elf.md')) ($names -join ', ')
+Test-That "TAK-01 a single-quoted title keeps its doubled quote as one; an unquoted ' stays" ((Get-Taak $t "Taak van de vennoot's werf") -and (Get-Taak $t "Dak' goot").status -eq 'Open') "$($t | ConvertTo-Json -Compress -Depth 4)"
+foreach ($n in @('taak-10 - Tien.md', 'taak-11 - Elf.md')) { [IO.File]::Delete((Join-Path $bord $n)) }
 # Every file and folder of the work folder with the fingerprint of each file (a folder's own time changes when
 # sqlite3 makes and removes its journal for a read, so it does not count).
 function Get-State { return @(Get-ChildItem -LiteralPath $w -Recurse -Force | Sort-Object FullName | ForEach-Object {
@@ -201,6 +227,24 @@ SELECT group_concat(id || ':' || coalesce(antwoord, '-'), ',') FROM vragen;
 $r = Invoke-Werkmap 'vraag' @('-Vingerafdruk', $fpO, '-Tekst', 'Is de Offerte de laatste versie? ja / nee / weet niet')
 $after = Invoke-Sqlite "SELECT (SELECT user_version FROM pragma_user_version) || '|' || (SELECT group_concat(id || ':' || coalesce(antwoord, '-'), ',') FROM (SELECT * FROM vragen WHERE id <= 2 ORDER BY id)) || '|' || (SELECT max(id) FROM vragen) || '|' || (SELECT count(*) FROM sqlite_schema WHERE name = 'vragen_open');"
 Test-That 'DB-11 a layout 3 database is upgraded at the next verb: every question stays, the new one gets a new number' ($old.code -eq 0 -and $old.out -eq '1:weet niet,2:-' -and $r.code -eq 0 -and $r.out -match '^Vraag 3 opgeslagen' -and $after.out -eq '4|1:weet niet,2:-|3|1') "old=$($old.out) $($old.err) r=$(Show $r) after=$($after.out)"
+
+# Review 1: the same text on the same row number of another table is another question (posten and vorderingsregels
+# count their rows apart). A made-up stored question on posten row <unclear> of the same Document, then the same text
+# on the Vorderingsregel with that number: stored as a new one.
+[void](Invoke-Sqlite "INSERT INTO vragen (soort, document_id, gegevens, gesteld_op) SELECT 'expert', id, json_object('vraag', 'Zelfde tekst?', 'tabel', 'posten', 'rij', $unclear, 'bedrag_cent', NULL), '2026-12-01' FROM documenten WHERE vingerafdruk = '$fpV';")
+$r = Invoke-Werkmap 'vraag' @('-Vingerafdruk', $fpV, '-Tabel', 'vorderingsregels', '-Rij', [string]$unclear, '-Tekst', 'Zelfde tekst?')
+Test-That 'EXP-02 the same text on the same row number of another table is a new question' ($r.code -eq 0 -and $r.out -match '^Vraag \d+ opgeslagen') (Show $r)
+$r = Invoke-Werkmap 'vraag' @('-Vingerafdruk', $fpV, '-Tabel', 'vorderingsregels', '-Rij', [string]$unclear, '-Tekst', 'Zelfde tekst?')
+Test-That 'EXP-02 ... and asked again on that table it is the same one' ($r.code -eq 0 -and $r.out -match 'bestaat al') (Show $r)
+
+# Review 1: the biggest amount first counts the size: a minwerk of -500,00 comes before 90,00 (and in the Excel file).
+[void](Invoke-Werkmap 'vraag' @('-Vingerafdruk', $fpO, '-Bedrag', '9000', '-Tekst', 'Klein bedrag: welke post?'))
+$r = Invoke-Werkmap 'vraag' @('-Vingerafdruk', $fpO, '-Bedrag', '-50000', '-Tekst', 'Minwerk keuken: welke post?')
+$list = @(Read-Json (Invoke-Werkmap 'vragen' @('-Project', 'PH7-TES')) | Where-Object { $_.soort -eq 'expert' -and $null -ne $_.bedrag_cent })
+Test-That 'EXP-12 vragen: the biggest amount by size first (-500,00 before 90,00)' ($r.code -eq 0 -and $list.Count -ge 2 -and $list[0].bedrag_cent -eq -50000) "$($list | ConvertTo-Json -Compress -Depth 4)"
+[void](Invoke-Werkmap 'excel' @('-Project', 'PH7-TES', '-Bestand', $xlsx))
+$text = (Invoke-File $lees @($xlsx, '-MaxTekens', '200000')).out
+Test-That 'EXP-12 Excel: the open questions by size too' ($text.IndexOf('Minwerk keuken') -ge 0 -and $text.IndexOf('Minwerk keuken') -lt $text.IndexOf('Klein bedrag')) (Show @{ code = 0; out = $text; err = '' })
 
 [void][IO.Directory]::Delete($base, $true)
 if ($fail -gt 0) { "$fail failed"; exit 1 }

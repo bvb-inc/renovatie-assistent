@@ -1958,7 +1958,7 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
 SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', q.id, 'tabel', q.gegevens ->> '$.tabel', 'rij', q.gegevens ->> '$.rij',
   'vraag', q.gegevens ->> '$.vraag', 'antwoord', q.antwoord, 'bedrag_cent', q.gegevens ->> '$.bedrag_cent') AS x
   FROM vragen q JOIN documenten d ON d.id = q.document_id WHERE q.soort = 'expert' AND d.project_id = $projectId
-  ORDER BY (q.gegevens ->> '$.bedrag_cent') IS NULL, (q.gegevens ->> '$.bedrag_cent') DESC, q.id);
+  ORDER BY (q.gegevens ->> '$.bedrag_cent') IS NULL, abs(q.gegevens ->> '$.bedrag_cent') DESC, q.id);
 "@).Trim() | ConvertFrom-Json | ForEach-Object { $_ })
     $lineVraag = @{}
     foreach ($q in @($expertVragen | Sort-Object { [long]$_.id })) { if ($null -ne $q.rij) { $lineVraag["$($q.tabel)|$($q.rij)"] = $q } }
@@ -2280,7 +2280,11 @@ function Get-LeegmaakVraag {
         try { [IO.File]::Delete($e.pad) } catch { }
     }
     $verb = if ($listed.Count -eq 1) { 'staat 1 item' } else { "staan $($listed.Count) items" }
-    $lines += "In _te_verwijderen\ $verb, samen $(Format-Grootte $total): $($shown -join ', '). Leegmaken? (ja/nee)"
+    # At most 5 names in the question, as for missing copies (the start output stays under the 10,000 characters a hook
+    # may give, TASK-22 review 1); the list file holds them all, and "leegmaken" deletes exactly that list.
+    $names = ($shown | Select-Object -First 5) -join ', '
+    if ($shown.Count -gt 5) { $names += " en $($shown.Count - 5) andere" }
+    $lines += "In _te_verwijderen\ $verb, samen $(Format-Grootte $total): $names. Leegmaken? (ja/nee)"
     $lines += 'Bij ja: powershell -NoProfile -ExecutionPolicy Bypass -File ' + (ConvertTo-Quoted $PSCommandPath) + ' leegmaken -Werkmap ' +
         (ConvertTo-Quoted $Werkmap) + ' -Bestand ' + (ConvertTo-Quoted $list)
     return $lines
@@ -2355,6 +2359,14 @@ function Get-ProjectMap([string]$code) {
     return @{ map = $map; bord = $map + '\backlog' }
 }
 
+# A YAML value as text: 'single quoted' (a doubled '' is one '), "double quoted", or plain as written (an unpaired
+# quote stays).
+function ConvertFrom-YamlText([string]$v) {
+    if ($v.Length -ge 2 -and $v.StartsWith("'") -and $v.EndsWith("'")) { return $v.Substring(1, $v.Length - 2).Replace("''", "'") }
+    if ($v.Length -ge 2 -and $v.StartsWith('"') -and $v.EndsWith('"')) { return $v.Substring(1, $v.Length - 2) }
+    return $v
+}
+
 # TAK-01: one Taak file, in the Backlog.md format: front matter (title, status, sinds) between two '---' lines, then
 # the sections (## Eisen, ## Notities, ## Resultaat). An Eis is a check line '- [ ]' or '- [x]'. A file without front
 # matter is still a Taak (status onbekend, its name as title), so no work is lost when the user edits it by hand.
@@ -2366,7 +2378,7 @@ function Read-Taak([IO.FileInfo]$file) {
         for ($i = 1; $i -lt $lines.Count; $i++) {
             if ($lines[$i].Trim() -eq '---') { $at = $i + 1; break }
             $m = [regex]::Match($lines[$i], '^([A-Za-z_]+):\s*(.*?)\s*$')
-            if ($m.Success) { $head[$m.Groups[1].Value.ToLowerInvariant()] = $m.Groups[2].Value.Trim([char]39, [char]34) }
+            if ($m.Success) { $head[$m.Groups[1].Value.ToLowerInvariant()] = ConvertFrom-YamlText $m.Groups[2].Value }
         }
         if ($at -eq 0) { $head = @{} }
     }
@@ -2389,12 +2401,25 @@ function Read-Taak([IO.FileInfo]$file) {
 }
 
 # STA-04, TAK-01: the open Taken of a Project: each .md file directly in its Bord (completed\ holds the Klaar ones).
+# Taken in natural order: the numbers in a name count as numbers, so taak-2 comes before taak-10.
+function Get-TaakSleutel([string]$name) { return [regex]::Replace($name.ToLowerInvariant(), '\d+', { param($m) $m.Value.PadLeft(12, '0') }) }
+
+# One Dutch line when the Bord of a Project cannot be read (a link on the way, a folder Windows refuses), else $null.
+function Get-BordProblem([string]$code) {
+    $bord = (Get-ProjectMap $code).bord
+    if (-not [IO.Directory]::Exists($bord)) { return $null }
+    $problem = Get-WorkProblem $bord
+    if (-not $problem) { try { [void](New-Object IO.DirectoryInfo $bord).GetFiles('*.md') } catch { $problem = $_.Exception.Message } }
+    if ($problem) { return "het Bord '$bord' kan ik niet lezen: $problem." }
+    return $null
+}
+
 function Get-Taken([string]$code) {
     $bord = (Get-ProjectMap $code).bord
     if (-not [IO.Directory]::Exists($bord)) { return @() }
-    $problem = Get-WorkProblem $bord
-    if ($problem) { Stop-Assistent "Niet gedaan: het Bord '$bord' kan ik niet lezen: $problem." }
-    return @((New-Object IO.DirectoryInfo $bord).GetFiles('*.md') | Sort-Object Name | ForEach-Object { Read-Taak $_ })
+    $problem = Get-BordProblem $code
+    if ($problem) { Stop-Assistent "Niet gedaan: $problem" }
+    return @((New-Object IO.DirectoryInfo $bord).GetFiles('*.md') | Sort-Object { Get-TaakSleutel $_.Name } | ForEach-Object { Read-Taak $_ })
 }
 
 # One Origineel: @{ bron; pad; zip; entry }, or a refusal. Never a link, never inside the work folder.
@@ -3022,10 +3047,14 @@ FROM projecten p JOIN klanten k ON k.id = p.klant_id WHERE p.id = $projectId;
     }
     'vandaag' {
         # TAK-02: computed from the Taak files when the user asks, never stored: every Taak that waits on the user,
-        # plus every wait on someone else of more than 14 days; never Open, Geparkeerd or Klaar.
+        # plus every wait on someone else of more than 14 days; never Open, Geparkeerd or Klaar. A Taak whose status
+        # cannot be read (onbekend: a file the user broke by hand) is listed too, so no work is lost. A Bord that cannot
+        # be read (a link, a refused folder) gives one line for its Project (probleem); the other Projects still come.
         $codes = if ($Project) { [void](Get-ProjectId $Project); @($Project) }
             else { @((Invoke-Change 'SELECT code FROM projecten ORDER BY id;') -split "`r?`n" | Where-Object { $_ }) }
         $list = @(foreach ($c in $codes) {
+            $problem = Get-BordProblem $c
+            if ($problem) { [pscustomobject][ordered]@{ project = $c; probleem = $problem }; continue }
             foreach ($t in @(Get-Taken $c)) {
                 $s = [string]$t.status
                 $waitsOnUser = $s -eq 'Wacht op de gebruiker'
@@ -3315,7 +3344,8 @@ COMMIT;
     }
     'vragen' {
         # DB-05, DB-09: the open questions for the user, as a JSON list; the chat asks them in one block, the biggest
-        # amount first (EXP-12): questions with an amount come first, by amount; the others after them, in order.
+        # amount first (EXP-12): questions with an amount come first, by its size (a minwerk of -500 before 90); the others
+        # after them, in order.
         $filter = ''
         if ($Project) { $filter = "AND d.project_id = $(Get-ProjectId $Project)" }
         $json = (Invoke-Change @"
@@ -3344,7 +3374,7 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
       ELSE 'het nieuwe Document' END || ' zegt ' || coalesce(q.gegevens ->> '$.nieuwe_waarde', 'niets') ||
       '. Welke waarde geldt?' END) AS x
   FROM vragen q JOIN documenten d ON d.id = q.document_id WHERE q.antwoord IS NULL $filter
-  ORDER BY (q.gegevens ->> '$.bedrag_cent') IS NULL, (q.gegevens ->> '$.bedrag_cent') DESC, q.id);
+  ORDER BY (q.gegevens ->> '$.bedrag_cent') IS NULL, abs(q.gegevens ->> '$.bedrag_cent') DESC, q.id);
 "@).Trim()
         [Console]::Out.WriteLine($json)
     }
@@ -3365,7 +3395,7 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
             $rowSql = [string]$row; $tableSql = "'$Tabel'"
         }
         $amount = if ($Bedrag) { [string](ConvertTo-Whole $Bedrag 'Bedrag (in hele cent)') } else { 'NULL' }
-        $same = "soort = 'expert' AND document_id = $doc AND gegevens ->> '$.vraag' = $(ConvertTo-SqlText $Tekst.Trim()) AND (gegevens ->> '$.rij') IS $rowSql"
+        $same = "soort = 'expert' AND document_id = $doc AND gegevens ->> '$.vraag' = $(ConvertTo-SqlText $Tekst.Trim()) AND (gegevens ->> '$.tabel') IS $tableSql AND (gegevens ->> '$.rij') IS $rowSql"
         $out = (Invoke-Change @"
 BEGIN IMMEDIATE;
 SELECT 'bekend:' || coalesce((SELECT id || '|' || coalesce(antwoord, '') FROM vragen WHERE $same ORDER BY antwoord IS NULL DESC, id LIMIT 1), '');

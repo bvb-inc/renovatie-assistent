@@ -55,8 +55,10 @@ function Get-StartCheck {
     # {PLUGIN} this basis plugin (its write script). A missing file only leaves them out.
     $projectRules = [IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $script)), 'regels.md')
     if ([IO.File]::Exists($projectRules)) {
+        # The rules give the call form with the real paths themselves (and projectgegevens in rule 9), so the call line
+        # above is left out: the whole start output must stay under 10,000 characters (TASK-22 review 1).
         $text = [IO.File]::ReadAllText($projectRules, [Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
-        $call += "`n" + $text.Replace('{ARCHIEF}', $quotedScript).Replace('{WERKMAP}', $quotedWerkmap).Replace('{PLUGIN}', (Split-Path -Parent $PSScriptRoot)).Trim() + "`n"
+        $call = "`n" + $text.Replace('{ARCHIEF}', $quotedScript).Replace('{WERKMAP}', $quotedWerkmap).Replace('{PLUGIN}', (Split-Path -Parent $PSScriptRoot)).Trim() + "`n"
     }
     $psi = New-Object Diagnostics.ProcessStartInfo 'powershell', "-NoProfile -ExecutionPolicy Bypass -File `"$script`" start -Werkmap `"$full`""
     $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false

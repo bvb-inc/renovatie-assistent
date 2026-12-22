@@ -3,8 +3,7 @@
 # question and a storing call asks. Each call is taken from the text as written, its <placeholders> filled with fixed
 # text, and fed to the real guard.ps1 with a made-up install of the expertise plugin (as in test-guard.ps1).
 # Windows PowerShell 5.1 compatible; ASCII only.
-param([string]$Hook = (Join-Path $PSScriptRoot '..\plugins\assistent-basis\hooks\guard.ps1'),
-      [string]$Proposed = (Join-Path $PSScriptRoot '..\..\handoff\task-22\proposed\package\plugins\assistent-basis\hooks\guard.ps1'))
+param([string]$Hook = (Join-Path $PSScriptRoot '..\plugins\assistent-basis\hooks\guard.ps1'))
 $expertise = (Resolve-Path (Join-Path $PSScriptRoot '..\plugins\assistent-expertise')).Path
 $fail = 0
 function Test-That([string]$name, [bool]$ok, [string]$detail = '') {
@@ -13,10 +12,9 @@ function Test-That([string]$name, [bool]$ok, [string]$detail = '') {
 $werk = Join-Path ([IO.Path]::GetTempPath()) ('teksten-test-' + [guid]::NewGuid().ToString('N'))
 $config = Join-Path ([IO.Path]::GetTempPath()) ('teksten-config-' + [guid]::NewGuid().ToString('N'))
 $keepConfig = $env:CLAUDE_CONFIG_DIR; $keepProject = $env:CLAUDE_PROJECT_DIR
-# GRD-14: the reading verbs of the store script; taken and vandaag (TASK-22) wait for the guard change in handoff.
+# GRD-14: the reading verbs of the store script; taken and vandaag read the Bord (TASK-22).
 $reading = @('zoek', 'zoeklijst', 'waarden', 'totalen', 'controle', 'fouten', 'vragen', 'reken', 'tel', 'nooitaangerekend',
-    'lezing', 'projectgegevens', 'projectcode', 'gelijkend', 'documenten')
-$pending = @('taken', 'vandaag')
+    'lezing', 'projectgegevens', 'projectcode', 'gelijkend', 'documenten', 'taken', 'vandaag')
 try {
     New-Item -ItemType Directory -Path (Join-Path $werk '.claude') -Force | Out-Null
     $install = Join-Path $config 'plugins\cache\renovatie-assistent\assistent-expertise\0.1.0'
@@ -52,12 +50,7 @@ try {
             $form = $call -cmatch "^[a-z]+( -[A-Z][A-Za-z]+ ('[^']*'|\d+))*$"
             $filled = [regex]::Replace($call, "'<[^']*>'", "'1'")
             $command = "powershell -NoProfile -ExecutionPolicy Bypass -File '$script' $filled -Werkmap '$werk'"
-            if ($pending -contains $verb) {
-                Test-That "$name, $verb ($call): in the form, asks until the guard change is applied" ($form -and (Get-Decision $Hook $command) -eq 'ask')
-                if ([IO.File]::Exists($Proposed)) {
-                    Test-That "$name, $verb ($call): passes with the proposed guard (handoff)" ((Get-Decision $Proposed $command) -eq 'none')
-                }
-            } elseif ($reading -contains $verb) {
+            if ($reading -contains $verb) {
                 $got = Get-Decision $Hook $command
                 Test-That "$name, reading call $call passes without a question" ($form -and $got -eq 'none') "form=$form got=$got command=$command"
             } else {
