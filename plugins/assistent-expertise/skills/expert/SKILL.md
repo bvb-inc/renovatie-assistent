@@ -57,7 +57,7 @@ De coördinatiefee verschilt per project. Staan het percentage en wat meetelt ni
 ## Vragen
 
 - Vraag alleen wat je niet zelf kunt vinden en wat een bedrag verandert.
-- Bewaar elke vraag met `vraag`, met het bedrag dat ervan afhangt. Bundel je vragen in één blok aan het einde, het grootste bedrag eerst (`vragen` geeft ze zo). Een onduidelijke koppeling: de 3 waarschijnlijkste posten, "nieuwe post", "weet niet".
+- Bewaar elke vraag met `vraag`, met het bedrag dat ervan afhangt. Bundel je vragen in één blok aan het einde, het grootste bedrag eerst (`vragen` geeft ze zo). Dat blok komt pas ná het rapport (zie Het rapport): eerst het bericht met de fouten, dan de vraagtool. Een onduidelijke koppeling: de 3 waarschijnlijkste posten, "nieuwe post", "weet niet".
 - Een antwoord bewaar je met `beantwoord`; een gekozen post ook met `koppel -Door 'gebruiker'`. "Weet niet": de regel blijft "zonder post" en de taak gaat naar Wacht op de gebruiker.
 - Geen antwoord: werk af. De regel komt als "open vraag" in het Excel, niet als fout.
 - Vraag hetzelfde nooit twee keer. Het script weigert een vraag die al beantwoord is.
