@@ -73,9 +73,9 @@ Document, pagina, wat er staat, wat juist is, het bedrag en één zin waarom. Ee
 - Een document wijzigen, of een vordering op "betaald" zetten.
 - Over geld beslissen. De gebruiker beslist, jij stelt voor.
 
-## Klaar
+## Het rapport
 
-De reviewer is akkoord, de database is bij en het Excel is nieuw. Meld dan in één bericht: hoeveel fouten, samen hoeveel euro, de grootste, en je vragen.
+Als de reviewer akkoord is, de database bij is en het Excel nieuw is: meld in één bericht hoeveel fouten, samen hoeveel euro, de grootste, en dan je vragen. Ook als er vragen open blijven, komt dat bericht: eerst de fouten, dan het vraagblok. De taak is pas Klaar als er geen vraag meer open staat.
 
 ## Mail
 

@@ -6,7 +6,7 @@ Het archiefscript roep je altijd zo aan, met de PowerShell-tool: `powershell -No
 1. Zoek de klant en het project in het bericht van de gebruiker: `zoek -Soort 'klant' -Naam '<naam>'` of `zoek -Soort 'project' -Naam '<naam of projectcode>'`. Meer namen of bestanden samen: `zoeklijst -Soort 'project' -Lijst '<een naam per regel>'`. Alleen "gevonden" neem je zonder vraag. Elke "twijfel" is een vraag, ook een tikfout: toon alle twijfels samen in één vraagblok, met hun kandidaten. Je kiest nooit zelf. Zijn keuze bewaar je met `alias`.
 2. Een nieuwe klant of een nieuw project maak je pas na een ja, met alleen de naam.
 3. Noemt de gebruiker alleen een project: `taken -Project '<code>'`. Toon de open taken als keuzes, plus "iets anders".
-4. Het bord van een project is de map `backlog\` in de projectmap (`projectgegevens -Code '<code>'` geeft `bord`). Lees bij de start van werk aan een project de open taken (`taken`). Schrijf elke nieuwe taak, elke wachttijd en elk resultaat meteen in het taakbestand, met je eigen schrijftool, zonder te vragen. Een taak is één bestand `taak-<n> - <titel>.md`, in deze vorm:
+4. Het bord van een project is de map `backlog\` in de projectmap (`projectgegevens -Code '<code>'` geeft `bord`). Lees bij de start van werk aan een project de open taken (`taken`). Schrijf elke nieuwe taak, elke wachttijd en elk resultaat meteen in het taakbestand, zonder te vragen: een nieuw taakbestand met je schrijftool (Write), een bestaand altijd met je bewerktool (Edit), nooit opnieuw met Write. Een taak is één bestand `taak-<n> - <titel>.md`, in deze vorm:
 
    ```
    ---

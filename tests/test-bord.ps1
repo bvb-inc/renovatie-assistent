@@ -103,9 +103,13 @@ Test-That 'TAK-02 vandaag: each line names its Project and the days it waits' ((
     (@($v | Where-Object { $_.titel -eq 'Meetstaat van de aannemer' })[0].dagen -eq 20)) (Show $r)
 $r = Invoke-Werkmap 'vandaag' @('-Project', 'PV2-TES')
 Test-That 'TAK-02 vandaag -Project: only that Project' ($r.code -eq 0 -and @(Read-Json $r).Count -eq 1 -and @(Read-Json $r)[0].titel -eq 'Prijs tuinhuis kiezen') (Show $r)
-$before = @(Get-ChildItem -LiteralPath $w -Recurse -Force | ForEach-Object { $_.FullName + '|' + $_.LastWriteTimeUtc.Ticks }) -join "`n"
+# Every file and folder of the work folder with the fingerprint of each file (a folder's own time changes when
+# sqlite3 makes and removes its journal for a read, so it does not count).
+function Get-State { return @(Get-ChildItem -LiteralPath $w -Recurse -Force | Sort-Object FullName | ForEach-Object {
+    $_.FullName + '|' + $(if ($_.PSIsContainer) { 'map' } else { (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }) }) -join "`n" }
+$before = Get-State
 [void](Invoke-Werkmap 'vandaag')
-$after = @(Get-ChildItem -LiteralPath $w -Recurse -Force | ForEach-Object { $_.FullName + '|' + $_.LastWriteTimeUtc.Ticks }) -join "`n"
+$after = Get-State
 Test-That 'TAK-02 vandaag is never stored: the work folder is the same after it' ($before -eq $after)
 $r = Invoke-Werkmap 'start'
 Test-That 'TAK-02 the start check does not compute vandaag' ($r.out -notmatch 'Wacht op|Antwoord op een koppeling') (Show $r)
