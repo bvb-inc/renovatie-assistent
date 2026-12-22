@@ -47,8 +47,17 @@ function Get-StartCheck {
     # A ' in a path (a profile such as O'Testers) is doubled, as PowerShell reads it inside single quotes; so are the
     # curly single quotes, which PowerShell reads as ' too (U+2018, U+2019, U+201A, U+201B).
     $quotes = "['" + [char]0x2018 + [char]0x2019 + [char]0x201A + [char]0x201B + ']'
-    $call = "`nHet archiefscript van de expertise: powershell -NoProfile -ExecutionPolicy Bypass -File '$([regex]::Replace($script, $quotes, '$0$0'))' projectgegevens -Code '<projectcode>' -Werkmap '$([regex]::Replace($full, $quotes, '$0$0'))'" +
+    $quotedScript = [regex]::Replace($script, $quotes, '$0$0'); $quotedWerkmap = [regex]::Replace($full, $quotes, '$0$0')
+    $call = "`nHet archiefscript van de expertise: powershell -NoProfile -ExecutionPolicy Bypass -File '$quotedScript' projectgegevens -Code '<projectcode>' -Werkmap '$quotedWerkmap'" +
         " geeft van een project onder meer de datum van de laatste zoekronde (laatste_zoektocht).`n"
+    # STA-01, TAK-04 (TASK-22): the project rules of the expertise plugin (its regels.md) follow, with the real paths in
+    # every call: {ARCHIEF} the store script, {WERKMAP} the work folder (both inside single quotes, so a ' is doubled),
+    # {PLUGIN} this basis plugin (its write script). A missing file only leaves them out.
+    $projectRules = [IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $script)), 'regels.md')
+    if ([IO.File]::Exists($projectRules)) {
+        $text = [IO.File]::ReadAllText($projectRules, [Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+        $call += "`n" + $text.Replace('{ARCHIEF}', $quotedScript).Replace('{WERKMAP}', $quotedWerkmap).Replace('{PLUGIN}', (Split-Path -Parent $PSScriptRoot)).Trim() + "`n"
+    }
     $psi = New-Object Diagnostics.ProcessStartInfo 'powershell', "-NoProfile -ExecutionPolicy Bypass -File `"$script`" start -Werkmap `"$full`""
     $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
     $psi.StandardOutputEncoding = New-Object Text.UTF8Encoding $false

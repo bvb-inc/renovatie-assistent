@@ -406,7 +406,7 @@ SELECT (SELECT group_concat(name || '=' || strict, ',') FROM (SELECT name, stric
   coalesce((SELECT group_concat(akkoord_id, ',') FROM posten), 'leeg') || '|' || (SELECT seq FROM sqlite_sequence WHERE name = 'vragen');
 "@).out
 $strict = 'categorieen=1,correcties=1,documenten=1,facturen=1,firmas=1,fouten=1,instellingen=1,klanten=1,namen=1,posten=1,projecten=1,rollen=1,totalen=1,verschillend=1,vorderingen=1,vorderingsregels=1,vragen=1'
-Test-That 'DB-11 after the upgrade: STRICT tables, both triggers, the indexes, text numbers, lines meegeteld, links whole, no Akkoord yet, question numbers kept' ($check -ceq "$strict|vordering_met_factuur,vordering_met_fase|posten_document,vorderingsregels_post,vorderingsregels_vordering,vragen_open|text,text,text|1,1,1|0|3|leeg|7") $check
+Test-That 'DB-11 after the upgrade: STRICT tables, both triggers, the indexes, text numbers, lines meegeteld, links whole, no Akkoord yet, question numbers kept' ($check -ceq "$strict|vordering_met_factuur,vordering_met_fase|posten_document,vorderingsregels_post,vorderingsregels_vordering,vragen_open|text,text,text|1,1,1|0|4|leeg|7") $check
 $r = Invoke-Werkmap 'akkoord' @('-Rij', '1', '-Vingerafdruk', ('a1' * 32))
 Test-That 'DB-11 after the upgrade the new verbs work on it (an Akkoord on a line that is no meerwerk is refused as such)' ($r.code -eq 1 -and $r.out -match 'geen meerwerk of minwerk') "code=$($r.code) out=$($r.out)"
 $err = (Invoke-RawOut "PRAGMA foreign_keys = ON; DELETE FROM vorderingen WHERE id = 1;").err + (Invoke-RawOut "PRAGMA foreign_keys = ON; DELETE FROM vorderingen WHERE id = 2;").err
@@ -444,7 +444,7 @@ Start-Sleep -Seconds 5
 $holder.StandardInput.WriteLine('COMMIT;'); $holder.StandardInput.Close(); $holder.WaitForExit()
 $jobs | ForEach-Object { $_.WaitForExit() }
 $outs = @(1..2 | ForEach-Object { [IO.File]::ReadAllText((Join-Path $base "samen-$_.out")) }) -join ' / '
-Test-That 'DB-11 two verbs at once on an older database: both work, it is upgraded once, every row stays' (($jobs | Where-Object { $_.ExitCode -ne 0 }).Count -eq 0 -and (Get-AllRows) -ceq $before -and (Invoke-RawOut 'SELECT user_version FROM pragma_user_version;').out -eq '3') $outs
+Test-That 'DB-11 two verbs at once on an older database: both work, it is upgraded once, every row stays' (($jobs | Where-Object { $_.ExitCode -ne 0 }).Count -eq 0 -and (Get-AllRows) -ceq $before -and (Invoke-RawOut 'SELECT user_version FROM pragma_user_version;').out -eq '4') $outs
 # An older database whose rows the new layout refuses (Vordering number 0, -3, 1234567): the upgrade stops before it
 # starts, names those Vorderingen in one Dutch line, and changes nothing.
 $err = New-OldDatabase ("INSERT INTO documenten (id, project_id, vingerafdruk) VALUES (9, 1, 'e5e5'), (10, 1, 'f6f6'), (11, 1, 'a7a7'); " +

@@ -1,6 +1,6 @@
 {
   "name": "assistent-expertise",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "description": "Documenten per project, nakijken en de database van de renovatie-assistent (vraagt assistent-basis).",
   "author": { "name": "renovatie-assistent" },
   "license": "MIT"

@@ -60,6 +60,7 @@ param(
     [string]$NieuwNummer,
     [string]$Lijst,
     [string]$Map,
+    [string]$Tekst,
     [switch]$Geen
 )
 $ErrorActionPreference = 'Stop'
@@ -81,7 +82,8 @@ $usage = "Gebruik: assistent.ps1 <opdracht> -Werkmap '<werkmap>' ...; opdrachten
     "fase -Project <code> -Nummer <vordering: 7 of 7.1> -Fase verstuurd|goedgekeurd|gefactureerd; " +
     "correctie -Tabel posten|vorderingsregels -Rij -Veld -Waarde -Reden [-Fout]; koppel -Tabel -Rij -Post -Door Claude|gebruiker; " +
     "vervangen -Vingerafdruk <oud> -Nieuw <nieuw>; fout -Vingerafdruk [-Pagina] -WatErStaat [-Juist] [-Bedrag] -Waarom; " +
-    "afhandeling -Fout -Afhandeling; fouten -Project; vragen [-Project]; beantwoord -Vraag -Antwoord [-Rij | -Keuze eigen|document]; " +
+    "afhandeling -Fout -Afhandeling; fouten -Project; vragen [-Project]; vraag -Vingerafdruk [-Tabel -Rij] [-Bedrag] -Tekst <de vraag>; " +
+    "beantwoord -Vraag -Antwoord [-Rij | -Keuze eigen|document]; taken -Project <code> (het Bord); vandaag [-Project]; " +
     "gelijkend -Project; verschillend -Tabel -Rij -Post -Door; controle [-Project]; " +
     "reken -Bedrag <cent[;cent...]> [-Aandeel <honderdsten %> | -Aantal <hoeveelheid, punt, max 3 decimalen> | -Project <code: zijn coordinatiefee>]; totalen -Project; " +
     "nooitaangerekend -Vingerafdruk <getekende offerte> -Datum <handtekening jjjj-mm-dd>; " +
@@ -1393,10 +1395,11 @@ CREATE TRIGGER IF NOT EXISTS vordering_met_factuur BEFORE DELETE ON vorderingen
 # The table vragen: in the schema, and once more in the upgrade of an older database (a new soort needs a new table).
 $vragenSql = @'
 -- Questions for the user that a script raised (DB-05, DB-09): a decision without its line, or a replacing Document
--- with another value. gegevens: JSON with both sides. Open while antwoord is empty.
+-- with another value. gegevens: JSON with both sides. Open while antwoord is empty. Soort expert (EXP-02, EXP-12):
+-- a question of the Expert itself; gegevens: the question, the line it is about (tabel, rij) and its amount.
 CREATE TABLE IF NOT EXISTS vragen (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  soort TEXT NOT NULL CHECK (soort IN ('correctie', 'koppeling', 'andere waarde', 'verschillend', 'akkoord')),
+  soort TEXT NOT NULL CHECK (soort IN ('correctie', 'koppeling', 'andere waarde', 'verschillend', 'akkoord', 'expert')),
   document_id INTEGER NOT NULL REFERENCES documenten (id),
   correctie_id INTEGER REFERENCES correcties (id),
   gegevens TEXT NOT NULL,
@@ -1578,22 +1581,23 @@ CREATE INDEX IF NOT EXISTS verschillend_a ON verschillend (a_tabel, a_id);
 CREATE INDEX IF NOT EXISTS verschillend_post ON verschillend (post_id);
 '@
 
-# DB-11: the layout of this script is version 3 (PRAGMA user_version). A database in an older layout is upgraded at the
+# DB-11: the layout of this script is version 4 (PRAGMA user_version). A database in an older layout is upgraded at the
 # first verb, in one transaction, or nothing changes. Version 1: vorderingsregels gets meegeteld (1 for every line) and
 # waarom_niet; vorderingen is copied into the new table with its number as text, then its triggers come back.
 # Version 2: posten gets akkoord_id (the Akkoord Document of a meerwerk or minwerk Post); vragen is copied into a new
 # table that also takes the soort akkoord. The foreign keys are off during a copy (so dropping the old table removes
 # no line), and checked before COMMIT. Version 3 (LZR-01): posten and vorderingsregels get the quantity as printed
 # (hoeveelheid), the unit price (eenheidsprijs_cent) and the Postgroep; totalen gets the Postgroep of a group total;
-# all empty on what was read before.
-$layoutVersion = 3
+# all empty on what was read before. Version 4 (EXP-02, EXP-12): vragen is copied into a new table that also takes
+# the soort expert (a question of the Expert itself), as for version 2.
+$layoutVersion = 4
 function Update-Database {
     $info = (Invoke-Change ("SELECT (SELECT user_version FROM pragma_user_version) || '|' || (SELECT count(*) FROM pragma_table_info('vorderingsregels') WHERE name = 'meegeteld') || '|' || " +
         "coalesce((SELECT type FROM pragma_table_info('vorderingen') WHERE name = 'nummer'), '') || '|' || (SELECT count(*) FROM pragma_table_info('posten') WHERE name = 'akkoord_id') || '|' || " +
-        "(SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'vragen' AND sql LIKE '%''akkoord''%') || '|' || " +
+        "(SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'vragen' AND sql LIKE '%''expert''%') || '|' || " +
         "(SELECT count(*) FROM pragma_table_info('posten') WHERE name = 'hoeveelheid') || '|' || (SELECT count(*) FROM pragma_table_info('vorderingsregels') WHERE name = 'hoeveelheid') || '|' || " +
         "(SELECT count(*) FROM pragma_table_info('totalen') WHERE name = 'postgroep');")).Trim()
-    $version, $hasFlag, $numberType, $hasAkkoord, $asksAkkoord, $postQuantity, $regelQuantity, $totalGroup = $info.Split('|')
+    $version, $hasFlag, $numberType, $hasAkkoord, $asksExpert, $postQuantity, $regelQuantity, $totalGroup = $info.Split('|')
     if ([long]$version -ge $layoutVersion -or -not $numberType) { return }
     if ($numberType -ne 'TEXT') {
         # A number the new layout refuses would stop the copy: name those Vorderingen first, and change nothing.
@@ -1628,7 +1632,7 @@ ALTER TABLE vorderingen_nieuw RENAME TO vorderingen;
         if ($t[1] -eq '0') { [void]$sql.AppendLine("ALTER TABLE $($t[0]) ADD COLUMN hoeveelheid TEXT; ALTER TABLE $($t[0]) ADD COLUMN eenheidsprijs_cent INTEGER; ALTER TABLE $($t[0]) ADD COLUMN postgroep TEXT;") }
     }
     if ($totalGroup -eq '0') { [void]$sql.AppendLine('ALTER TABLE totalen ADD COLUMN postgroep TEXT;') }
-    if ($asksAkkoord -eq '0') {
+    if ($asksExpert -eq '0') {
         [void]$sql.AppendLine(($vragenSql -replace 'CREATE TABLE IF NOT EXISTS vragen \(', 'CREATE TABLE vragen_nieuw (' -replace '(?m)^CREATE INDEX.*$', ''))
         [void]$sql.AppendLine(@'
 INSERT INTO vragen_nieuw (id, soort, document_id, correctie_id, gegevens, gesteld_op, antwoord, beantwoord_op)
@@ -1949,6 +1953,15 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
     $failures = @(Get-CheckFailures $projectId) + @(Get-ProjectMismatches "AND $projectId IN (v.project_id, d.project_id)")
     $script:rapportFailures = $failures.Count
     $foutList = @((Get-FoutenJson $projectId) | ConvertFrom-Json | ForEach-Object { $_ })
+    # EXP-02, EXP-12: the questions of the Expert on this Project (open or answered), and per line the newest one.
+    $expertVragen = @((Invoke-Change @"
+SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', q.id, 'tabel', q.gegevens ->> '$.tabel', 'rij', q.gegevens ->> '$.rij',
+  'vraag', q.gegevens ->> '$.vraag', 'antwoord', q.antwoord, 'bedrag_cent', q.gegevens ->> '$.bedrag_cent') AS x
+  FROM vragen q JOIN documenten d ON d.id = q.document_id WHERE q.soort = 'expert' AND d.project_id = $projectId
+  ORDER BY (q.gegevens ->> '$.bedrag_cent') IS NULL, (q.gegevens ->> '$.bedrag_cent') DESC, q.id);
+"@).Trim() | ConvertFrom-Json | ForEach-Object { $_ })
+    $lineVraag = @{}
+    foreach ($q in @($expertVragen | Sort-Object { [long]$_.id })) { if ($null -ne $q.rij) { $lineVraag["$($q.tabel)|$($q.rij)"] = $q } }
     $docs = @($w.documenten | Where-Object { $_ })
     $current = @($docs | Where-Object { $_.staat -ne 'vervangen' })
     $docTotals = @{}; foreach ($d in $t.documenten) { $docTotals[[long]$d.id] = $d }
@@ -1991,6 +2004,21 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
                 (New-XlText $r.nummer 'grijs'), (New-XlText $r.tekst 'grijs'), (New-XlText "Vordering $($d.vordering.nummer)" 'grijs'),
                 (New-XlCent $r.bedrag_cent 'grijsbedrag'), (New-XlShare $r.btw_bp 'grijsprocent'), $null, $null, $null, (New-XlShare $r.aandeel_bp 'grijsprocent'), $null, $null,
                 (New-XlText 'NIET MEEGETELD' 'grijs'), (New-XlText $r.waarom_niet 'grijs'), (New-XlText (Get-XlSource $r.correcties) 'grijs'))
+        }
+    }
+
+    # EXP-02, EXP-12: a Vorderingsregel that counts but has no Post yet: "zonder post", with its open question ("open
+    # vraag") or the user's answer ("weet niet"). It is no Fout and charges no Post.
+    $zonder = 0
+    foreach ($d in @($current | Where-Object { $_.vordering })) {
+        foreach ($r in @($d.vordering.regels | Where-Object { $_ -and $_.meegeteld -and $null -eq $_.post_id })) {
+            $zonder++
+            $q = $lineVraag["vorderingsregels|$($r.id)"]
+            $why = if (-not $q) { 'geen Post gevonden' } elseif ($null -eq $q.antwoord) { "open vraag: $($q.vraag)" } else { "antwoord van de gebruiker: $($q.antwoord)" }
+            Add-Rij $posten @((New-XlDocument $d.vingerafdruk $d.kopie), (New-XlText $(if ($null -ne $r.pagina) { [string]$r.pagina })),
+                (New-XlText $r.nummer), (New-XlText $r.tekst), (New-XlText "Vordering $($d.vordering.nummer)"),
+                (New-XlCent $r.bedrag_cent), (New-XlShare $r.btw_bp), $null, $null, (New-XlText 'zonder post'), (New-XlShare $r.aandeel_bp), $null, $null,
+                (New-XlText 'ja'), (New-XlText $why), (New-XlText (Get-XlSource $r.correcties)))
         }
     }
 
@@ -2072,6 +2100,12 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
     } else { Add-Rij $overzicht @((New-XlText 'Controle: geen problemen gevonden.')) }
     foreach ($line in $script:roundingNotes) { Add-Rij $overzicht @((New-XlText $line)) }
     Add-Rij $overzicht @((New-XlText "$left regels niet meegeteld, zie Posten"))
+    if ($zonder -gt 0) { Add-Rij $overzicht @((New-XlText "$zonder regel(s) zonder post, zie Posten")) }
+    $openVragen = @($expertVragen | Where-Object { $null -eq $_.antwoord })
+    if ($openVragen.Count -gt 0) {
+        Add-Rij $overzicht @((New-XlText "$($openVragen.Count) open vragen (geen Fout; het grootste bedrag eerst):" 'kop'))
+        foreach ($q in $openVragen) { Add-Rij $overzicht @((New-XlText "Open vraag: $($q.vraag)"), $(if ($null -ne $q.bedrag_cent) { New-XlCent ([long]$q.bedrag_cent) })) }
+    }
     Add-Rij $overzicht @()
     Add-Rij $overzicht @('', 'Excl. btw', 'Btw', 'Incl. btw', 'Document' | ForEach-Object { New-XlText $_ 'kop' })
     Add-Rij $overzicht @((New-XlText 'Offertes' 'kop'))
@@ -2310,6 +2344,57 @@ function New-Klantenmap([string[]]$names) {
     if (-not $problem) { try { [void][IO.Directory]::CreateDirectory($folder) } catch { $problem = $_.Exception.Message } }
     if ($problem) { return " De map '$folder' kon ik niet maken: $problem." }
     return ''
+}
+
+# TAK-01: the project folder of a Project (klanten\<Klant>\<Project>, as New-Klantenmap makes it) and its Bord, the
+# folder backlog\ in it.
+function Get-ProjectMap([string]$code) {
+    $projectId = Get-ProjectId $code
+    $n = (Invoke-Change "SELECT json_object('klant', k.naam, 'project', p.naam) FROM projecten p JOIN klanten k ON k.id = p.klant_id WHERE p.id = $projectId;").Trim() | ConvertFrom-Json
+    $map = $Werkmap + '\klanten\' + (ConvertTo-Bestandsnaam $n.klant) + '\' + (ConvertTo-Bestandsnaam $n.project)
+    return @{ map = $map; bord = $map + '\backlog' }
+}
+
+# TAK-01: one Taak file, in the Backlog.md format: front matter (title, status, sinds) between two '---' lines, then
+# the sections (## Eisen, ## Notities, ## Resultaat). An Eis is a check line '- [ ]' or '- [x]'. A file without front
+# matter is still a Taak (status onbekend, its name as title), so no work is lost when the user edits it by hand.
+function Read-Taak([IO.FileInfo]$file) {
+    $lines = [IO.File]::ReadAllText($file.FullName, [Text.Encoding]::UTF8).TrimStart([char]0xFEFF) -split "`r?`n"
+    $head = @{}
+    $at = 0
+    if ($lines.Count -gt 1 -and $lines[0].Trim() -eq '---') {
+        for ($i = 1; $i -lt $lines.Count; $i++) {
+            if ($lines[$i].Trim() -eq '---') { $at = $i + 1; break }
+            $m = [regex]::Match($lines[$i], '^([A-Za-z_]+):\s*(.*?)\s*$')
+            if ($m.Success) { $head[$m.Groups[1].Value.ToLowerInvariant()] = $m.Groups[2].Value.Trim([char]39, [char]34) }
+        }
+        if ($at -eq 0) { $head = @{} }
+    }
+    $sections = @(); $eisen = @(); $current = ''
+    for ($i = $at; $i -lt $lines.Count; $i++) {
+        $s = [regex]::Match($lines[$i], '^##\s+(.+?)\s*$')
+        if ($s.Success) { $current = $s.Groups[1].Value; $sections += $current; continue }
+        $e = [regex]::Match($lines[$i], '^\s*[-*]\s+\[([ xX])\]\s*(.*?)\s*$')
+        if ($current -eq 'Eisen' -and $e.Success) { $eisen += [pscustomobject][ordered]@{ tekst = $e.Groups[2].Value; gehaald = ($e.Groups[1].Value -ne ' ') } }
+    }
+    $status = if ($head.status) { $head.status } else { 'onbekend' }
+    $sinds = $null; $dagen = $null
+    $d = [datetime]::MinValue
+    if ($head.sinds -and [datetime]::TryParseExact($head.sinds, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$d)) {
+        $sinds = $head.sinds; $dagen = [int]((Get-Date).Date - $d).TotalDays
+    }
+    return [pscustomobject][ordered]@{ titel = $(if ($head.title) { $head.title } else { [IO.Path]::GetFileNameWithoutExtension($file.Name) })
+        status = $status; sinds = $sinds; dagen = $dagen; bestand = $file.FullName; secties = $sections; eisen = $eisen
+        eisen_gehaald = ($eisen.Count -gt 0 -and @($eisen | Where-Object { -not $_.gehaald }).Count -eq 0) }
+}
+
+# STA-04, TAK-01: the open Taken of a Project: each .md file directly in its Bord (completed\ holds the Klaar ones).
+function Get-Taken([string]$code) {
+    $bord = (Get-ProjectMap $code).bord
+    if (-not [IO.Directory]::Exists($bord)) { return @() }
+    $problem = Get-WorkProblem $bord
+    if ($problem) { Stop-Assistent "Niet gedaan: het Bord '$bord' kan ik niet lezen: $problem." }
+    return @((New-Object IO.DirectoryInfo $bord).GetFiles('*.md') | Sort-Object Name | ForEach-Object { Read-Taak $_ })
 }
 
 # One Origineel: @{ bron; pad; zip; entry }, or a refusal. Never a link, never inside the work folder.
@@ -2927,7 +3012,30 @@ SELECT json_object('code', p.code, 'naam', p.naam, 'klant', k.naam, 'klant_id', 
   'firmas', json((SELECT json_group_array(json_object('id', id, 'naam', naam)) FROM (SELECT id, naam FROM firmas ORDER BY id))))
 FROM projecten p JOIN klanten k ON k.id = p.klant_id WHERE p.id = $projectId;
 "@).Trim()
-        [Console]::Out.WriteLine($json)
+        # TAK-01: the project folder and its Bord (backlog\), as the folder verbs make them.
+        $m = Get-ProjectMap $Code
+        [Console]::Out.WriteLine($json.Substring(0, $json.Length - 1) + ',"map":' + (ConvertTo-Json $m.map) + ',"bord":' + (ConvertTo-Json $m.bord) + '}')
+    }
+    'taken' {
+        # STA-04, TAK-01: the open Taken of a Project: every Taak file in its backlog\ (Klaar ones are in completed\).
+        [Console]::Out.WriteLine((ConvertTo-Json -InputObject @(Get-Taken $Project) -Depth 6 -Compress))
+    }
+    'vandaag' {
+        # TAK-02: computed from the Taak files when the user asks, never stored: every Taak that waits on the user,
+        # plus every wait on someone else of more than 14 days; never Open, Geparkeerd or Klaar.
+        $codes = if ($Project) { [void](Get-ProjectId $Project); @($Project) }
+            else { @((Invoke-Change 'SELECT code FROM projecten ORDER BY id;') -split "`r?`n" | Where-Object { $_ }) }
+        $list = @(foreach ($c in $codes) {
+            foreach ($t in @(Get-Taken $c)) {
+                $s = [string]$t.status
+                $waitsOnUser = $s -eq 'Wacht op de gebruiker'
+                $waitsLong = $s -match '^Wacht op ' -and -not $waitsOnUser -and ($null -eq $t.dagen -or $t.dagen -gt 14)
+                if ($waitsOnUser -or $waitsLong -or $s -eq 'onbekend') {
+                    [pscustomobject][ordered]@{ project = $c; titel = $t.titel; status = $t.status; sinds = $t.sinds; dagen = $t.dagen; bestand = $t.bestand }
+                }
+            }
+        })
+        [Console]::Out.WriteLine((ConvertTo-Json -InputObject $list -Depth 4 -Compress))
     }
     'fase' {
         # EXP-11: in v1 no Vordering is ever set to betaald; the database refuses it too.
@@ -3206,13 +3314,16 @@ COMMIT;
         [Console]::Out.WriteLine("Gekoppeld: $Tabel rij $row telt als Post $target (door $Door).")
     }
     'vragen' {
-        # DB-05, DB-09: the open questions for the user, as a JSON list; the chat asks them in one block.
+        # DB-05, DB-09: the open questions for the user, as a JSON list; the chat asks them in one block, the biggest
+        # amount first (EXP-12): questions with an amount come first, by amount; the others after them, in order.
         $filter = ''
         if ($Project) { $filter = "AND d.project_id = $(Get-ProjectId $Project)" }
         $json = (Invoke-Change @"
 SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', q.id, 'soort', q.soort, 'document', d.vingerafdruk,
   'kopie', d.kopie_pad, 'correctie_id', q.correctie_id, 'gesteld_op', q.gesteld_op, 'gegevens', json(q.gegevens),
+  'bedrag_cent', q.gegevens ->> '$.bedrag_cent',
   'vraag', CASE q.soort
+    WHEN 'expert' THEN q.gegevens ->> '$.vraag'
     WHEN 'correctie' THEN 'Correctie ' || q.correctie_id || ': de gebruiker gaf ' || (q.gegevens ->> '$.veld') || ' ' ||
       (q.gegevens ->> '$.eigen_waarde') || ' (het Document zei ' || coalesce(q.gegevens ->> '$.documentwaarde', 'niets') || ', ' ||
       (q.gegevens ->> '$.datum') || '). Die regel (' || coalesce(q.gegevens ->> '$.regel.nummer', '') || ' ' || (q.gegevens ->> '$.regel.tekst') ||
@@ -3232,9 +3343,43 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
       ' (' || (q.gegevens ->> '$.datum') || '); ' || CASE q.gegevens ->> '$.grond' WHEN 'herlezing' THEN 'een nieuwe lezing van het Document'
       ELSE 'het nieuwe Document' END || ' zegt ' || coalesce(q.gegevens ->> '$.nieuwe_waarde', 'niets') ||
       '. Welke waarde geldt?' END) AS x
-  FROM vragen q JOIN documenten d ON d.id = q.document_id WHERE q.antwoord IS NULL $filter ORDER BY q.id);
+  FROM vragen q JOIN documenten d ON d.id = q.document_id WHERE q.antwoord IS NULL $filter
+  ORDER BY (q.gegevens ->> '$.bedrag_cent') IS NULL, (q.gegevens ->> '$.bedrag_cent') DESC, q.id);
 "@).Trim()
         [Console]::Out.WriteLine($json)
+    }
+    'vraag' {
+        # EXP-02, EXP-12: a question of the Expert itself (an unclear link, a version, a VAT rate), on a Document and
+        # optionally on one of its lines, with the amount it changes. It stays open until the user answers (beantwoord);
+        # an open one shows as "open vraag" in the Excel file, never as a Fout. The same question is never stored or
+        # asked twice: an open one is given back, an answered one is refused with its answer.
+        if ($Vingerafdruk -notmatch '^[0-9A-Fa-f]{64}\z') { Stop-Assistent "Niet gedaan: de vingerafdruk is geen SHA-256. $usage" }
+        if (-not $Tekst -or -not $Tekst.Trim()) { Stop-Assistent "Niet gedaan: geef met -Tekst de vraag zoals de gebruiker ze krijgt. $usage" }
+        $doc = (Invoke-Change ("SELECT id FROM documenten WHERE vingerafdruk = " + (ConvertTo-SqlText $Vingerafdruk.ToLowerInvariant()) + ";")).Trim()
+        if (-not $doc) { Stop-Assistent "Niet gedaan: er is geen Document met vingerafdruk $Vingerafdruk." }
+        $rowSql = 'NULL'; $tableSql = 'NULL'
+        if ($Tabel -or $Rij) {
+            if (-not $correctable.ContainsKey($Tabel)) { Stop-Assistent "Niet gedaan: -Tabel '$Tabel' kan niet; kies posten of vorderingsregels." }
+            $row = ConvertTo-Whole $Rij 'Rij'
+            if ((Invoke-Change "SELECT $(Get-RowDocumentSql $Tabel $row);").Trim() -ne $doc) { Stop-Assistent "Niet gedaan: $Tabel rij $row hoort niet bij dit Document. Er is niets veranderd." }
+            $rowSql = [string]$row; $tableSql = "'$Tabel'"
+        }
+        $amount = if ($Bedrag) { [string](ConvertTo-Whole $Bedrag 'Bedrag (in hele cent)') } else { 'NULL' }
+        $same = "soort = 'expert' AND document_id = $doc AND gegevens ->> '$.vraag' = $(ConvertTo-SqlText $Tekst.Trim()) AND (gegevens ->> '$.rij') IS $rowSql"
+        $out = (Invoke-Change @"
+BEGIN IMMEDIATE;
+SELECT 'bekend:' || coalesce((SELECT id || '|' || coalesce(antwoord, '') FROM vragen WHERE $same ORDER BY antwoord IS NULL DESC, id LIMIT 1), '');
+INSERT INTO vragen (soort, document_id, gegevens, gesteld_op)
+  SELECT 'expert', $doc, json_object('vraag', $(ConvertTo-SqlText $Tekst.Trim()), 'tabel', $tableSql, 'rij', $rowSql, 'bedrag_cent', $amount), '$((Get-Date).ToString('yyyy-MM-dd'))'
+  WHERE NOT EXISTS (SELECT 1 FROM vragen WHERE $same);
+SELECT last_insert_rowid();
+COMMIT;
+"@).Trim() -split "`r?`n"
+        if ($out[0] -ne 'bekend:') {
+            $known, $answer = $out[0].Substring(7).Split('|', 2)
+            if ($answer) { Stop-Assistent "Niet gedaan: deze vraag is al beantwoord (vraag $known): $answer. Vraag ze niet opnieuw." }
+            [Console]::Out.WriteLine("Vraag $known bestaat al en is nog open. Er is niets veranderd.")
+        } else { [Console]::Out.WriteLine("Vraag $($out[-1]) opgeslagen.") }
     }
     'beantwoord' {
         # The user's answer to one question. -Rij: the row a Correctie belongs to now. -Keuze document: the user takes

@@ -110,8 +110,18 @@ try {
     $rq = Invoke-StartCheck $werk
     $werk = $real
     $checks += @{ n="ARC-09: a ' in the work folder is doubled in the call"; ok=($rq.out.Contains("-Werkmap '" + $tmp + "\Werk O''Testers'")) }
+    # TASK-22: with expertise, the project rules follow the rules of the basis plugin, every call with the real script
+    # path and work folder in the one-command form of the guard (GRD-14); a ' in the work folder doubled there too.
+    $checks += @{ n='STA-01, TAK-04: expertise: the project rules are in the context, after the basis rules'; ok=($r.out -match '(?m)^# Werkregels voor projecten' -and
+        $r.out.IndexOf('Werkregels van de renovatie-assistent') -lt $r.out.IndexOf('Werkregels voor projecten')) }
+    $checks += @{ n='GRD-14: the project rules give the store script call with its real path and work folder'; ok=($r.out.Contains("-File '$assistent' <opdracht> -<naam> '<waarde>' -Werkmap '$werk'")) }
+    $checks += @{ n='TAK-03: the project rules give the write script call for a Klaar Taak'; ok=($r.out.Contains("-File `"$(Join-Path $pluginRoot 'scripts\schrijf.ps1')`" -Werkmap '$werk' map '<bord>\completed' verplaats")) }
+    $checks += @{ n='the project rules leave no placeholder'; ok=($r.out -notmatch '\{(ARCHIEF|WERKMAP|PLUGIN)\}') }
+    $checks += @{ n="the project rules double a ' in the work folder (call line, rules head, Klaar move)"; ok=(([regex]::Matches($rq.out, [regex]::Escape("-Werkmap '" + $tmp + "\Werk O''Testers'"))).Count -ge 3) }
     Set-Installed @('assistent-basis@renovatie-assistent')
-    $checks += @{ n='ARC-09: utilities only: no store script line'; ok=((Invoke-StartCheck $werk).out -notmatch 'assistent\.ps1') }
+    $ru = Invoke-StartCheck $werk
+    $checks += @{ n='ARC-09: utilities only: no store script line'; ok=($ru.out -notmatch 'assistent\.ps1') }
+    $checks += @{ n='STA-01: utilities only: no project rules'; ok=($ru.out -match 'Werkregels' -and $ru.out -notmatch 'Werkregels voor projecten') }
     Set-Installed @('assistent-basis@renovatie-assistent', 'assistent-expertise@renovatie-assistent')
     # Claude Code may list the work folder in another form (here a second name through a junction): still found,
     # and the probe file used to compare the two leaves no trace.
