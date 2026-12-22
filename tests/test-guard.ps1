@@ -87,6 +87,11 @@ $cases = $substCases + @(
     @{ n='expertise: gelijkend passes';       t='PowerShell'; i=@{ command="$x gelijkend -Project 'PROEF12-TES' $w" }; want='none' }
     # TASK-21: documenten (LZR-02) only reads
     @{ n='expertise: documenten passes';      t='PowerShell'; i=@{ command="$x documenten -Project 'PROEF12-TES' $w" }; want='none' }
+    # TASK-22: taken (STA-04) and vandaag (TAK-02) only read the Taak files of the Bord
+    @{ n='expertise: taken passes';           t='PowerShell'; i=@{ command="$x taken -Project 'PROEF12-TES' $w" }; want='none' }
+    @{ n='expertise: vandaag passes';         t='PowerShell'; i=@{ command="$x vandaag $w" }; want='none' }
+    @{ n='expertise: vandaag -Project passes'; t='PowerShell'; i=@{ command="$x vandaag -Project 'PROEF12-TES' $w" }; want='none' }
+    @{ n='expertise: vandaag with a store parameter asks'; t='PowerShell'; i=@{ command="$x vandaag -Bestand '$werk.pdf' $w" }; want='ask' }
     @{ n='expertise: documenten with -Code';  t='PowerShell'; i=@{ command="$x documenten -Project 'PROEF12-TES' -Code x $w" }; want='ask' }
     @{ n='expertise: opslaan asks';           t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\lezingen\a.json' $w" }; want='ask' }
     @{ n='expertise: lezing, then a command'; t='PowerShell'; i=@{ command="$x lezing -Vingerafdruk $fp $w; Get-Date" }; want='ask' }

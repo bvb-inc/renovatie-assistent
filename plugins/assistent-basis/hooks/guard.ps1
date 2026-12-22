@@ -164,6 +164,7 @@ $storeReads = @{
     'controle' = @('project'); 'fouten' = @('project'); 'vragen' = @('project')
     'reken' = @('bedrag', 'aandeel', 'aantal', 'project'); 'tel' = @('bestand'); 'nooitaangerekend' = @('vingerafdruk', 'datum')
     'lezing' = @('vingerafdruk'); 'documenten' = @('project'); 'projectgegevens' = @('code'); 'projectcode' = @('adres'); 'gelijkend' = @('project')
+    'taken' = @('project'); 'vandaag' = @('project')
 }
 # PowerShell reads a hyphen, an en dash, an em dash or a horizontal bar in front of a word as a parameter name.
 $dashStart = '^[-' + [char]0x2013 + [char]0x2014 + [char]0x2015 + ']'
