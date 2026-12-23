@@ -626,20 +626,125 @@ $cases += @(
     @{ n='tool name is a list'; t='RAW'; i='{"tool_name":["Read"]}'; want='ask' }
     @{ n='command not text';   t='RAW'; i='{"tool_name":"Bash","tool_input":{"command":["rm","a"]}}'; want='ask' }
 )
+# TASK-28, GRD-15 (with GRD-01, GRD-14, TAK-03, DLG-04): inside a helper the guard knows the type (agent_type, hooks
+# docs). A package write call its role does not need is refused, every other question becomes a refusal (deny, with a
+# reason), and the Write tool reaches only the folder the helper's text names. Outside a helper nothing changes.
+$agents = @{ reviewer = 'assistent-expertise:reviewer'; lezer = 'assistent-expertise:lezer'; archivaris = 'assistent-expertise:archivaris' }
+$sch = "powershell -NoProfile -ExecutionPolicy Bypass -File `"$root\scripts\schrijf.ps1`" -Werkmap '$werk' verplaats '$werk\a.pdf' '$werk\_te_verwijderen\a.pdf'"
+$lees = "powershell -NoProfile -ExecutionPolicy Bypass -File `"$root\scripts\lees.ps1`" '$werk\a.xlsx'"
+New-Item -ItemType Directory -Path (Join-Path $werk 'lezingen') -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $werk 'lezingen\bestaand-1.json') -Value '{}'
+$helperCases = @(
+    @{ n='chat: write script still passes';    t='PowerShell'; i=@{ command=$sch }; want='none' }
+    @{ n='chat: store write verb still asks';  t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\sub\l.json' $w" }; want='ask' }
+    @{ n='other subagent: write script unchanged'; t='PowerShell'; i=@{ command=$sch }; agent='general-purpose'; want='none' }
+    @{ n='reviewer: write script refused';     t='PowerShell'; i=@{ command=$sch }; agent=$agents.reviewer; want='deny' }
+    @{ n='reviewer: plain type name refused';  t='PowerShell'; i=@{ command=$sch }; agent='reviewer'; want='deny' }
+    @{ n='reviewer: type in other case refused'; t='PowerShell'; i=@{ command=$sch }; agent='Assistent-Expertise:REVIEWER'; want='deny' }
+    @{ n='reviewer: write script by call operator'; t='PowerShell'; i=@{ command="& '$root\scripts\schrijf.ps1' -Werkmap '$werk' map '$werk\x'" }; agent=$agents.reviewer; want='deny' }
+    @{ n='reviewer: write script after a read'; t='PowerShell'; i=@{ command="Get-Date; $sch" }; agent=$agents.reviewer; want='deny' }
+    @{ n='reviewer: store verb opslaan refused'; t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.reviewer; want='deny' }
+    @{ n='reviewer: store verb vraag refused'; t='PowerShell'; i=@{ command="$x vraag -Project 'P' $w" }; agent=$agents.reviewer; want='deny' }
+    @{ n='reviewer: store verb in other case refused'; t='PowerShell'; i=@{ command="$x OPSLAAN -Bestand '$werk\sub\l.json' $w" }; agent=$agents.reviewer; want='deny' }
+    @{ n='reviewer: store verb behind a read refused'; t='PowerShell'; i=@{ command="$x vragen $w; $x opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.reviewer; want='deny' }
+    @{ n='reviewer: store verb from a variable refused'; t='PowerShell'; i=@{ command="`$v = 'opslaan'; $x `$v $w" }; agent=$agents.reviewer; want='deny' }
+    @{ n='reviewer: store script by call operator refused'; t='PowerShell'; i=@{ command="& '$xScript' opslaan $w" }; agent=$agents.reviewer; want='deny' }
+    @{ n='reviewer: reading verb passes';      t='PowerShell'; i=@{ command="$x reken -Bedrag 4300 -Aantal 0.28 $w" }; agent=$agents.reviewer; want='none' }
+    @{ n='reviewer: fouten passes';            t='PowerShell'; i=@{ command="$x fouten -Project 'PROEF12-TES' $w" }; agent=$agents.reviewer; want='none' }
+    @{ n='reviewer: reader passes';            t='PowerShell'; i=@{ command=$lees }; agent=$agents.reviewer; want='none' }
+    @{ n='reviewer: plain read passes';        t='PowerShell'; i=@{ command="Get-ChildItem '$werk'" }; agent=$agents.reviewer; want='none' }
+    # GRD-15: a question becomes a refusal inside a helper; the chat and other subagents still get the question
+    @{ n='reviewer: other write is refused';   t='PowerShell'; i=@{ command="Copy-Item C:\a C:\b" }; agent=$agents.reviewer; want='deny' }
+    @{ n='chat: other write still asks';       t='PowerShell'; i=@{ command="Copy-Item C:\a C:\b" }; want='ask' }
+    @{ n='other subagent: other write still asks'; t='PowerShell'; i=@{ command="Copy-Item C:\a C:\b" }; agent='general-purpose'; want='ask' }
+    @{ n='archivaris: a delete is refused';    t='PowerShell'; i=@{ command="Remove-Item '$werk\a.pdf'" }; agent=$agents.archivaris; want='deny' }
+    @{ n='lezer: bash is refused';             t='Bash'; i=@{ command='echo a' }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: web is refused';              t='WebFetch'; i=@{ url='https://example.org' }; agent=$agents.lezer; want='deny' }
+    @{ n='reviewer: other MCP tool is refused'; t='mcp__proef__x'; i=@{}; agent=$agents.reviewer; want='deny' }
+    @{ n='reviewer: mail search is refused';   t="${m}outlook_email_search"; i=@{ query='a' }; agent=$agents.reviewer; want='deny' }
+    @{ n='archivaris: mail search keeps asking'; t="${m}outlook_email_search"; i=@{ query='a' }; agent=$agents.archivaris; want='ask' }
+    @{ n='archivaris: calendar search passes'; t="${m}outlook_calendar_search"; i=@{ query='a' }; agent=$agents.archivaris; want='none' }
+    @{ n='lezer: opslaan then a delete is refused'; t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\sub\l.json' $w; Remove-Item '$werk\a.pdf'" }; agent=$agents.lezer; want='deny' }
+    # TAK-03: the Lezer's Write tool reaches only the lezingen folder of the work folder (lezer.md), not the Bord
+    @{ n='lezer: Write in lezingen passes';    t='Write'; i=@{ file_path="$werk\lezingen\abc-1.json"; content='{}' }; agent=$agents.lezer; want='none' }
+    @{ n='lezer: Write in lezingen, slashes';  t='Write'; i=@{ file_path=($werk.Replace('\', '/') + '/lezingen/abc-2.json'); content='{}' }; agent=$agents.lezer; want='none' }
+    @{ n='lezer: Write over a lezing is refused'; t='Write'; i=@{ file_path="$werk\lezingen\bestaand-1.json"; content='{}' }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: Write in the Bord is refused'; t='Write'; i=@{ file_path="$werk\backlog\completed\task-1.md"; content='x' }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: Write in the Bord tasks is refused'; t='Write'; i=@{ file_path="$werk\backlog\tasks\task-1 - x.md"; content='x' }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: Write in the work folder is refused'; t='Write'; i=@{ file_path="$werk\notitie.txt"; content='x' }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: Write outside the work folder is refused'; t='Write'; i=@{ file_path="$buiten\x.txt"; content='x' }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: Write up out of lezingen is refused'; t='Write'; i=@{ file_path="$werk\lezingen\..\backlog\x.md"; content='x' }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: Edit in the Bord is refused'; t='Edit'; i=@{ file_path="$werk\backlog\completed\task-1.md"; old_string='a'; new_string='b' }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: a lookalike folder is refused'; t='Write'; i=@{ file_path="$werk\lezingen2\a.json"; content='x' }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: Write in lezingen without a work folder'; t='Write'; i=@{ file_path="$werk\lezingen\abc-3.json"; content='{}' }; env=''; agent=$agents.lezer; want='deny' }
+    @{ n='reviewer: Write in lezingen is refused'; t='Write'; i=@{ file_path="$werk\lezingen\abc-1.json"; content='{}' }; agent=$agents.reviewer; want='deny' }
+    @{ n='archivaris: Write in lezingen is refused'; t='Write'; i=@{ file_path="$werk\lezingen\abc-1.json"; content='{}' }; agent=$agents.archivaris; want='deny' }
+    @{ n='chat: Write in the Bord is unchanged'; t='Write'; i=@{ file_path="$werk\backlog\completed\task-1.md"; content='x' }; want='none' }
+    @{ n='other subagent: Write is unchanged'; t='Write'; i=@{ file_path="$werk\notitie.txt"; content='x' }; agent='general-purpose'; want='none' }
+    @{ n='lezer: plain type name refused';    t='PowerShell'; i=@{ command=$sch }; agent='lezer'; want='deny' }
+    @{ n='archivaris: plain type name refused'; t='PowerShell'; i=@{ command=$sch }; agent='archivaris'; want='deny' }
+    @{ n='reviewer: reken -Project passes';   t='PowerShell'; i=@{ command="$x reken -Project 'PROEF12-TES' $w" }; agent=$agents.reviewer; want='none' }
+    @{ n='lezer: write script refused';        t='PowerShell'; i=@{ command=$sch }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: kopieer refused';             t='PowerShell'; i=@{ command="$x kopieer -Project 'P' -Lijst 'a' $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: a reading verb it does not use refused'; t='PowerShell'; i=@{ command="$x vragen $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: opslaan keeps asking';        t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='ask' }
+    @{ n='lezer: reader passes';               t='PowerShell'; i=@{ command=$lees }; agent=$agents.lezer; want='none' }
+    @{ n='archivaris: write script refused';  t='PowerShell'; i=@{ command=$sch }; agent=$agents.archivaris; want='deny' }
+    @{ n='archivaris: opslaan refused';        t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.archivaris; want='deny' }
+    @{ n='archivaris: vraag refused';          t='PowerShell'; i=@{ command="$x vraag -Project 'P' $w" }; agent=$agents.archivaris; want='deny' }
+    @{ n='archivaris: projectgegevens passes'; t='PowerShell'; i=@{ command="$x projectgegevens -Code 'PROEF12-TES' $w" }; agent=$agents.archivaris; want='none' }
+    @{ n='archivaris: kopieer keeps asking';   t='PowerShell'; i=@{ command="$x kopieer -Project 'P' -Lijst 'a' $w" }; agent=$agents.archivaris; want='ask' }
+    @{ n='archivaris: reader passes';          t='PowerShell'; i=@{ command=$lees }; agent=$agents.archivaris; want='none' }
+)
+# One test per helper: the verbs its text names are not refused; every other verb of the script is refused.
+# Every verb of the store script, read from its own switch (and the verbs it handles before the switch), not copied.
+$storeCode = [IO.File]::ReadAllText((Join-Path $root '..\assistent-expertise\scripts\assistent.ps1'))
+$switchCode = $storeCode.Substring($storeCode.IndexOf('switch ($Verb) {'))
+$allVerbs = @([regex]::Matches($switchCode, "(?m)^    '(\w+)' \{") | ForEach-Object { $_.Groups[1].Value }) +
+    @([regex]::Matches($switchCode, '(?m)^    \{ \$_ -cin ((?:''\w+'',? ?)+) \}') | ForEach-Object { [regex]::Matches($_.Groups[1].Value, "'(\w+)'") | ForEach-Object { $_.Groups[1].Value } }) +
+    @([regex]::Matches($storeCode, '\$Verb -ceq ''(\w+)''') | ForEach-Object { $_.Groups[1].Value })
+$allVerbs = @($allVerbs | Select-Object -Unique)
+if ($allVerbs.Count -lt 45) { $fail++; "FAIL  store script: only $($allVerbs.Count) verbs found" }
+$agentDir = Join-Path $root '..\assistent-expertise\agents'
+$lezerText = [IO.File]::ReadAllText((Join-Path $agentDir 'lezer.md'))
+$archText = [IO.File]::ReadAllText((Join-Path $agentDir 'archivaris.md'))
+$revText = [IO.File]::ReadAllText((Join-Path $agentDir 'reviewer.md'))
+$textVerbs = @{
+    lezer = @([regex]::Matches($lezerText, "'<archiefscript>' (\w+)") | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+    archivaris = @([regex]::Matches($archText.Split(@('## De database'), 2, 'None')[0], '(?m)(?:^- |, )`(\w+) -') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+    # Step 2 of reviewer.md: the sentence "Je gebruikt alleen leesopdrachten" names each verb, then its parameter.
+    reviewer = @([regex]::Matches(($revText -split 'alleen leesopdrachten', 2)[1].Split("`n")[0], '`(\w+) -\w+') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+}
+if ($textVerbs.lezer.Count -ne 1 -or $textVerbs.archivaris.Count -ne 14 -or $textVerbs.reviewer.Count -ne 7) {
+    $fail++; "FAIL  helper texts: verbs found: Lezer $($textVerbs.lezer.Count) (want 1), Archivaris $($textVerbs.archivaris.Count) (want 14), Reviewer $($textVerbs.reviewer.Count) (want 7)"
+}
+foreach ($h in $textVerbs.Keys) { foreach ($v in $textVerbs[$h]) { if ($allVerbs -cnotcontains $v) { $fail++; "FAIL  $h text names '$v', not a verb of the store script" } } }
+foreach ($h in @('lezer', 'archivaris', 'reviewer')) {
+    foreach ($v in $allVerbs) {
+        $own = $textVerbs[$h] -contains $v
+        $helperCases += @{ n="role $h`: verb $v $(if ($own) { 'is its own' } else { 'is refused' })"; t='PowerShell'; i=@{ command="$x $v $w" }
+            agent=$agents[$h]; want=$(if ($own) { 'notdeny' } else { 'deny' }) }
+    }
+}
+$cases = $cases + $helperCases
 $cases = @($cases | Where-Object { -not $Only -or $_.n -like "*$Only*" })
 foreach ($c in $cases) {
     $env:CLAUDE_PROJECT_DIR = if ($c.ContainsKey('env')) { $c.env } else { $werk }
     $env:CLAUDE_CONFIG_DIR = if ($c.ContainsKey('cfg')) { $c.cfg } else { $xConfig }
     if ($c.t -eq 'RAW') { $json = $c.i } else {
         $cwd = if ($c.cwd) { $c.cwd } else { $werk }
-        $json = @{ tool_name=$c.t; tool_input=$c.i; hook_event_name='PreToolUse'; cwd=$cwd } | ConvertTo-Json -Compress
+        $payload = @{ tool_name=$c.t; tool_input=$c.i; hook_event_name='PreToolUse'; cwd=$cwd }
+        # TASK-28: inside a helper Claude Code adds agent_id and agent_type to the common input fields (hooks docs).
+        if ($c.agent) { $payload.agent_id = 'agent-test'; $payload.agent_type = $c.agent }
+        $json = $payload | ConvertTo-Json -Compress
         # The pipe below sends ASCII only: a letter like an en dash or a soft hyphen travels as a JSON \u escape.
         $json = [regex]::Replace($json, '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
     }
     $out = $json | powershell -NoProfile -ExecutionPolicy Bypass -File $Hook
     $got = 'none'
     if ($out) { try { $got = ($out | ConvertFrom-Json).hookSpecificOutput.permissionDecision } catch { $got = "bad output: $out" } }
-    if ($got -ne $c.want) { $fail++; "FAIL  $($c.n): want $($c.want), got $got" } else { "ok    $($c.n)" }
+    if ($c.want -eq 'notdeny') { $ok = ($got -ne 'deny') } else { $ok = ($got -eq $c.want) }
+    if (-not $ok) { $fail++; "FAIL  $($c.n): want $($c.want), got $got" } else { "ok    $($c.n)" }
 }
 # Claude Code starts the hook without a window and talks UTF-8 bytes: an e-umlaut must survive both ways.
 function Get-HookReason([string]$json) {

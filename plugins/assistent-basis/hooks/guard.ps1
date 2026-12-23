@@ -1,6 +1,6 @@
 using namespace System.Management.Automation.Language
-# Guard (PreToolUse on Bash, PowerShell, Claude's file and web tools, and every MCP tool). It never denies: the user
-# decides at the prompt. The install allows all PowerShell (Q1) and Claude's edit tools in the work folder (Q4), so for
+# Guard (PreToolUse on Bash, PowerShell, Claude's file and web tools, and every MCP tool). It asks: the user
+# decides at the prompt; only a helper's call outside its role is refused (TASK-28, below). The install allows all PowerShell (Q1) and Claude's edit tools in the work folder (Q4), so for
 # both this guard is the only check: the work folder's CLAUDE.md and a Write over an existing file always ask.
 # MCP: Microsoft 365 read, search and download go on, except mail: reading, searching or downloading mail asks
 # (Q12); every other MCP tool asks, drafts too (GRD-05).
@@ -111,10 +111,14 @@ $riskyVariables = @('executioncontext', 'psdefaultparametervalues', 'psmoduleaut
 $fileProperties = @('attributes', 'isreadonly', 'lastwritetime', 'lastwritetimeutc', 'creationtime', 'creationtimeutc',
     'lastaccesstime', 'lastaccesstimeutc')
 
-function Write-Ask([string]$reason) {
+function Write-Ask([string]$reason, [string]$decision = 'ask') {
+    # GRD-15: inside a helper a question becomes a refusal, except the calls that keep asking.
+    if ($decision -eq 'ask' -and $script:helperName -and -not $script:keepAsk) {
+        $decision = 'deny'; $reason = $denyHelper -f $script:helperName
+    }
     $out = @{ hookSpecificOutput = @{
         hookEventName = 'PreToolUse'
-        permissionDecision = 'ask'
+        permissionDecision = $decision
         permissionDecisionReason = $reason
     } }
     # Claude Code starts the hook without a window, so the console uses an old code page: send only ASCII.
@@ -122,6 +126,9 @@ function Write-Ask([string]$reason) {
     [Console]::Out.Write([regex]::Replace($json, '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value }))
     exit 0
 }
+
+# TASK-28: the one refusal, for a helper's call outside its role. Same output form, decision deny.
+function Write-Deny([string]$reason) { Write-Ask $reason 'deny' }
 
 # Text that reads the same in Windows PowerShell 5.1 and PowerShell 7 (no backtick escape such as `u{5c}), and is
 # no network path (GRD-07, GRD-11).
@@ -166,6 +173,62 @@ $storeReads = @{
     'lezing' = @('vingerafdruk'); 'documenten' = @('project'); 'projectgegevens' = @('code'); 'projectcode' = @('adres'); 'gelijkend' = @('project')
     'taken' = @('project'); 'vandaag' = @('project')
 }
+# TASK-28: a helper gets only the package calls its role needs. Claude Code puts agent_type in the input of every hook
+# that fires inside a subagent (hooks docs, common input fields); plugin helpers report it as <plugin>:<name>. Inside
+# a helper (GRD-15) every result that would be "ask" is "deny", with a reason: a helper cannot ask the user. Two
+# calls keep asking: a lone store call with a verb of the helper's own role (opslaan, kopieer, ...), and the
+# Archivaris's search of Outlook mail (its text asks the user first, Q12). A helper's Write and Edit tools reach only
+# the folder its text names (the Lezer: lezingen in the work folder); the Reviewer and Archivaris have none. The roles
+# follow the helper texts (lezer.md, archivaris.md, reviewer.md); the tests read the texts and compare. Outside a
+# helper, and for other subagent types, nothing changes.
+$helperRoles = @{
+    reviewer = @('waarden', 'totalen', 'fouten', 'vragen', 'controle', 'projectgegevens', 'reken')
+    lezer = @('opslaan')
+    archivaris = @('projectgegevens', 'zoek', 'zoeklijst', 'hoofdmap', 'zoekronde', 'opruimen', 'kopieer', 'documentfirma',
+        'klant', 'project', 'firma', 'categorie', 'rol', 'alias')
+}
+$helperFolders = @{ lezer = 'lezingen' }
+$denyHelper = 'Bewaking: deze helper ({0}) mag dit niet doen. Het hoort niet bij zijn taak, dus het is geweigerd.'
+
+# The helper's own name ("assistent-expertise:lezer" -> "lezer"), or $null when the call is not inside a helper.
+$script:helperName = $null
+$script:keepAsk = $false
+function Get-HelperName($in) {
+    $type = $in.agent_type
+    if (-not ($type -is [string]) -or -not $type) { return $null }
+    return $type.Substring($type.LastIndexOf(':') + 1).ToLowerInvariant()
+}
+
+# What a PowerShell call inside this helper does with the package scripts: 'outside' when it reaches one its role does
+# not allow (a form it cannot match with a call of its own role counts as outside), 'own' when it is one lone store
+# call with a verb of the role, else 'none'.
+function Get-RoleUse([string]$command, [string]$helper) {
+    $verbs = $helperRoles[$helper]
+    if (-not $verbs) { return 'none' }
+    if ($command -match '(?i)schrijf\.ps1') { return 'outside' }
+    $named = [regex]::Matches($command, '(?i)assistent\.ps1').Count
+    if ($named -eq 0) { return 'none' }
+    $tokens = $null; $errors = $null
+    $ast = [Parser]::ParseInput($command, [ref]$tokens, [ref]$errors)
+    if ($errors.Count -gt 0) { return 'outside' }
+    $own = 0
+    foreach ($c in $ast.FindAll({ param($x) $x -is [CommandAst] }, $true)) {
+        if ($shells -notcontains (Get-PlainName $c)) { continue }
+        $elements = @($c.CommandElements | Select-Object -Skip 1)
+        for ($i = 0; $i -lt $elements.Count - 1; $i++) {
+            if ($elements[$i].Extent.Text -notmatch '^(?i)-(f|file)$' -or -not ($elements[$i + 1] -is [StringConstantExpressionAst])) { continue }
+            if (-not ($elements[$i + 1].Value -match '(?i)(^|[\\/])assistent\.ps1$')) { continue }
+            $verb = if (($i + 2) -lt $elements.Count) { $elements[$i + 2] } else { $null }
+            if (-not ($verb -is [StringConstantExpressionAst])) { return 'outside' }
+            if (-not ($verbs | Where-Object { [string]::Equals($_, $verb.Value, [StringComparison]::OrdinalIgnoreCase) })) { return 'outside' }
+            $own++
+        }
+    }
+    if ($own -ne $named) { return 'outside' }
+    if ($own -eq 1 -and @($ast.FindAll({ param($x) $x -is [CommandAst] }, $true)).Count -eq 1) { return 'own' }
+    return 'none'
+}
+
 # PowerShell reads a hyphen, an en dash, an em dash or a horizontal bar in front of a word as a parameter name.
 $dashStart = '^[-' + [char]0x2013 + [char]0x2014 + [char]0x2015 + ']'
 
@@ -522,6 +585,8 @@ try {
     $stdin = New-Object IO.StreamReader ([Console]::OpenStandardInput()), (New-Object Text.UTF8Encoding $false)
     $in = $stdin.ReadToEnd() | ConvertFrom-Json
     $tool = $in.tool_name
+    $helper = Get-HelperName $in
+    if ($helper -and $helperRoles.ContainsKey($helper)) { $script:helperName = $helper }
     if (-not ($tool -is [string]) -or -not $tool) { Write-Ask $askUnreadable }
     if ($tool.StartsWith('mcp__')) {
         # The server part may be written in any case, with or without _ or -; the read tool name must match exactly.
@@ -532,7 +597,7 @@ try {
             $uri = $in.tool_input.uri
             $isMail = ($Matches[1] -eq 'outlook_email_search') -or
                 ($Matches[1] -eq 'read_resource' -and -not ($uri -is [string] -and $uri -match '^(file|drive|site|page|calendar):'))
-            if ($isMail) { Write-Ask $askMail }
+            if ($isMail) { if ($script:helperName -eq 'archivaris') { $script:keepAsk = $true }; Write-Ask $askMail }
             exit 0
         }
         Write-Ask "Bewaking: '$tool' is geen lees-actie in Outlook. Mag dat?"
@@ -546,6 +611,14 @@ try {
         if ($tool -eq 'NotebookEdit') { $path = $in.tool_input.notebook_path }
         if (-not ($path -is [string])) { Write-Ask $askUnreadable }
         $path = $path.Replace('/', '\')
+        # GRD-15: a helper writes only in the folder its text names, never elsewhere in the work folder.
+        if ($script:helperName) {
+            $folder = $helperFolders[$script:helperName]
+            if (-not $folder -or -not $workRoot -or -not (Test-WorkPath $path) -or
+                -not $path.StartsWith($workRoot + '\' + $folder + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                Write-Deny ($denyHelper -f $script:helperName)
+            }
+        }
         # The work folder's own CLAUDE.md steers every later session: the user confirms each Afspraak (Q4 review).
         if ($workRoot -and [string]::Equals($path, $workRoot + '\CLAUDE.md', [StringComparison]::OrdinalIgnoreCase)) { Write-Ask $askMemory }
         if (-not (Test-WorkPath $path)) { Write-Ask ($askFile -f $path) }
@@ -556,6 +629,11 @@ try {
     if ($tool -eq 'Bash' -or $tool -eq 'PowerShell') {
         $command = $in.tool_input.command
         if (-not ($command -is [string])) { Write-Ask $askUnreadable }
+        if ($tool -eq 'PowerShell' -and $script:helperName) {
+            $use = Get-RoleUse $command $script:helperName
+            if ($use -eq 'outside') { Write-Deny ($denyHelper -f $script:helperName) }
+            if ($use -eq 'own') { $script:keepAsk = $true }
+        }
         if ($tool -eq 'PowerShell') { $risk = Get-PowerShellRisk $command } else { $risk = Get-BashRisk $command }
         if ($risk) { Write-Ask $risk }
     }

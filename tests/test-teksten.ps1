@@ -40,7 +40,7 @@ try {
         if (-not $out) { return 'none' }
         try { return ($out | ConvertFrom-Json).hookSpecificOutput.permissionDecision } catch { return "bad output: $out" }
     }
-    $texts = @{ 'Expert skill' = (Join-Path $expertise 'skills\expert\SKILL.md'); 'project rules' = (Join-Path $expertise 'regels.md') }
+    $texts = @{ 'Expert skill' = (Join-Path $expertise 'skills\expert\SKILL.md'); 'project rules' = (Join-Path $expertise 'regels.md'); 'Reviewer helper' = (Join-Path $expertise 'agents\reviewer.md') }
     foreach ($name in $texts.Keys) {
         $calls = @(Get-Calls $texts[$name])
         Test-That "$name shows store script calls ($($calls.Count))" ($calls.Count -ge 5)

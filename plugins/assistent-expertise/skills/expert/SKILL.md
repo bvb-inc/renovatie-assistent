@@ -51,7 +51,7 @@ De coördinatiefee verschilt per project. Staan het percentage en wat meetelt ni
 2. Koppel elke regel aan één post, op nummer, tekst en bedrag samen. Een regel uit een samenvattende offerte of een nieuwe versie hoort bij de post die al bestaat. Tel nooit iets twee keer. Een factuur heeft haar regels ook als posten: dat zijn nooit posten van een offerte.
 3. Kijk over documenten heen: offerte tegen vordering, vordering tegen alle vorige vorderingen, factuur tegen vordering. Lees ook de voorwaarden en de kleine lettertjes.
 4. Twijfel je of iets een fout is: zoek eerst de verklaring in de andere documenten. Een afronding is geen fout.
-5. Laat de reviewer elk geldresultaat nakijken. Is er geen reviewer: een nieuwe helper die het werk niet deed. Geef hem de vraag, de documenten en de uitkomst, niet je redenering. Is hij het twee keer niet eens: toon de gebruiker beide bedragen met hun bron.
+5. Laat de reviewer elk geldresultaat nakijken, één keer vers: start hem en wacht op zijn antwoord. Geef hem de vraag, de documenten en de uitkomst, niet je redenering. Bij "verschil": herstel wat fout is, of leg uit waarom je het anders ziet, en start hem nog één keer. Is hij het twee keer niet eens: toon de gebruiker beide bedragen met hun bron; de gebruiker beslist. De taak blijft open (Wacht op de gebruiker), nog niet klaar, tot de reviewer akkoord is of de gebruiker besliste.
 6. Laat het rapportscript het Excel-overzicht opnieuw maken (`excel`). Staat het open: "Sluit ‹bestand›, dan schrijf ik het opnieuw."
 
 ## Vragen
