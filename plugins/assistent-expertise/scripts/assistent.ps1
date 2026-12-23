@@ -8,7 +8,8 @@
 # Names (plan section 11, ADR 0011): every name, Projectcode and approved Alias is a search key in namen; zoek answers
 # gevonden (exact only), twijfel (with candidates, never picked) or nieuw, as one JSON line; zoeklijst does many at once.
 # Calculator (EXP-03): reken and totalen give every amount in whole cents, from the values of waarden (the user's
-# Correctie wins); nooitaangerekend lists the Posten never charged (EXP-14); tel sizes a reading job (DLG-01).
+# Correctie wins); nooitaangerekend lists the Posten never charged and nooitbewaar stores each as a Vermoeden (EXP-14);
+# tel sizes a reading job (DLG-01). A Fout has a level, Zeker or Vermoeden with its question; bevestig makes it Zeker (EXP-16).
 # Archivaris (plan section 7): hoofdmap stores the Hoofdmap; zoekronde copies nothing and returns the inventory;
 # kopieer copies an approved list, one row per copy; opruimen removes the unpack folder of a search run.
 # Use: assistent.ps1 <verb> -Werkmap <werkmap> [options]
@@ -61,6 +62,7 @@ param(
     [string]$Lijst,
     [string]$Map,
     [string]$Tekst,
+    [string]$Zekerheid,
     [switch]$Geen
 )
 $ErrorActionPreference = 'Stop'
@@ -81,12 +83,13 @@ $usage = "Gebruik: assistent.ps1 <opdracht> -Werkmap '<werkmap>' ...; opdrachten
     "opslaan -Bestand <lezing.json> [-TeltNietOp]; lezing -Vingerafdruk; waarden -Project; " +
     "fase -Project <code> -Nummer <vordering: 7 of 7.1> -Fase verstuurd|goedgekeurd|gefactureerd; " +
     "correctie -Tabel posten|vorderingsregels -Rij -Veld -Waarde -Reden [-Fout]; koppel -Tabel -Rij -Post -Door Claude|gebruiker; " +
-    "vervangen -Vingerafdruk <oud> -Nieuw <nieuw>; fout -Vingerafdruk [-Pagina] -WatErStaat [-Juist] [-Bedrag] -Waarom; " +
+    "vervangen -Vingerafdruk <oud> -Nieuw <nieuw>; fout -Vingerafdruk [-Pagina] -WatErStaat [-Juist] [-Bedrag] -Waarom [-Zekerheid zeker|vermoeden -Tekst <de vraag aan de gebruiker bij een Vermoeden>]; " +
+    "bevestig -Fout -Antwoord [-Juist] [-Bedrag] (het antwoord van de gebruiker maakt een Vermoeden Zeker); " +
     "afhandeling -Fout -Afhandeling; fouten -Project; vragen [-Project]; vraag -Vingerafdruk [-Tabel -Rij] [-Bedrag] -Tekst <de vraag>; " +
     "beantwoord -Vraag -Antwoord [-Rij | -Keuze eigen|document]; taken -Project <code> (het Bord); vandaag [-Project]; " +
     "gelijkend -Project; verschillend -Tabel -Rij -Post -Door; controle [-Project]; " +
     "reken -Bedrag <cent[;cent...]> [-Aandeel <honderdsten %> | -Aantal <hoeveelheid, punt, max 3 decimalen> | -Project <code: zijn coordinatiefee>]; totalen -Project; " +
-    "nooitaangerekend -Vingerafdruk <getekende offerte> -Datum <handtekening jjjj-mm-dd>; " +
+    "nooitaangerekend -Vingerafdruk <getekende offerte> -Datum <handtekening jjjj-mm-dd>; nooitbewaar (dezelfde -Vingerafdruk en -Datum; bewaart elke Post als Vermoeden); " +
     "tel -Bestand <lijst: JSON-lijst of een pad per regel>; excel -Project <code> [-Bestand <volledig pad .xlsx>]; " +
     "hoofdmap -Map <volledig pad>; zoekronde -Project <code> (kopieert niets); opruimen -Project <code>; " +
     "kopieer -Project <code> -Lijst <een bestand per regel: bron|Categorie|type|nr|opmerking|datum|foto ja|firma>; " +
@@ -1543,7 +1546,10 @@ CREATE TABLE IF NOT EXISTS fouten (
   juiste_waarde TEXT,
   bedrag_cent INTEGER,
   waarom TEXT,
-  afhandeling TEXT
+  afhandeling TEXT,
+  zekerheid TEXT NOT NULL DEFAULT 'zeker' CHECK (zekerheid IN ('zeker', 'vermoeden')),
+  vraag TEXT,
+  antwoord TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS fouten_document ON fouten (document_id);
 -- A Correctie is the user's value for one field of one row (DB-04). rij_id is empty only while a re-read left it
@@ -1581,7 +1587,7 @@ CREATE INDEX IF NOT EXISTS verschillend_a ON verschillend (a_tabel, a_id);
 CREATE INDEX IF NOT EXISTS verschillend_post ON verschillend (post_id);
 '@
 
-# DB-11: the layout of this script is version 4 (PRAGMA user_version). A database in an older layout is upgraded at the
+# DB-11: the layout of this script is version 5 (PRAGMA user_version). A database in an older layout is upgraded at the
 # first verb, in one transaction, or nothing changes. Version 1: vorderingsregels gets meegeteld (1 for every line) and
 # waarom_niet; vorderingen is copied into the new table with its number as text, then its triggers come back.
 # Version 2: posten gets akkoord_id (the Akkoord Document of a meerwerk or minwerk Post); vragen is copied into a new
@@ -1589,15 +1595,16 @@ CREATE INDEX IF NOT EXISTS verschillend_post ON verschillend (post_id);
 # no line), and checked before COMMIT. Version 3 (LZR-01): posten and vorderingsregels get the quantity as printed
 # (hoeveelheid), the unit price (eenheidsprijs_cent) and the Postgroep; totalen gets the Postgroep of a group total;
 # all empty on what was read before. Version 4 (EXP-02, EXP-12): vragen is copied into a new table that also takes
-# the soort expert (a question of the Expert itself), as for version 2.
-$layoutVersion = 4
+# the soort expert (a question of the Expert itself), as for version 2. Version 5 (EXP-16): fouten gets the level
+# (zekerheid: every Fout stored before is Zeker), the question of a Vermoeden (vraag) and the user's answer (antwoord).
+$layoutVersion = 5
 function Update-Database {
     $info = (Invoke-Change ("SELECT (SELECT user_version FROM pragma_user_version) || '|' || (SELECT count(*) FROM pragma_table_info('vorderingsregels') WHERE name = 'meegeteld') || '|' || " +
         "coalesce((SELECT type FROM pragma_table_info('vorderingen') WHERE name = 'nummer'), '') || '|' || (SELECT count(*) FROM pragma_table_info('posten') WHERE name = 'akkoord_id') || '|' || " +
         "(SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'vragen' AND sql LIKE '%''expert''%') || '|' || " +
         "(SELECT count(*) FROM pragma_table_info('posten') WHERE name = 'hoeveelheid') || '|' || (SELECT count(*) FROM pragma_table_info('vorderingsregels') WHERE name = 'hoeveelheid') || '|' || " +
-        "(SELECT count(*) FROM pragma_table_info('totalen') WHERE name = 'postgroep');")).Trim()
-    $version, $hasFlag, $numberType, $hasAkkoord, $asksExpert, $postQuantity, $regelQuantity, $totalGroup = $info.Split('|')
+        "(SELECT count(*) FROM pragma_table_info('totalen') WHERE name = 'postgroep') || '|' || (SELECT count(*) FROM pragma_table_info('fouten') WHERE name = 'zekerheid');")).Trim()
+    $version, $hasFlag, $numberType, $hasAkkoord, $asksExpert, $postQuantity, $regelQuantity, $totalGroup, $foutLevel = $info.Split('|')
     if ([long]$version -ge $layoutVersion -or -not $numberType) { return }
     if ($numberType -ne 'TEXT') {
         # A number the new layout refuses would stop the copy: name those Vorderingen first, and change nothing.
@@ -1632,6 +1639,9 @@ ALTER TABLE vorderingen_nieuw RENAME TO vorderingen;
         if ($t[1] -eq '0') { [void]$sql.AppendLine("ALTER TABLE $($t[0]) ADD COLUMN hoeveelheid TEXT; ALTER TABLE $($t[0]) ADD COLUMN eenheidsprijs_cent INTEGER; ALTER TABLE $($t[0]) ADD COLUMN postgroep TEXT;") }
     }
     if ($totalGroup -eq '0') { [void]$sql.AppendLine('ALTER TABLE totalen ADD COLUMN postgroep TEXT;') }
+    if ($foutLevel -eq '0') {
+        [void]$sql.AppendLine("ALTER TABLE fouten ADD COLUMN zekerheid TEXT NOT NULL DEFAULT 'zeker' CHECK (zekerheid IN ('zeker', 'vermoeden')); ALTER TABLE fouten ADD COLUMN vraag TEXT; ALTER TABLE fouten ADD COLUMN antwoord TEXT;")
+    }
     if ($asksExpert -eq '0') {
         [void]$sql.AppendLine(($vragenSql -replace 'CREATE TABLE IF NOT EXISTS vragen \(', 'CREATE TABLE vragen_nieuw (' -replace '(?m)^CREATE INDEX.*$', ''))
         [void]$sql.AppendLine(@'
@@ -1915,14 +1925,79 @@ ORDER BY pv.code, CAST(v.nummer AS INTEGER), CASE instr(v.nummer, '.') WHEN 0 TH
 "@) -split "`r?`n" | Where-Object { $_ })
 }
 
-# The Fouten of a Project as a JSON list, with the user's Afhandeling and the Correctie that settled each.
+# The Fouten of a Project as a JSON list, with the level (zekerheid), the question and answer of a Vermoeden, the
+# user's Afhandeling and the Correctie that settled each.
 function Get-FoutenJson([long]$projectId) {
     return (Invoke-Change @"
 SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', f.id, 'document', d.vingerafdruk, 'kopie', d.kopie_pad,
   'pagina', f.pagina, 'wat_er_staat', f.wat_er_staat, 'juiste_waarde', f.juiste_waarde, 'bedrag_cent', f.bedrag_cent, 'waarom', f.waarom,
-  'afhandeling', f.afhandeling, 'correctie_id', (SELECT min(c.id) FROM correcties c WHERE c.fout_id = f.id)) AS x
+  'afhandeling', f.afhandeling, 'zekerheid', f.zekerheid, 'vraag', f.vraag, 'antwoord', f.antwoord,
+  'correctie_id', (SELECT min(c.id) FROM correcties c WHERE c.fout_id = f.id)) AS x
   FROM fouten f JOIN documenten d ON d.id = f.document_id WHERE d.project_id = $projectId ORDER BY f.id);
 "@).Trim()
+}
+
+# EXP-16, DB-09: stores one Fout of a Document with its level; $question is the question of a Vermoeden. The same Fout
+# found again (same Document, page and what it says) updates the old one, so its Afhandeling stays. A re-read never
+# lowers a Zeker Fout to a Vermoeden; a Zeker finding raises a Vermoeden to Zeker. Returns 'nieuw' or 'weer', and the id.
+function Save-Fout([string]$doc, [string]$page, [string]$what, $right, [string]$amount, [string]$why, [string]$level, [string]$question) {
+    $same = "document_id = $doc AND pagina IS $page AND wat_er_staat = $(ConvertTo-SqlText $what)"
+    $rightSql = ConvertTo-SqlText $(if ($right) { $right })
+    $questionSql = if ($level -eq 'vermoeden') { ConvertTo-SqlText $question } else { 'NULL' }
+    # A re-read never removes a decision (DB-09): once the user answered (antwoord), his value and amount stay. A
+    # Vermoeden that a Zeker finding raises loses its question (nobody needs to answer it); an answered one keeps it.
+    $set = "juiste_waarde = CASE WHEN antwoord IS NOT NULL THEN juiste_waarde ELSE $rightSql END, " +
+        "bedrag_cent = CASE WHEN antwoord IS NOT NULL THEN bedrag_cent ELSE $amount END, waarom = $(ConvertTo-SqlText $why), " +
+        "vraag = CASE WHEN zekerheid = 'vermoeden' AND '$level' = 'vermoeden' THEN $questionSql WHEN zekerheid = 'vermoeden' THEN NULL ELSE vraag END, " +
+        "zekerheid = CASE WHEN zekerheid = 'zeker' OR '$level' = 'zeker' THEN 'zeker' ELSE 'vermoeden' END"
+    $out = (Invoke-Change @"
+BEGIN IMMEDIATE;
+SELECT CASE WHEN EXISTS (SELECT 1 FROM fouten WHERE $same) THEN 'weer' ELSE 'nieuw' END;
+UPDATE fouten SET $set WHERE id = (SELECT min(id) FROM fouten WHERE $same);
+INSERT INTO fouten (document_id, pagina, wat_er_staat, juiste_waarde, bedrag_cent, waarom, zekerheid, vraag)
+  SELECT $doc, $page, $(ConvertTo-SqlText $what), $rightSql, $amount, $(ConvertTo-SqlText $why), '$level', $questionSql
+  WHERE NOT EXISTS (SELECT 1 FROM fouten WHERE $same);
+SELECT min(id) FROM fouten WHERE $same;
+COMMIT;
+"@).Trim() -split "`r?`n"
+    return @($out[0], $out[1])
+}
+
+# EXP-14: the Posten of the signed Offerte -Vingerafdruk that are at 0% in every Vordering 12 months after the signature
+# -Datum (from the Document). A Post counts as charged when a line of a Vordering that is not Vervangen, linked to it (or
+# to the Post it counts as), has a share or an amount other than 0. Niet meegeteld and minwerk Posten are not listed.
+# Values as in waarden. The result is an object with the list in posten.
+function Get-NooitAangerekend {
+    if ($Vingerafdruk -notmatch '^[0-9A-Fa-f]{64}\z') { Stop-Assistent "Niet gedaan: geef met -Vingerafdruk de getekende Offerte (SHA-256). $usage" }
+    $signedOn = [datetime]::MinValue
+    if (-not [datetime]::TryParseExact([string]$Datum, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$signedOn)) {
+        Stop-Assistent "Niet gedaan: geef met -Datum de datum van de handtekening (jjjj-mm-dd), zoals ze op de Offerte staat. $usage"
+    }
+    $fp = $Vingerafdruk.ToLowerInvariant()
+    $projectId = (Invoke-Change ("SELECT project_id FROM documenten WHERE vingerafdruk = " + (ConvertTo-SqlText $fp) + ";")).Trim()
+    if (-not $projectId) { Stop-Assistent "Niet gedaan: er is geen Document met vingerafdruk $Vingerafdruk." }
+    $w = Get-WaardenJson ([long]$projectId) | ConvertFrom-Json
+    $doc = @($w.documenten | Where-Object { $_ -and $_.vingerafdruk -eq $fp })[0]
+    $lines = @($doc.posten | Where-Object { $_ })
+    if ($doc.vordering -or $lines.Count -eq 0) { Stop-Assistent "Niet gedaan: Document $($fp.Substring(0, 12))... is geen Offerte met Posten." }
+    $from = $signedOn.AddMonths(12)
+    $result = [ordered]@{ document = $fp; getekend = $signedOn.ToString('yyyy-MM-dd'); vanaf = $from.ToString('yyyy-MM-dd'); posten = @() }
+    if ((Get-Date).Date -lt $from) {
+        $result.bericht = "Nog geen 12 maanden na de handtekening; vanaf $($result.vanaf) telt een Post op 0% als nooit aangerekend."
+    } else {
+        $book = Get-Aanrekeningen $w
+        foreach ($p in $lines) {
+            if (-not $p.meegeteld -or $p.soort -eq 'minwerk') { continue }
+            $root = Get-TopPost $book.posten ([long]$p.id)
+            $charges = @()
+            if ($book.aangerekend.ContainsKey($root)) { $charges = @($book.aangerekend[$root]) }
+            $charged = @($charges | Where-Object { ($null -ne $_.aandeel_bp -and $_.aandeel_bp -ne 0) -or ($null -ne $_.bedrag_cent -and $_.bedrag_cent -ne 0) })
+            if ($charged.Count -gt 0) { continue }
+            $result.posten += [pscustomobject][ordered]@{ id = $p.id; pagina = $p.pagina; nummer = $p.nummer; tekst = $p.tekst; prijs_cent = $p.prijs_cent
+                post_id = $root; vorderingsregels = $charges.Count; staat = 'nooit aangerekend' }
+        }
+    }
+    return [pscustomobject]$result
 }
 
 # A Vordering number as a sort key: 7 before 7.1 before 7.2 before 8.
@@ -2081,14 +2156,15 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
     }
 
     # Fouten: as stored, with the user's Afhandeling from the database.
-    $fouten = New-Blad 'Fouten' @(6, 30, 8, 40, 30, 14, 40, 30, 10)
+    $fouten = New-Blad 'Fouten' @(6, 30, 8, 12, 40, 30, 14, 40, 40, 30, 30, 10)
     Add-Rij $fouten @((New-XlText "Fouten $($info.code)" 'titel'))
-    Add-Rij $fouten @((New-XlText 'De Afhandeling is wat de gebruiker besliste; zeg het aan Claude, dan staat het in het volgende rapport.'))
-    Add-Rij $fouten @('Nr', 'Document', 'Pagina', 'Wat er staat', 'Juiste waarde', 'Bedrag', 'Waarom', 'Afhandeling', 'Correctie' | ForEach-Object { New-XlText $_ 'kop' })
+    Add-Rij $fouten @((New-XlText 'Zeker: de Documenten bewijzen het. Vermoeden: waarschijnlijk, de vraag erbij wacht op de gebruiker. De Afhandeling is wat de gebruiker besliste; zeg het aan Claude, dan staat het in het volgende rapport.'))
+    Add-Rij $fouten @('Nr', 'Document', 'Pagina', 'Zekerheid', 'Wat er staat', 'Juiste waarde', 'Bedrag', 'Waarom', 'Vraag', 'Antwoord', 'Afhandeling', 'Correctie' | ForEach-Object { New-XlText $_ 'kop' })
     foreach ($f in $foutList) {
         Add-Rij $fouten @((New-XlText ([string]$f.id)), (New-XlDocument $f.document $f.kopie), (New-XlText $(if ($null -ne $f.pagina) { [string]$f.pagina })),
-            (New-XlText $f.wat_er_staat), (New-XlText $f.juiste_waarde), (New-XlCent $f.bedrag_cent), (New-XlText $f.waarom), (New-XlText $f.afhandeling),
-            (New-XlText $(if ($null -ne $f.correctie_id) { [string]$f.correctie_id })))
+            (New-XlText $(if ($f.zekerheid -eq 'vermoeden') { 'Vermoeden' } else { 'Zeker' })),
+            (New-XlText $f.wat_er_staat), (New-XlText $f.juiste_waarde), (New-XlCent $f.bedrag_cent), (New-XlText $f.waarom), (New-XlText $f.vraag), (New-XlText $f.antwoord),
+            (New-XlText $f.afhandeling), (New-XlText $(if ($null -ne $f.correctie_id) { [string]$f.correctie_id })))
     }
 
     # Overzicht: the check first (XLS-05), the count of Niet meegeteld lines (XLS-04), then the totals.
@@ -2136,9 +2212,20 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
     }
     Add-Rij $overzicht @((New-XlText 'Facturen die meetellen' 'kop'), $(if ($exclKnown) { New-XlCent $fExcl 'vetbedrag' }), $(if ($vatKnown) { New-XlCent $fVat 'vetbedrag' }),
         $(if ($exclKnown -and $vatKnown) { New-XlCent ($fExcl + $fVat) 'vetbedrag' }))
-    $open = @($foutList | Where-Object { -not $_.afhandeling }).Count
-    $foutSum = [long]0; foreach ($f in $foutList) { if ($null -ne $f.bedrag_cent) { $foutSum += [long]$f.bedrag_cent } }
-    Add-Rij $overzicht @((New-XlText "Fouten: $($foutList.Count), waarvan $open zonder Afhandeling (zie Fouten)" 'kop'), (New-XlCent $foutSum 'vetbedrag'))
+    # EXP-16: Zeker and Vermoeden are counted apart, each with its own amount.
+    $certain = @($foutList | Where-Object { $_.zekerheid -ne 'vermoeden' })
+    $suspected = @($foutList | Where-Object { $_.zekerheid -eq 'vermoeden' })
+    $certainOpen = @($certain | Where-Object { -not $_.afhandeling }).Count
+    $suspectedOpen = @($suspected | Where-Object { -not $_.afhandeling })
+    $certainSum = [long]0; foreach ($f in $certain) { if ($null -ne $f.bedrag_cent) { $certainSum += [long]$f.bedrag_cent } }
+    # The Vermoeden amount is the open ones only: one that the user closed with an Afhandeling (for example "geen fout")
+    # is decided and adds nothing; it stays in the count and on Fouten.
+    $suspectedSum = [long]0; foreach ($f in $suspectedOpen) { if ($null -ne $f.bedrag_cent) { $suspectedSum += [long]$f.bedrag_cent } }
+    Add-Rij $overzicht @((New-XlText "Fouten Zeker: $($certain.Count), waarvan $certainOpen zonder Afhandeling (zie Fouten)" 'kop'), (New-XlCent $certainSum 'vetbedrag'))
+    Add-Rij $overzicht @((New-XlText "Fouten Vermoeden: $($suspected.Count), waarvan $($suspectedOpen.Count) open en $($suspected.Count - $suspectedOpen.Count) gesloten met Afhandeling; het bedrag is dat van de open (zie Fouten)" 'kop'), (New-XlCent $suspectedSum 'vetbedrag'))
+    foreach ($f in @($suspectedOpen | Sort-Object { $null -eq $_.bedrag_cent }, { -[Math]::Abs([long]$_.bedrag_cent) }, { [long]$_.id })) {
+        Add-Rij $overzicht @((New-XlText "Vermoeden $($f.id): $($f.vraag)"), $(if ($null -ne $f.bedrag_cent) { New-XlCent ([long]$f.bedrag_cent) }))
+    }
     return @($overzicht, $posten, $meermin, $facturen, $fouten)
 }
 
@@ -3283,22 +3370,34 @@ COMMIT;
         if (-not $Waarom -or -not $Waarom.Trim()) { Stop-Assistent "Niet gedaan: geef met -Waarom waarom het een Fout is. $usage" }
         $page = if ($Pagina) { [string](ConvertTo-Whole $Pagina 'Pagina') } else { 'NULL' }
         $amount = if ($Bedrag) { [string](ConvertTo-Whole $Bedrag 'Bedrag (in hele cent)') } else { 'NULL' }
+        # EXP-16: -Zekerheid zeker (the default) when every fact is in a Document or an Afspraak; vermoeden when one fact
+        # of the user is still needed, and then -Tekst is the question for him.
+        $level = if ($Zekerheid) { $Zekerheid } else { 'zeker' }
+        if (@('zeker', 'vermoeden') -cnotcontains $level) { Stop-Assistent "Niet gedaan: -Zekerheid '$level' kan niet; kies zeker of vermoeden. $usage" }
+        $question = if ($Tekst) { $Tekst.Trim() } else { '' }
+        if ($level -eq 'vermoeden' -and -not $question) { Stop-Assistent "Niet gedaan: een Vermoeden heeft een vraag aan de gebruiker; geef ze met -Tekst. $usage" }
+        if ($level -eq 'zeker' -and $question) { Stop-Assistent "Niet gedaan: een Zeker Fout heeft geen vraag; laat -Tekst weg, of kies -Zekerheid vermoeden. $usage" }
         $doc = (Invoke-Change ("SELECT id FROM documenten WHERE vingerafdruk = " + (ConvertTo-SqlText $Vingerafdruk.ToLowerInvariant()) + ";")).Trim()
         if (-not $doc) { Stop-Assistent "Niet gedaan: er is geen Document met vingerafdruk $Vingerafdruk." }
-        $same = "document_id = $doc AND pagina IS $page AND wat_er_staat = $(ConvertTo-SqlText $WatErStaat)"
-        $set = "juiste_waarde = $(ConvertTo-SqlText $(if ($Juist) { $Juist })), bedrag_cent = $amount, waarom = $(ConvertTo-SqlText $Waarom)"
-        $out = (Invoke-Change @"
-BEGIN IMMEDIATE;
-SELECT CASE WHEN EXISTS (SELECT 1 FROM fouten WHERE $same) THEN 'weer' ELSE 'nieuw' END;
-UPDATE fouten SET $set WHERE id = (SELECT min(id) FROM fouten WHERE $same);
-INSERT INTO fouten (document_id, pagina, wat_er_staat, juiste_waarde, bedrag_cent, waarom)
-  SELECT $doc, $page, $(ConvertTo-SqlText $WatErStaat), $(ConvertTo-SqlText $(if ($Juist) { $Juist })), $amount, $(ConvertTo-SqlText $Waarom)
-  WHERE NOT EXISTS (SELECT 1 FROM fouten WHERE $same);
-SELECT min(id) FROM fouten WHERE $same;
-COMMIT;
-"@).Trim() -split "`r?`n"
-        if ($out[0] -eq 'weer') { [Console]::Out.WriteLine("Fout $($out[1]) bestond al en is bijgewerkt; haar Afhandeling blijft.") }
-        else { [Console]::Out.WriteLine("Fout $($out[1]) opgeslagen.") }
+        $saved = Save-Fout $doc $page $WatErStaat $Juist $amount $Waarom $level $question
+        if ($saved[0] -eq 'weer') { [Console]::Out.WriteLine("Fout $($saved[1]) bestond al en is bijgewerkt; haar Afhandeling blijft.") }
+        else { [Console]::Out.WriteLine("Fout $($saved[1]) opgeslagen ($level).") }
+    }
+    'bevestig' {
+        # EXP-16: the user's answer to the question of a Vermoeden. It stores his answer (and the right value or amount he
+        # gave) and makes the Fout Zeker. When his answer shows it is no Fout, use afhandeling instead.
+        $foutId = ConvertTo-Whole $Fout 'Fout'
+        if (-not $Antwoord -or -not $Antwoord.Trim()) { Stop-Assistent "Niet gedaan: geef het antwoord van de gebruiker met -Antwoord. $usage" }
+        $amount = if ($Bedrag) { [string](ConvertTo-Whole $Bedrag 'Bedrag (in hele cent)') } else { 'NULL' }
+        # One statement checks and changes; the reason of a refusal is read after it.
+        $changed = (Invoke-Change ("UPDATE fouten SET zekerheid = 'zeker', antwoord = $(ConvertTo-SqlText $Antwoord.Trim()), " +
+            "juiste_waarde = coalesce($(ConvertTo-SqlText $(if ($Juist) { $Juist })), juiste_waarde), bedrag_cent = coalesce($amount, bedrag_cent) WHERE id = $foutId AND zekerheid = 'vermoeden'; SELECT changes();")).Trim()
+        if ($changed -ne '1') {
+            $level = (Invoke-Change "SELECT zekerheid FROM fouten WHERE id = $foutId;").Trim()
+            if (-not $level) { Stop-Assistent "Niet gedaan: er is geen Fout $foutId." }
+            Stop-Assistent "Niet gedaan: Fout $foutId is al Zeker. Er is niets veranderd."
+        }
+        [Console]::Out.WriteLine("Fout $foutId is nu Zeker: $($Antwoord.Trim())")
     }
     'afhandeling' {
         # What the user decided about a Fout (a decision: no re-read removes it).
@@ -3582,39 +3681,38 @@ COMMIT;
     }
     'nooitaangerekend' {
         # EXP-14: the Posten of a signed Offerte (-Vingerafdruk) that are at 0% in every Vordering 12 months after the
-        # signature (-Datum, from the Document): "nooit aangerekend", a point to ask, never a Fout. A Post counts as
-        # charged when a line of a Vordering that is not Vervangen, linked to it (or to the Post it counts as), has a
-        # share or an amount other than 0. Niet meegeteld and minwerk Posten are not listed. Values as in waarden.
-        if ($Vingerafdruk -notmatch '^[0-9A-Fa-f]{64}\z') { Stop-Assistent "Niet gedaan: geef met -Vingerafdruk de getekende Offerte (SHA-256). $usage" }
-        $signedOn = [datetime]::MinValue
-        if (-not [datetime]::TryParseExact([string]$Datum, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$signedOn)) {
-            Stop-Assistent "Niet gedaan: geef met -Datum de datum van de handtekening (jjjj-mm-dd), zoals ze op de Offerte staat. $usage"
+        # signature (-Datum, from the Document): "nooit aangerekend". This verb only lists; nooitbewaar stores them.
+        [Console]::Out.WriteLine((ConvertTo-Json (Get-NooitAangerekend) -Depth 6 -Compress))
+    }
+    'nooitbewaar' {
+        # EXP-14, EXP-16: the same list, each Post stored as a Vermoeden with its amount and the question for the user
+        # (a Post that is no longer wanted, or one that was forgotten). Run again, it updates the Fout it made (DB-09).
+        $listing = Get-NooitAangerekend
+        $docId = (Invoke-Change ("SELECT id FROM documenten WHERE vingerafdruk = " + (ConvertTo-SqlText $listing.document) + ";")).Trim()
+        $stored = @()
+        $kept = @()
+        foreach ($p in @($listing.posten)) {
+            $what =("Nooit aangerekend: $($p.nummer) $($p.tekst)").Replace('  ', ' ').Trim()
+            $page = if ($null -ne $p.pagina) { [string]$p.pagina } else { 'NULL' }
+            $amount = if ($null -ne $p.prijs_cent) { [string][long]$p.prijs_cent } else { 'NULL' }
+            $why = "Deze Post staat in de getekende Offerte, maar staat in geen enkele Vordering meer dan 0% aangerekend, ook niet 12 maanden na de handtekening ($($listing.getekend))."
+            $ask = "Is '$(("$($p.nummer) $($p.tekst)").Trim())' vervallen of vergeten aan te rekenen?"
+            $saved = Save-Fout $docId $page $what $null $amount $why 'vermoeden' $ask
+            $p | Add-Member -NotePropertyName fout -NotePropertyValue ([long]$saved[1])
+            $stored += $p
+            $kept += ConvertTo-SqlText $what
         }
-        $fp = $Vingerafdruk.ToLowerInvariant()
-        $projectId = (Invoke-Change ("SELECT project_id FROM documenten WHERE vingerafdruk = " + (ConvertTo-SqlText $fp) + ";")).Trim()
-        if (-not $projectId) { Stop-Assistent "Niet gedaan: er is geen Document met vingerafdruk $Vingerafdruk." }
-        $w = Get-WaardenJson ([long]$projectId) | ConvertFrom-Json
-        $doc = @($w.documenten | Where-Object { $_ -and $_.vingerafdruk -eq $fp })[0]
-        $lines = @($doc.posten | Where-Object { $_ })
-        if ($doc.vordering -or $lines.Count -eq 0) { Stop-Assistent "Niet gedaan: Document $($fp.Substring(0, 12))... is geen Offerte met Posten." }
-        $from = $signedOn.AddMonths(12)
-        $result = [ordered]@{ document = $fp; getekend = $signedOn.ToString('yyyy-MM-dd'); vanaf = $from.ToString('yyyy-MM-dd'); posten = @() }
-        if ((Get-Date).Date -lt $from) {
-            $result.bericht = "Nog geen 12 maanden na de handtekening; vanaf $($result.vanaf) telt een Post op 0% als nooit aangerekend."
-        } else {
-            $book = Get-Aanrekeningen $w
-            foreach ($p in $lines) {
-                if (-not $p.meegeteld -or $p.soort -eq 'minwerk') { continue }
-                $root = Get-TopPost $book.posten ([long]$p.id)
-                $charges = @()
-                if ($book.aangerekend.ContainsKey($root)) { $charges = @($book.aangerekend[$root]) }
-                $charged = @($charges | Where-Object { ($null -ne $_.aandeel_bp -and $_.aandeel_bp -ne 0) -or ($null -ne $_.bedrag_cent -and $_.bedrag_cent -ne 0) })
-                if ($charged.Count -gt 0) { continue }
-                $result.posten += [pscustomobject][ordered]@{ id = $p.id; pagina = $p.pagina; nummer = $p.nummer; tekst = $p.tekst; prijs_cent = $p.prijs_cent
-                    post_id = $root; vorderingsregels = $charges.Count; staat = 'nooit aangerekend' }
-            }
+        $listing.posten = $stored
+        # A Post that is charged since, or that falls away, closes its open never-charged Vermoeden (nobody answered it,
+        # no Afhandeling yet); the row stays, with the reason. Not before the 12 months have passed: then the list is empty.
+        $closed = '0'
+        if (-not $listing.bericht) {
+            $closed = (Invoke-Change ("UPDATE fouten SET afhandeling = 'gesloten door het script: de Post is inmiddels aangerekend of valt weg' " +
+                "WHERE document_id = $docId AND zekerheid = 'vermoeden' AND antwoord IS NULL AND afhandeling IS NULL AND substr(wat_er_staat, 1, 18) = 'Nooit aangerekend:' " +
+                "AND wat_er_staat NOT IN ($($kept -join ', ')); SELECT changes();")).Trim()
         }
-        [Console]::Out.WriteLine((ConvertTo-Json ([pscustomobject]$result) -Depth 6 -Compress))
+        $listing | Add-Member -NotePropertyName gesloten -NotePropertyValue ([long]$closed)
+        [Console]::Out.WriteLine((ConvertTo-Json $listing -Depth 6 -Compress))
     }
     'reken' {
         # EXP-03: the calculator for amounts that no stored line holds (a printed base, a sum of totals). -Bedrag: one

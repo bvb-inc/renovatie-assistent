@@ -226,7 +226,7 @@ SELECT group_concat(id || ':' || coalesce(antwoord, '-'), ',') FROM vragen;
 "@
 $r = Invoke-Werkmap 'vraag' @('-Vingerafdruk', $fpO, '-Tekst', 'Is de Offerte de laatste versie? ja / nee / weet niet')
 $after = Invoke-Sqlite "SELECT (SELECT user_version FROM pragma_user_version) || '|' || (SELECT group_concat(id || ':' || coalesce(antwoord, '-'), ',') FROM (SELECT * FROM vragen WHERE id <= 2 ORDER BY id)) || '|' || (SELECT max(id) FROM vragen) || '|' || (SELECT count(*) FROM sqlite_schema WHERE name = 'vragen_open');"
-Test-That 'DB-11 a layout 3 database is upgraded at the next verb: every question stays, the new one gets a new number' ($old.code -eq 0 -and $old.out -eq '1:weet niet,2:-' -and $r.code -eq 0 -and $r.out -match '^Vraag 3 opgeslagen' -and $after.out -eq '4|1:weet niet,2:-|3|1') "old=$($old.out) $($old.err) r=$(Show $r) after=$($after.out)"
+Test-That 'DB-11 a layout 3 database is upgraded at the next verb: every question stays, the new one gets a new number' ($old.code -eq 0 -and $old.out -eq '1:weet niet,2:-' -and $r.code -eq 0 -and $r.out -match '^Vraag 3 opgeslagen' -and $after.out -eq '5|1:weet niet,2:-|3|1') "old=$($old.out) $($old.err) r=$(Show $r) after=$($after.out)"
 
 # Review 1: the same text on the same row number of another table is another question (posten and vorderingsregels
 # count their rows apart). A made-up stored question on posten row <unclear> of the same Document, then the same text

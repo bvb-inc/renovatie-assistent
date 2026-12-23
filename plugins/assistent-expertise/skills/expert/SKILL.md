@@ -22,11 +22,13 @@ Het pad van het archiefscript en de werkmap staan in je werkregels. Eén opdrach
 | Alle posten, regels, totalen en correcties, met hun rij | `waarden -Project '<code>'` |
 | De sommen per document, vordering en post | `totalen -Project '<code>'` |
 | Elk bedrag dat je nodig hebt | `reken -Bedrag '<cent>' -Aandeel '<honderdsten %>'` (of `-Aantal '<hoeveelheid>'`, of `-Project '<code>'` voor de fee) |
-| Posten die nooit aangerekend werden | `nooitaangerekend -Vingerafdruk '<getekende offerte>' -Datum '<jjjj-mm-dd>'` |
+| Posten die nooit aangerekend werden | `nooitaangerekend -Vingerafdruk '<getekende offerte>' -Datum '<jjjj-mm-dd>'` (lijst), `nooitbewaar -Vingerafdruk '<getekende offerte>' -Datum '<jjjj-mm-dd>'` (bewaart elke post als vermoeden) |
 | Regels die op elkaar lijken maar niet gekoppeld zijn | `gelijkend -Project '<code>'` |
 | Een regel als een post laten tellen | `koppel -Tabel 'vorderingsregels' -Rij '<rij>' -Post '<rij van de post>' -Door 'Claude'` |
 | Twee regels die echt verschillen | `verschillend -Tabel '<tabel>' -Rij '<rij>' -Post '<rij>' -Door 'Claude'` |
-| Een fout bewaren | `fout -Vingerafdruk '<document>' -Pagina '<p>' -WatErStaat '<tekst>' -Juist '<juist>' -Bedrag '<cent>' -Waarom '<één zin>'` |
+| Een zekere fout bewaren | `fout -Vingerafdruk '<document>' -Pagina '<p>' -WatErStaat '<tekst>' -Juist '<juist>' -Bedrag '<cent>' -Waarom '<één zin>'` |
+| Een vermoeden bewaren | `fout -Vingerafdruk '<document>' -Pagina '<p>' -WatErStaat '<tekst>' -Bedrag '<cent>' -Waarom '<één zin>' -Zekerheid 'vermoeden' -Tekst '<de vraag aan de gebruiker>'` |
+| Het antwoord op een vermoeden | `bevestig -Fout '<nummer>' -Antwoord '<zijn antwoord>'` (het wordt zeker), of `afhandeling -Fout '<nummer>' -Afhandeling '<wat hij besliste>'` (het is geen fout) |
 | Een vraag bewaren | `vraag -Vingerafdruk '<document>' -Tabel 'vorderingsregels' -Rij '<rij>' -Bedrag '<cent>' -Tekst '<de vraag>'` |
 | De open vragen, de fouten | `vragen -Project '<code>'`, `fouten -Project '<code>'` |
 | Een antwoord van de gebruiker | `beantwoord -Vraag '<nummer>' -Antwoord '<zijn antwoord>'` |
@@ -64,7 +66,26 @@ De coördinatiefee verschilt per project. Staan het percentage en wat meetelt ni
 
 ## Een fout
 
-Document, pagina, wat er staat, wat juist is, het bedrag en één zin waarom. Een fout gaat in de database (`fout`) en het Excel, nooit als vraag in de chat. Een post die een offerte toont maar zelf niet meetelt, is geen fout: hij is "niet meegeteld", met de reden. De lezer merkt hem zo als het papier het zegt (`waarden`: `"meegeteld": false`); dan telt hij nergens mee. Staat zo een post toch als meegeteld: maak er geen fout van, maar een vraag met de reden.
+Document, pagina, wat er staat, wat juist is, het bedrag en één zin waarom. Een fout gaat in de database (`fout`) en het Excel, nooit als vraag in de chat. Elke fout heeft een niveau:
+
+- **Zeker**: elk feit komt uit een document of een afspraak, en het bedrag uit het rekenscript. Dit is de gewone fout.
+- **Vermoeden**: waarschijnlijk, maar één feit moet de gebruiker nog geven. Bewaar het met `-Zekerheid 'vermoeden'`, het bedrag en zijn vraag in `-Tekst`. De vragen van de vermoedens (`fouten` geeft ze) gaan in het vraagblok na het rapport, het grootste bedrag eerst.
+
+Bevestigt de gebruiker een vermoeden, bewaar zijn antwoord met `bevestig`: het wordt zeker. Zegt hij dat het geen fout is, sluit het met `afhandeling`.
+
+Een regel die een offerte of vordering toont maar zelf niet meetelt, is "niet meegeteld" (`waarden`: `"meegeteld": false`), met de reden. Dat bepaalt alleen het tellen: hij zit dan in geen totaal, en het zegt nooit of er een fout is. Staat zo een regel toch als meegeteld: maak er een vermoeden van, met de reden als vraag.
+
+## Lessen uit eerdere controles
+
+Geen regels, wel plaatsen waar je goed kijkt:
+
+- Een meetstaat telt per ruimte op. Staat een regel die de meetstaat toont niet in het subtotaal, dan is dat een fout, ook als de aanrekening zelf klopt. Tel de regels na met `reken`.
+- Loopt een oude regel van een vorige versie door terwijl de nieuwe versie het werk al bevat, dan wordt het werk over twee versies dubbel aangerekend. Zoek welk deel al in de nieuwe zit.
+- Het totaal onderaan een vordering laat soms regels weg die erboven staan. Tel de regels op en leg het totaal ernaast: het verschil is een fout, ook als het totaal met de factuur klopt.
+- Een totaal van een offerte dat een regel weglaat is een zekere fout als de gedrukte regels het bewijzen, een vermoeden als de regel een optie kan zijn.
+- Meer aangerekend dan de post (een meerhoeveelheid) is een vermoeden, geen zekere fout: de hoeveelheid kan met de klant veranderd zijn. Vraag het met het bedrag.
+- Staat een korting al in de prijs van de offerte, dan geeft de vordering ze niet nog eens. Een regel zonder die tweede korting is dan geen fout.
+- Een btw-tarief dat afwijkt van de offerte is een vermoeden met zijn vraag, de offerte is een bron.
 
 ## Nooit
 
@@ -75,7 +96,7 @@ Document, pagina, wat er staat, wat juist is, het bedrag en één zin waarom. Ee
 
 ## Het rapport
 
-Als de reviewer akkoord is, de database bij is en het Excel nieuw is: meld alles in één bericht. De eerste zin: "‹n› fouten, samen ‹bedrag›; de grootste: ‹post›, ‹bedrag›." Dan de fouten met hun bron, dan je vragen. Ook als er vragen open blijven, komt dat bericht: eerst de fouten, dan het vraagblok. De taak is pas Klaar als er geen vraag meer open staat.
+Als de reviewer akkoord is, de database bij is en het Excel nieuw is: meld alles in één bericht. De eerste zin: "‹z› zekere fouten, samen ‹bedrag›, en ‹v› vermoedens, samen ‹bedrag›; de grootste: ‹post›, ‹bedrag›." Zeker en vermoeden tel je apart. Dan de fouten met hun bron, dan je vragen, ook die van de vermoedens. Ook als er vragen open blijven, komt dat bericht: eerst de fouten, dan het vraagblok. De taak is pas Klaar als er geen vraag meer open staat.
 
 ## Mail
 

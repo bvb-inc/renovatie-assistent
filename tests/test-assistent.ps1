@@ -288,7 +288,18 @@ Test-That 'EXP-15 a share without what counts is refused' ($r.code -eq 1 -and (G
 # other tables did not change.
 $oldLayout = @'
 PRAGMA foreign_keys = OFF;
-DROP TABLE vorderingsregels; DROP TABLE vorderingen; DROP TABLE posten; DROP TABLE vragen;
+DROP TABLE vorderingsregels; DROP TABLE vorderingen; DROP TABLE posten; DROP TABLE vragen; DROP TABLE fouten;
+CREATE TABLE IF NOT EXISTS fouten (
+  id INTEGER PRIMARY KEY,
+  document_id INTEGER NOT NULL REFERENCES documenten (id),
+  pagina INTEGER,
+  wat_er_staat TEXT,
+  juiste_waarde TEXT,
+  bedrag_cent INTEGER,
+  waarom TEXT,
+  afhandeling TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS fouten_document ON fouten (document_id);
 CREATE TABLE IF NOT EXISTS posten (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   document_id INTEGER NOT NULL REFERENCES documenten (id),
@@ -363,6 +374,7 @@ INSERT INTO vorderingsregels (id, vordering_id, post_id, volgorde, nummer, tekst
 INSERT INTO facturen (id, document_id, vordering_id, nummer, excl_btw_cent, btw_cent) VALUES (1, 1, 2, 'F-1', 25000, 5250);
 INSERT INTO correcties (id, tabel, rij_id, veld, documentwaarde, eigen_waarde, datum, reden) VALUES (1, 'vorderingsregels', 1, 'aandeel_bp', '5000', '4000', '2026-03-02', 'pas 40% klaar');
 INSERT INTO vragen (id, soort, document_id, correctie_id, gegevens, gesteld_op) VALUES (1, 'correctie', 2, 1, '{}', '2026-03-03');
+INSERT INTO fouten (id, document_id, pagina, wat_er_staat, juiste_waarde, bedrag_cent, waarom, afhandeling) VALUES (1, 2, 1, '60% van 1.000,00', '50%', 10000, 'te veel aangerekend', 'besproken, ok'), (2, 3, NULL, 'Container', NULL, NULL, 'dubbel', NULL);
 -- Question numbers 2 to 7 were given before: the upgrade must never give them again.
 UPDATE sqlite_sequence SET seq = 7 WHERE name = 'vragen';
 '@
@@ -381,6 +393,7 @@ $oldColumns = [ordered]@{
     vorderingsregels = 'id, vordering_id, post_id, volgorde, nummer, tekst, aandeel_bp, bedrag_cent, btw_bp, pagina, gekoppeld_door'
     facturen = 'id, document_id, vordering_id, nummer, excl_btw_cent, btw_cent, telt_mee'
     correcties = 'id, tabel, rij_id, veld, documentwaarde, eigen_waarde, datum, reden, staat'; vragen = 'id, soort, document_id, correctie_id'
+    fouten = 'id, document_id, pagina, wat_er_staat, juiste_waarde, bedrag_cent, waarom, afhandeling'
 }
 function Get-AllRows { return (@($oldColumns.Keys | ForEach-Object { (Invoke-RawOut "SELECT '$_', $($oldColumns[$_]) FROM $_ ORDER BY id;").out }) -join "`n") }
 function New-OldDatabase([string]$extra = '') {
@@ -406,7 +419,7 @@ SELECT (SELECT group_concat(name || '=' || strict, ',') FROM (SELECT name, stric
   coalesce((SELECT group_concat(akkoord_id, ',') FROM posten), 'leeg') || '|' || (SELECT seq FROM sqlite_sequence WHERE name = 'vragen');
 "@).out
 $strict = 'categorieen=1,correcties=1,documenten=1,facturen=1,firmas=1,fouten=1,instellingen=1,klanten=1,namen=1,posten=1,projecten=1,rollen=1,totalen=1,verschillend=1,vorderingen=1,vorderingsregels=1,vragen=1'
-Test-That 'DB-11 after the upgrade: STRICT tables, both triggers, the indexes, text numbers, lines meegeteld, links whole, no Akkoord yet, question numbers kept' ($check -ceq "$strict|vordering_met_factuur,vordering_met_fase|posten_document,vorderingsregels_post,vorderingsregels_vordering,vragen_open|text,text,text|1,1,1|0|4|leeg|7") $check
+Test-That 'DB-11 after the upgrade: STRICT tables, both triggers, the indexes, text numbers, lines meegeteld, links whole, no Akkoord yet, question numbers kept' ($check -ceq "$strict|vordering_met_factuur,vordering_met_fase|posten_document,vorderingsregels_post,vorderingsregels_vordering,vragen_open|text,text,text|1,1,1|0|5|leeg|7") $check
 $r = Invoke-Werkmap 'akkoord' @('-Rij', '1', '-Vingerafdruk', ('a1' * 32))
 Test-That 'DB-11 after the upgrade the new verbs work on it (an Akkoord on a line that is no meerwerk is refused as such)' ($r.code -eq 1 -and $r.out -match 'geen meerwerk of minwerk') "code=$($r.code) out=$($r.out)"
 $err = (Invoke-RawOut "PRAGMA foreign_keys = ON; DELETE FROM vorderingen WHERE id = 1;").err + (Invoke-RawOut "PRAGMA foreign_keys = ON; DELETE FROM vorderingen WHERE id = 2;").err
@@ -418,12 +431,29 @@ $sqlOf = "SELECT group_concat(name || ':' || type || ':' || [notnull] || ':' || 
 $psi = New-Object Diagnostics.ProcessStartInfo $sqlite, "-batch `"$(Join-Path $fresh 'assistent.db')`""
 $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.UseShellExecute = $false
 $p = [Diagnostics.Process]::Start($psi)
-$layoutSql = "$sqlOf('vorderingen'); $sqlOf('vorderingsregels'); $sqlOf('posten'); $sqlOf('totalen'); $sqlOf('vragen'); SELECT group_concat([from] || ':' || [table] || ':' || coalesce([to], ''), ',') FROM pragma_foreign_key_list('posten'); " +
+$layoutSql = "$sqlOf('vorderingen'); $sqlOf('vorderingsregels'); $sqlOf('posten'); $sqlOf('totalen'); $sqlOf('vragen'); $sqlOf('fouten'); SELECT group_concat([from] || ':' || [table] || ':' || coalesce([to], ''), ',') FROM pragma_foreign_key_list('posten'); " +
     "SELECT sql FROM sqlite_schema WHERE name IN ('vordering_met_fase', 'vordering_met_factuur', 'vragen_open') ORDER BY name; SELECT replace(replace(sql, 'CREATE TABLE IF NOT EXISTS', 'CREATE TABLE'), '`"vragen`"', 'vragen') FROM sqlite_schema WHERE name = 'vragen';"
 $p.StandardInput.WriteLine($layoutSql); $p.StandardInput.Close()
 $freshLayout = $p.StandardOutput.ReadToEnd().Trim(); $p.WaitForExit()
 $upgradedLayout = (Invoke-RawOut $layoutSql).out
 Test-That 'DB-11 the upgraded tables have the layout of a new database' ($freshLayout -and $upgradedLayout -ceq $freshLayout) "fresh:`n$freshLayout`nupgraded:`n$upgradedLayout"
+# EXP-16, DB-11: a Fout stored before the upgrade is Zeker, without a question or an answer; a new database has the
+# columns and refuses another level.
+$levels = (Invoke-RawOut "SELECT group_concat(zekerheid || ':' || coalesce(vraag, '-') || ':' || coalesce(antwoord, '-') || ':' || coalesce(afhandeling, '-'), ',') FROM fouten;").out
+Test-That 'DB-11 EXP-16 every Fout of the older database is Zeker, with no question and no answer, its Afhandeling kept' ($levels -ceq 'zeker:-:-:besproken, ok,zeker:-:-:-') $levels
+$freshDb = Join-Path $fresh 'assistent.db'
+function Invoke-FreshSql([string]$sql) {
+    $psi = New-Object Diagnostics.ProcessStartInfo $sqlite, "-batch `"$freshDb`""
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
+    $p = [Diagnostics.Process]::Start($psi)
+    $p.StandardInput.WriteLine($sql); $p.StandardInput.Close()
+    $out = $p.StandardOutput.ReadToEnd(); $err = $p.StandardError.ReadToEnd(); $p.WaitForExit()
+    return @{ out = $out.Trim(); err = $err.Trim() }
+}
+$freshCols = (Invoke-FreshSql "SELECT group_concat(name || ':' || type || ':' || [notnull] || ':' || coalesce(dflt_value, ''), ',') FROM pragma_table_info('fouten') WHERE name IN ('zekerheid', 'vraag', 'antwoord');").out
+Test-That 'DB-11 EXP-16 a new database: fouten has the level (default zeker), the question and the answer' ($freshCols -ceq "zekerheid:TEXT:1:'zeker',vraag:TEXT:0:,antwoord:TEXT:0:") $freshCols
+$bad = Invoke-FreshSql "INSERT INTO documenten (id, project_id, vingerafdruk) VALUES (1, 1, 'x'); INSERT INTO fouten (document_id, zekerheid) VALUES (1, 'misschien');"
+Test-That 'DB-11 EXP-16 the database refuses a level other than zeker or vermoeden' ($bad.err -match 'CHECK') $bad.err
 $r = Invoke-Werkmap 'controle'
 Test-That 'DB-11 a second verb finds the database current and changes nothing' ($r.code -eq 0 -and (Get-AllRows) -ceq $before) "code=$($r.code) out=$($r.out)"
 # Two verbs at once on an older database: both see the older layout while a third program holds the write lock; one
@@ -444,7 +474,7 @@ Start-Sleep -Seconds 5
 $holder.StandardInput.WriteLine('COMMIT;'); $holder.StandardInput.Close(); $holder.WaitForExit()
 $jobs | ForEach-Object { $_.WaitForExit() }
 $outs = @(1..2 | ForEach-Object { [IO.File]::ReadAllText((Join-Path $base "samen-$_.out")) }) -join ' / '
-Test-That 'DB-11 two verbs at once on an older database: both work, it is upgraded once, every row stays' (($jobs | Where-Object { $_.ExitCode -ne 0 }).Count -eq 0 -and (Get-AllRows) -ceq $before -and (Invoke-RawOut 'SELECT user_version FROM pragma_user_version;').out -eq '4') $outs
+Test-That 'DB-11 two verbs at once on an older database: both work, it is upgraded once, every row stays' (($jobs | Where-Object { $_.ExitCode -ne 0 }).Count -eq 0 -and (Get-AllRows) -ceq $before -and (Invoke-RawOut 'SELECT user_version FROM pragma_user_version;').out -eq '5') $outs
 # An older database whose rows the new layout refuses (Vordering number 0, -3, 1234567): the upgrade stops before it
 # starts, names those Vorderingen in one Dutch line, and changes nothing.
 $err = New-OldDatabase ("INSERT INTO documenten (id, project_id, vingerafdruk) VALUES (9, 1, 'e5e5'), (10, 1, 'f6f6'), (11, 1, 'a7a7'); " +
