@@ -220,10 +220,91 @@ $r = Invoke-Werkmap 'nooitbewaar' @('-Vingerafdruk', $fpO, '-Datum', $signed)
 $rand = @(Get-Fouten | Where-Object { $_.wat_er_staat -match 'Dakrand' })
 Test-That 'EXP-14 nooitbewaar never touches a Vermoeden the user already decided' ($rand.Count -eq 1 -and $rand[0].afhandeling -eq 'Wordt nog aangerekend') ($rand | ConvertTo-Json -Compress)
 
+# ---- EXP-14 (TASK-35): the report (excel) stores the never-billed Posten itself; the Expert calls no verb for it.
+# Made-up Project: Offerte A (24 months old) has a charged Post, a never-charged Post and a Niet meegeteld Post; Offerte B (24
+# months old) is charged by no Vordering at all; Offerte C is 3 months old; Offerte D has a month as its date.
+$p35 = 'TS35-PRO'
+[void](Invoke-Werkmap 'project' @('-Klant', $k, '-Naam', 'Dakwerken', '-Code', $p35))
+$d24 = (Get-Date).AddMonths(-24).ToString('yyyy-MM-dd'); $d13 = (Get-Date).AddMonths(-13).ToString('yyyy-MM-dd'); $d3 = (Get-Date).AddMonths(-3).ToString('yyyy-MM-dd')
+$fpA = 'c1' * 32; $fpB = 'c2' * 32; $fpC = 'c3' * 32; $fpD = 'c4' * 32; $fpVA = 'c5' * 32
+[void](Invoke-Werkmap 'document' @('-Project', $p35, '-Vingerafdruk', $fpA, '-Kopie', 'Offertes\offerte-dak.pdf', '-Datum', $d24))
+[void](Invoke-Werkmap 'document' @('-Project', $p35, '-Vingerafdruk', $fpB, '-Kopie', 'Offertes\offerte-tuin.pdf', '-Datum', $d24))
+[void](Invoke-Werkmap 'document' @('-Project', $p35, '-Vingerafdruk', $fpC, '-Kopie', 'Offertes\offerte-recent.pdf', '-Datum', $d3))
+[void](Invoke-Werkmap 'document' @('-Project', $p35, '-Vingerafdruk', $fpD, '-Kopie', 'Offertes\offerte-maand.pdf', '-Datum', $d24))
+[void](Invoke-Werkmap 'document' @('-Project', $p35, '-Vingerafdruk', $fpVA, '-Kopie', 'Vorderingen\vordering-dak.pdf', '-Datum', $d13))
+function Get-Posten35([string]$fp, [string]$text) { return "{ `"vingerafdruk`": `"$fp`", `"posten`": [ { `"pagina`": 1, `"nummer`": `"1`", `"tekst`": `"$text`", `"prijs_cent`": 70000, `"btw_bp`": 600 }, { `"pagina`": 1, `"nummer`": `"2`", `"tekst`": `"Dakgoot`", `"prijs_cent`": 135000, `"btw_bp`": 600 }, { `"pagina`": 2, `"nummer`": `"3`", `"tekst`": `"Optie zonnewering`", `"prijs_cent`": 90000, `"btw_bp`": 600, `"meegeteld`": false, `"waarom_niet`": `"optie`" } ] }" }
+[void](Save-Lezing (Get-Posten35 $fpA 'Kelderdeur'))
+[void](Save-Lezing (Get-Posten35 $fpB 'Tuinhuis'))
+[void](Save-Lezing (Get-Posten35 $fpC 'Dakraam'))
+[void](Save-Lezing (Get-Posten35 $fpD 'Veranda'))
+[void](Save-Lezing "{ `"vingerafdruk`": `"$fpVA`", `"vordering`": { `"project`": `"$p35`", `"nummer`": 1, `"datum`": `"$d13`", `"regels`": [ { `"pagina`": 1, `"nummer`": `"2`", `"tekst`": `"Dakgoot`", `"aandeel_bp`": 5000, `"bedrag_cent`": 67500, `"btw_bp`": 600 }, { `"pagina`": 1, `"nummer`": `"9`", `"tekst`": `"Dakgoot veranda`", `"aandeel_bp`": 5000, `"bedrag_cent`": 67500, `"btw_bp`": 600 } ] } }")
+$wv = Get-Json (Invoke-Werkmap 'waarden' @('-Project', $p35))
+[void](Invoke-Werkmap 'koppel' @('-Tabel', 'vorderingsregels', '-Rij', (Get-Id $fpVA '2'), '-Post', (Get-Id $fpA '2'), '-Door', 'Claude'))
+[void](Invoke-Werkmap 'koppel' @('-Tabel', 'vorderingsregels', '-Rij', (Get-Id $fpVA '9'), '-Post', (Get-Id $fpD '2'), '-Door', 'Claude'))
+function Get-Fouten35 { return @((Get-Json (Invoke-Werkmap 'fouten' @('-Project', $p35))) | Where-Object { $_ }) }
+function Get-Nooit35 { return @(Get-Fouten35 | Where-Object { $_.wat_er_staat -match '^Nooit aangerekend' }) }
+$sqlite = $env:ASSISTENT_SQLITE3
+[void](& $sqlite (Join-Path $w 'assistent.db') "UPDATE documenten SET datum = '$((Get-Date).AddMonths(-24).ToString('yyyy-MM'))' WHERE vingerafdruk = '$fpD';")
+$xlsx35 = Join-Path $w 'rapport35.xlsx'
+Test-That 'EXP-14 setup: before the report nothing is stored' (@(Get-Nooit35).Count -eq 0) ''
+$r = Invoke-Werkmap 'controle' @('-Project', $p35)
+Test-That 'EXP-14 a reading verb (controle) stores nothing' (@(Get-Nooit35).Count -eq 0) (Show $r)
+$r = Invoke-Werkmap 'excel' @('-Project', $p35, '-Bestand', $xlsx35)
+$nooit = @(Get-Nooit35)
+$kelder = @($nooit | Where-Object { $_.wat_er_staat -match 'Kelderdeur' })
+Test-That 'EXP-14 excel stores the never-charged Post of a charged Offerte as a Vermoeden with amount and question, no verb called' (
+    $r.code -eq 0 -and $kelder.Count -eq 1 -and $kelder[0].zekerheid -eq 'vermoeden' -and $kelder[0].bedrag_cent -eq 70000 -and $kelder[0].vraag -match 'Kelderdeur' -and $kelder[0].pagina -eq 1) "$(Show $r) $($nooit | ConvertTo-Json -Compress)"
+Test-That 'EXP-14 excel says how many it stored' ($r.out -match 'Nooit aangerekend: \d+ Post' -and $r.out -match 'Vermoeden') (Show $r)
+Test-That 'EXP-14 excel stores no charged Post and no Niet meegeteld Post: only the Kelderdeur and the Veranda' (@($nooit | Where-Object { $_.wat_er_staat -match 'Dakgoot|zonnewering' }).Count -eq 0 -and $nooit.Count -eq 2) ($nooit | ConvertTo-Json -Compress)
+Test-That 'EXP-14 excel stores nothing for an Offerte no Vordering charges at all (nothing says it was signed)' (@($nooit | Where-Object { $_.wat_er_staat -match 'Tuinhuis' }).Count -eq 0) ($nooit | ConvertTo-Json -Compress)
+Test-That 'EXP-14 excel stores nothing less than 12 months after the Document date' (@($nooit | Where-Object { $_.wat_er_staat -match 'Dakraam' }).Count -eq 0) ($nooit | ConvertTo-Json -Compress)
+$veranda = @($nooit | Where-Object { $_.wat_er_staat -match 'Veranda' })
+Test-That 'EXP-14 a month as Document date is read as its last day: that Offerte is checked' ($veranda.Count -eq 1 -and $veranda[0].bedrag_cent -eq 70000) ($nooit | ConvertTo-Json -Compress)
+$text35 = (Invoke-Ps $Lees @($xlsx35, '-MaxTekens', '200000')).out
+Test-That 'EXP-14 the stored Vermoeden is in the Excel file with its question' ($text35 -match 'Nooit aangerekend: 1 Kelderdeur' -and $text35 -match "Is '1 Kelderdeur' vervallen of vergeten aan te rekenen\?") $text35
+[void](Invoke-Werkmap 'excel' @('-Project', $p35, '-Bestand', $xlsx35))
+Test-That 'EXP-14 excel run again stores no second Fout' (@(Get-Nooit35 | Where-Object { $_.wat_er_staat -match 'Kelderdeur' }).Count -eq 1) ''
+[void](Invoke-Werkmap 'afhandeling' @('-Fout', $kelder[0].id, '-Afhandeling', 'Wordt nog aangerekend'))
+[void](Invoke-Werkmap 'excel' @('-Project', $p35, '-Bestand', $xlsx35))
+$kelder = @(Get-Nooit35 | Where-Object { $_.wat_er_staat -match 'Kelderdeur' })
+Test-That 'EXP-14 DB-09 excel run again keeps the Afhandeling of the user' ($kelder.Count -eq 1 -and $kelder[0].afhandeling -eq 'Wordt nog aangerekend') ($kelder | ConvertTo-Json -Compress)
+
+# TASK-35 fix round: two Posten with the same text on one page are two Fouten; only an Offerte is checked (a meetstaat is not);
+# an Offerte with no date is named, not skipped. Offerte E: two Balken lines without a number, one charged Dakgoot.
+$fpE = 'd1' * 32; $fpF = 'd2' * 32; $fpG = 'd3' * 32; $fpVE = 'd4' * 32
+[void](Invoke-Werkmap 'document' @('-Project', $p35, '-Vingerafdruk', $fpE, '-Kopie', 'Offertes\2024-01-05 - Offerte Balken.pdf', '-Datum', $d24))
+[void](Invoke-Werkmap 'document' @('-Project', $p35, '-Vingerafdruk', $fpF, '-Kopie', 'Offertes\2024-01-05 - Meetstaat Afwerking.pdf', '-Datum', $d24))
+[void](Invoke-Werkmap 'document' @('-Project', $p35, '-Vingerafdruk', $fpG, '-Kopie', 'Offertes\Offerte Zonder Datum.pdf'))
+[void](Invoke-Werkmap 'document' @('-Project', $p35, '-Vingerafdruk', $fpVE, '-Kopie', 'Vorderingen\vordering-balken.pdf', '-Datum', $d13))
+[void](Save-Lezing "{ `"vingerafdruk`": `"$fpE`", `"posten`": [ { `"pagina`": 3, `"tekst`": `"Balken - Profielstaal`", `"prijs_cent`": 436919, `"btw_bp`": 600 }, { `"pagina`": 3, `"tekst`": `"Balken - Profielstaal`", `"prijs_cent`": 109682, `"btw_bp`": 600 }, { `"pagina`": 3, `"nummer`": `"9`", `"tekst`": `"Dakgoot`", `"prijs_cent`": 50000, `"btw_bp`": 600 } ] }")
+[void](Save-Lezing "{ `"vingerafdruk`": `"$fpF`", `"posten`": [ { `"pagina`": 1, `"nummer`": `"1`", `"tekst`": `"Gyproc`", `"prijs_cent`": 11100, `"btw_bp`": 600 }, { `"pagina`": 1, `"nummer`": `"2`", `"tekst`": `"Stijlwand`", `"prijs_cent`": 22200, `"btw_bp`": 600 } ] }")
+[void](Save-Lezing "{ `"vingerafdruk`": `"$fpG`", `"posten`": [ { `"pagina`": 1, `"nummer`": `"1`", `"tekst`": `"Pomp`", `"prijs_cent`": 33300, `"btw_bp`": 600 }, { `"pagina`": 1, `"nummer`": `"2`", `"tekst`": `"Put`", `"prijs_cent`": 44400, `"btw_bp`": 600 } ] }")
+[void](Save-Lezing "{ `"vingerafdruk`": `"$fpVE`", `"vordering`": { `"project`": `"$p35`", `"nummer`": 2, `"datum`": `"$d13`", `"regels`": [ { `"pagina`": 1, `"nummer`": `"9`", `"tekst`": `"Dakgoot`", `"aandeel_bp`": 10000, `"bedrag_cent`": 50000, `"btw_bp`": 600 }, { `"pagina`": 1, `"nummer`": `"11`", `"tekst`": `"Gyproc`", `"aandeel_bp`": 10000, `"bedrag_cent`": 11100, `"btw_bp`": 600 }, { `"pagina`": 1, `"nummer`": `"12`", `"tekst`": `"Pomp`", `"aandeel_bp`": 10000, `"bedrag_cent`": 33300, `"btw_bp`": 600 } ] } }")
+$wv = Get-Json (Invoke-Werkmap 'waarden' @('-Project', $p35))
+[void](Invoke-Werkmap 'koppel' @('-Tabel', 'vorderingsregels', '-Rij', (Get-Id $fpVE '9'), '-Post', (Get-Id $fpE '9'), '-Door', 'Claude'))
+[void](Invoke-Werkmap 'koppel' @('-Tabel', 'vorderingsregels', '-Rij', (Get-Id $fpVE '11'), '-Post', (Get-Id $fpF '1'), '-Door', 'Claude'))
+[void](Invoke-Werkmap 'koppel' @('-Tabel', 'vorderingsregels', '-Rij', (Get-Id $fpVE '12'), '-Post', (Get-Id $fpG '1'), '-Door', 'Claude'))
+$r = Invoke-Werkmap 'excel' @('-Project', $p35, '-Bestand', $xlsx35)
+$balken = @(Get-Nooit35 | Where-Object { $_.wat_er_staat -match 'Balken' })
+Test-That 'EXP-14 two Posten with the same text on one page are two Fouten, each with its own amount' ($r.code -eq 0 -and $balken.Count -eq 2 -and (@($balken | ForEach-Object { $_.bedrag_cent } | Sort-Object) -join ',') -eq '109682,436919') "$(Show $r) $($balken | ConvertTo-Json -Compress)"
+[void](Invoke-Werkmap 'excel' @('-Project', $p35, '-Bestand', $xlsx35))
+Test-That 'EXP-14 the two same-text Fouten stay two when the report runs again' (@(Get-Nooit35 | Where-Object { $_.wat_er_staat -match 'Balken' }).Count -eq 2) ''
+Test-That 'EXP-14 excel says it stored 4 (Kelderdeur, Veranda, 2 Balken)' ($r.out -match 'Nooit aangerekend: (\d+) Post' -and [int]$Matches[1] -eq 4) (Show $r)
+Test-That 'EXP-14 a meetstaat is no Offerte: its never-charged Post is not stored' (@(Get-Nooit35 | Where-Object { $_.wat_er_staat -match 'Stijlwand' }).Count -eq 0) ($r.out)
+Test-That 'EXP-14 an Offerte with no date is named in the output, not stored, not skipped silently' ($r.out -match 'zonder datum' -and $r.out -match 'Offerte Zonder Datum' -and @(Get-Nooit35 | Where-Object { $_.wat_er_staat -match 'Put' }).Count -eq 0) (Show $r)
+# A locked report: nothing is stored and nothing is written (the check of the open file comes first).
+$lock = [IO.File]::Open($xlsx35, 'Open', 'ReadWrite', 'None')
+$before = @(Get-Fouten35).Count
+$r = Invoke-Werkmap 'excel' @('-Project', $p35, '-Bestand', $xlsx35)
+$lock.Close()
+Test-That 'EXP-14 a locked report file leaves the database as it was' ($r.code -eq 1 -and $r.out -match 'Bezet' -and @(Get-Fouten35).Count -eq $before) (Show $r)
+
 # ---- AC: the texts. In the repository the requirements, glossary and decision are checked too; the public package has only package\.
 $repo = Join-Path $PSScriptRoot '..\..'
 $skill = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\plugins\assistent-expertise\skills\expert\SKILL.md'), [Text.Encoding]::UTF8)
-Test-That 'EXP-16 the Expert text names the two levels and the verbs that store and answer them' ($skill -match 'Zeker' -and $skill -match 'Vermoeden' -and $skill -match '`bevestig ' -and $skill -match '`nooitbewaar ' -and $skill -match '-Zekerheid') ''
+Test-That 'EXP-16 the Expert text names the two levels and the verbs that store and answer them' ($skill -match 'Zeker' -and $skill -match 'Vermoeden' -and $skill -match '`bevestig ' -and $skill -match '-Zekerheid') ''
+Test-That 'EXP-14 one way only: the Expert text names no verb for the never-charged list' ($skill -notmatch 'nooitbewaar' -and $skill -notmatch 'nooitaangerekend') ''
+Test-That 'EXP-14 the Expert text says the report script stores the never-charged Posten itself, no verb to call' ($skill -match 'bewaart daarbij zelf de posten die nooit aangerekend werden' -and $skill -match 'jij roept daar geen opdracht voor aan') ''
 Test-That 'EXP-16 the Expert text says a Niet meegeteld line only decides the counting, never whether it is a Fout' ($skill -match 'alleen het tellen' -and $skill -match 'nooit of er een fout is') ''
 $skillLessons = @(
     @('a meetstaat line left out of a subtotal', 'meetstaat[^.]*subtotaal'),

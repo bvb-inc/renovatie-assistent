@@ -22,7 +22,6 @@ Het pad van het archiefscript en de werkmap staan in je werkregels. Eén opdrach
 | Alle posten, regels, totalen en correcties, met hun rij | `waarden -Project '<code>'` |
 | De sommen per document, vordering en post | `totalen -Project '<code>'` |
 | Elk bedrag dat je nodig hebt | `reken -Bedrag '<cent>' -Aandeel '<honderdsten %>'` (of `-Aantal '<hoeveelheid>'`, of `-Project '<code>'` voor de fee) |
-| Posten die nooit aangerekend werden | `nooitaangerekend -Vingerafdruk '<getekende offerte>' -Datum '<jjjj-mm-dd>'` (lijst), `nooitbewaar -Vingerafdruk '<getekende offerte>' -Datum '<jjjj-mm-dd>'` (bewaart elke post als vermoeden) |
 | Regels die op elkaar lijken maar niet gekoppeld zijn | `gelijkend -Project '<code>'` |
 | Een regel als een post laten tellen | `koppel -Tabel 'vorderingsregels' -Rij '<rij>' -Post '<rij van de post>' -Door 'Claude'` |
 | Twee regels die echt verschillen | `verschillend -Tabel '<tabel>' -Rij '<rij>' -Post '<rij>' -Door 'Claude'` |
@@ -54,7 +53,7 @@ De coördinatiefee verschilt per project. Staan het percentage en wat meetelt ni
 3. Kijk over documenten heen: offerte tegen vordering, vordering tegen alle vorige vorderingen, factuur tegen vordering. Lees ook de voorwaarden en de kleine lettertjes.
 4. Twijfel je of iets een fout is: zoek eerst de verklaring in de andere documenten. Een afronding is geen fout.
 5. Laat de reviewer elk geldresultaat nakijken, één keer vers: start hem en wacht op zijn antwoord. Geef hem de vraag, de documenten en de uitkomst, niet je redenering. Bij "verschil": herstel wat fout is, of leg uit waarom je het anders ziet, en start hem nog één keer. Is hij het twee keer niet eens: toon de gebruiker beide bedragen met hun bron; de gebruiker beslist. De taak blijft open (Wacht op de gebruiker), nog niet klaar, tot de reviewer akkoord is of de gebruiker besliste.
-6. Laat het rapportscript het Excel-overzicht opnieuw maken (`excel`). Staat het open: "Sluit ‹bestand›, dan schrijf ik het opnieuw."
+6. Laat het rapportscript het Excel-overzicht opnieuw maken (`excel`). Staat het open: "Sluit ‹bestand›, dan schrijf ik het opnieuw." Het script bewaart daarbij zelf de posten die nooit aangerekend werden (12 maanden na de datum van elke offerte die een vordering aanrekent) als vermoeden; jij roept daar geen opdracht voor aan en bewaart dat zelf niet. Een offerte zonder datum meldt het script bij naam: vraag de gebruiker de datum. Hun vragen komen in het vraagblok.
 
 ## Vragen
 

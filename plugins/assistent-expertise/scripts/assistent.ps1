@@ -8,7 +8,7 @@
 # Names (plan section 11, ADR 0011): every name, Projectcode and approved Alias is a search key in namen; zoek answers
 # gevonden (exact only), twijfel (with candidates, never picked) or nieuw, as one JSON line; zoeklijst does many at once.
 # Calculator (EXP-03): reken and totalen give every amount in whole cents, from the values of waarden (the user's
-# Correctie wins); nooitaangerekend lists the Posten never charged and nooitbewaar stores each as a Vermoeden (EXP-14);
+# Correctie wins); nooitaangerekend lists the Posten never charged and nooitbewaar stores each as a Vermoeden (EXP-14); excel stores them itself for every Offerte a Vordering charges;
 # tel sizes a reading job (DLG-01). A Fout has a level, Zeker or Vermoeden with its question; bevestig makes it Zeker (EXP-16).
 # Archivaris (plan section 7): hoofdmap stores the Hoofdmap; zoekronde copies nothing and returns the inventory;
 # kopieer copies an approved list, one row per copy; opruimen removes the unpack folder of a search run.
@@ -90,7 +90,7 @@ $usage = "Gebruik: assistent.ps1 <opdracht> -Werkmap '<werkmap>' ...; opdrachten
     "gelijkend -Project; verschillend -Tabel -Rij -Post -Door; controle [-Project]; " +
     "reken -Bedrag <cent[;cent...]> [-Aandeel <honderdsten %> | -Aantal <hoeveelheid, punt, max 3 decimalen> | -Project <code: zijn coordinatiefee>]; totalen -Project; " +
     "nooitaangerekend -Vingerafdruk <getekende offerte> -Datum <handtekening jjjj-mm-dd>; nooitbewaar (dezelfde -Vingerafdruk en -Datum; bewaart elke Post als Vermoeden); " +
-    "tel -Bestand <lijst: JSON-lijst of een pad per regel>; excel -Project <code> [-Bestand <volledig pad .xlsx>]; " +
+    "tel -Bestand <lijst: JSON-lijst of een pad per regel>; excel -Project <code> [-Bestand <volledig pad .xlsx>] (bewaart eerst zelf de nooit aangerekende Posten van elke Offerte die een Vordering aanrekent); " +
     "hoofdmap -Map <volledig pad>; zoekronde -Project <code> (kopieert niets); opruimen -Project <code>; " +
     "kopieer -Project <code> -Lijst <een bestand per regel: bron|Categorie|type|nr|opmerking|datum|foto ja|firma>; " +
     "start (de startcontrole); leegmaken -Bestand <lijst van de startcontrole>; herstel (een beschadigde database, na ja)."
@@ -1980,24 +1980,96 @@ function Get-NooitAangerekend {
     $doc = @($w.documenten | Where-Object { $_ -and $_.vingerafdruk -eq $fp })[0]
     $lines = @($doc.posten | Where-Object { $_ })
     if ($doc.vordering -or $lines.Count -eq 0) { Stop-Assistent "Niet gedaan: Document $($fp.Substring(0, 12))... is geen Offerte met Posten." }
+    return Get-NooitLijst $w (Get-Aanrekeningen $w) $doc $signedOn
+}
+
+# The list of one Offerte (a Document of waarden) for the signature date $signedOn. geteld: the Posten that count;
+# aangerekend: how many of them a Vordering charges (an Offerte no Vordering charges at all is no proof of a signature).
+function Get-NooitLijst($w, $book, $doc, [datetime]$signedOn) {
     $from = $signedOn.AddMonths(12)
-    $result = [ordered]@{ document = $fp; getekend = $signedOn.ToString('yyyy-MM-dd'); vanaf = $from.ToString('yyyy-MM-dd'); posten = @() }
+    $result = [ordered]@{ document = $doc.vingerafdruk; getekend = $signedOn.ToString('yyyy-MM-dd'); vanaf = $from.ToString('yyyy-MM-dd'); posten = @(); geteld = 0; aangerekend = 0 }
     if ((Get-Date).Date -lt $from) {
         $result.bericht = "Nog geen 12 maanden na de handtekening; vanaf $($result.vanaf) telt een Post op 0% als nooit aangerekend."
     } else {
-        $book = Get-Aanrekeningen $w
-        foreach ($p in $lines) {
+        $all = @($doc.posten | Where-Object { $_ })
+        foreach ($p in $all) {
             if (-not $p.meegeteld -or $p.soort -eq 'minwerk') { continue }
+            $result.geteld++
             $root = Get-TopPost $book.posten ([long]$p.id)
             $charges = @()
             if ($book.aangerekend.ContainsKey($root)) { $charges = @($book.aangerekend[$root]) }
             $charged = @($charges | Where-Object { ($null -ne $_.aandeel_bp -and $_.aandeel_bp -ne 0) -or ($null -ne $_.bedrag_cent -and $_.bedrag_cent -ne 0) })
-            if ($charged.Count -gt 0) { continue }
+            if ($charged.Count -gt 0) { $result.aangerekend++; continue }
+            # Another line with the same page, number and text is another Post: its Fout carries the Post id, so both stay.
+            $same = @($all | Where-Object { $_.pagina -eq $p.pagina -and $_.nummer -eq $p.nummer -and $_.tekst -eq $p.tekst }).Count
             $result.posten += [pscustomobject][ordered]@{ id = $p.id; pagina = $p.pagina; nummer = $p.nummer; tekst = $p.tekst; prijs_cent = $p.prijs_cent
-                post_id = $root; vorderingsregels = $charges.Count; staat = 'nooit aangerekend' }
+                post_id = $root; vorderingsregels = $charges.Count; staat = 'nooit aangerekend'; dubbel = ($same -gt 1) }
         }
     }
     return [pscustomobject]$result
+}
+
+# EXP-14, EXP-16: stores each Post of a list as a Vermoeden with its amount and the question for the user (a Post that is
+# no longer wanted, or one that was forgotten). Run again, it updates the Fout it made (DB-09). A Post that is charged
+# since, or that falls away, closes its open never-charged Vermoeden (nobody answered it, no Afhandeling yet); the row
+# stays, with the reason. Not before the 12 months have passed: then the list is empty. Returns the list, with in each
+# Post the Fout it made, and gesloten.
+function Save-NooitLijst($listing) {
+    $docId = (Invoke-Change ("SELECT id FROM documenten WHERE vingerafdruk = " + (ConvertTo-SqlText $listing.document) + ";")).Trim()
+    $stored = @()
+    $kept = @()
+    foreach ($p in @($listing.posten)) {
+        $what = ("Nooit aangerekend: $($p.nummer) $($p.tekst)").Replace('  ', ' ').Trim()
+        if ($p.dubbel) { $what += " (Post $($p.id))" }
+        $page = if ($null -ne $p.pagina) { [string]$p.pagina } else { 'NULL' }
+        $amount = if ($null -ne $p.prijs_cent) { [string][long]$p.prijs_cent } else { 'NULL' }
+        $why = "Deze Post staat in de getekende Offerte, maar staat in geen enkele Vordering meer dan 0% aangerekend, ook niet 12 maanden na de handtekening ($($listing.getekend))."
+        $ask = "Is '$(("$($p.nummer) $($p.tekst)").Trim())' vervallen of vergeten aan te rekenen?"
+        $saved = Save-Fout $docId $page $what $null $amount $why 'vermoeden' $ask
+        $p | Add-Member -NotePropertyName fout -NotePropertyValue ([long]$saved[1])
+        $stored += $p
+        $kept += ConvertTo-SqlText $what
+    }
+    $listing.posten = $stored
+    $closed = '0'
+    if (-not $listing.bericht) {
+        $notIn = if ($kept.Count -gt 0) { " AND wat_er_staat NOT IN ($($kept -join ', '))" } else { '' }
+        $closed = (Invoke-Change ("UPDATE fouten SET afhandeling = 'gesloten door het script: de Post is inmiddels aangerekend of valt weg' " +
+            "WHERE document_id = $docId AND zekerheid = 'vermoeden' AND antwoord IS NULL AND afhandeling IS NULL AND substr(wat_er_staat, 1, 18) = 'Nooit aangerekend:'$notIn; SELECT changes();")).Trim()
+    }
+    $listing | Add-Member -NotePropertyName gesloten -NotePropertyValue ([long]$closed)
+    return $listing
+}
+
+# EXP-14: the store of every report, by script and with no verb of the Expert. Builder's reading, not yet decided by the owner: the data
+# holds no mark "signed" and no type, so an Offerte is a Document whose copy name does not start with another type
+# (Meetstaat, Overzicht, Samenvattende, Vordering, Factuur, ...; no copy name: an Offerte) and that a Vordering charges (at
+# least 1 Post); its own Document date is the signature date (jjjj-mm-dd, or jjjj-mm: the last day of that month).
+# Its Posten that were never charged are stored as Vermoeden. Returns the number stored or kept, and the Offertes with no
+# date that a Vordering charges (they are named in the output, not checked).
+function Save-NooitAangerekendProject([long]$projectId) {
+    $w = Get-WaardenJson $projectId | ConvertFrom-Json
+    $book = Get-Aanrekeningen $w
+    $count = 0
+    $undated = @()
+    foreach ($doc in @($w.documenten | Where-Object { $_ -and $_.staat -ne 'vervangen' -and -not $_.vordering -and @($_.posten | Where-Object { $_ }).Count -gt 0 })) {
+        $leaf = if ($doc.kopie) { [IO.Path]::GetFileName(([string]$doc.kopie).Replace('/', '\')) } else { '' }
+        $type = [regex]::Replace($leaf, '^[0-9]{4}-[0-9]{2}(-[0-9]{2})? - ([A-Z0-9][A-Z0-9-]* - )?', '')
+        if ($type -and $type -notmatch '^(?i)offerte') { continue }
+        $signedOn = [datetime]::MinValue
+        $text = [string]$doc.datum
+        if ($text -match '^[0-9]{4}-(0[1-9]|1[0-2])\z') { $text = ([datetime]::ParseExact($text + '-01', 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)).AddMonths(1).AddDays(-1).ToString('yyyy-MM-dd') }
+        if (-not [datetime]::TryParseExact($text, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$signedOn)) {
+            # No usable date: said when a Vordering charges it (the date is the one thing the script cannot find).
+            $probe = Get-NooitLijst $w $book $doc ([datetime]'2000-01-01')
+            if ($probe.aangerekend -gt 0) { $undated += $(if ($leaf) { $leaf } else { "Document $($doc.vingerafdruk.Substring(0, 12))" }) }
+            continue
+        }
+        $listing = Get-NooitLijst $w $book $doc $signedOn
+        if ($listing.bericht -or $listing.aangerekend -eq 0) { continue }
+        $count += @((Save-NooitLijst $listing).posten).Count
+    }
+    return [pscustomobject]@{ aantal = $count; zonder_datum = $undated }
 }
 
 # A Vordering number as a sort key: 7 before 7.1 before 7.2 before 8.
@@ -3685,34 +3757,9 @@ COMMIT;
         [Console]::Out.WriteLine((ConvertTo-Json (Get-NooitAangerekend) -Depth 6 -Compress))
     }
     'nooitbewaar' {
-        # EXP-14, EXP-16: the same list, each Post stored as a Vermoeden with its amount and the question for the user
-        # (a Post that is no longer wanted, or one that was forgotten). Run again, it updates the Fout it made (DB-09).
-        $listing = Get-NooitAangerekend
-        $docId = (Invoke-Change ("SELECT id FROM documenten WHERE vingerafdruk = " + (ConvertTo-SqlText $listing.document) + ";")).Trim()
-        $stored = @()
-        $kept = @()
-        foreach ($p in @($listing.posten)) {
-            $what =("Nooit aangerekend: $($p.nummer) $($p.tekst)").Replace('  ', ' ').Trim()
-            $page = if ($null -ne $p.pagina) { [string]$p.pagina } else { 'NULL' }
-            $amount = if ($null -ne $p.prijs_cent) { [string][long]$p.prijs_cent } else { 'NULL' }
-            $why = "Deze Post staat in de getekende Offerte, maar staat in geen enkele Vordering meer dan 0% aangerekend, ook niet 12 maanden na de handtekening ($($listing.getekend))."
-            $ask = "Is '$(("$($p.nummer) $($p.tekst)").Trim())' vervallen of vergeten aan te rekenen?"
-            $saved = Save-Fout $docId $page $what $null $amount $why 'vermoeden' $ask
-            $p | Add-Member -NotePropertyName fout -NotePropertyValue ([long]$saved[1])
-            $stored += $p
-            $kept += ConvertTo-SqlText $what
-        }
-        $listing.posten = $stored
-        # A Post that is charged since, or that falls away, closes its open never-charged Vermoeden (nobody answered it,
-        # no Afhandeling yet); the row stays, with the reason. Not before the 12 months have passed: then the list is empty.
-        $closed = '0'
-        if (-not $listing.bericht) {
-            $closed = (Invoke-Change ("UPDATE fouten SET afhandeling = 'gesloten door het script: de Post is inmiddels aangerekend of valt weg' " +
-                "WHERE document_id = $docId AND zekerheid = 'vermoeden' AND antwoord IS NULL AND afhandeling IS NULL AND substr(wat_er_staat, 1, 18) = 'Nooit aangerekend:' " +
-                "AND wat_er_staat NOT IN ($($kept -join ', ')); SELECT changes();")).Trim()
-        }
-        $listing | Add-Member -NotePropertyName gesloten -NotePropertyValue ([long]$closed)
-        [Console]::Out.WriteLine((ConvertTo-Json $listing -Depth 6 -Compress))
+        # EXP-14, EXP-16: the same list of one Offerte, each Post stored as a Vermoeden (see Save-NooitLijst). The report
+        # (excel) does the same for every Offerte of a Project by itself.
+        [Console]::Out.WriteLine((ConvertTo-Json (Save-NooitLijst (Get-NooitAangerekend)) -Depth 6 -Compress))
     }
     'reken' {
         # EXP-03: the calculator for amounts that no stored line holds (a printed base, a sum of totals). -Bedrag: one
@@ -3768,9 +3815,15 @@ COMMIT;
         if ([IO.File]::Exists($path) -and -not (Test-OwnReport $path)) {
             Stop-Assistent "Niet gedaan: '$path' bestaat al en is geen rapport van de assistent; dat overschrijf ik niet. Geef met -Bestand een andere naam."
         }
+        # EXP-14: the never-billed Posten are stored here, by script, before the report is built (the Expert calls no verb for it).
+        $nooit = Save-NooitAangerekendProject $projectId
+        $stored = ''
+        if ($nooit.aantal -gt 0) { $stored += " Nooit aangerekend: $($nooit.aantal) Post(en) als Vermoeden bewaard (zie Fouten)." }
+        if (@($nooit.zonder_datum).Count -gt 0) { $stored += " Offerte zonder datum, niet gecontroleerd op nooit aangerekende Posten: $(@($nooit.zonder_datum) -join ', '). Vraag de gebruiker de datum." }
         $bytes = Get-XlsxBytes (Get-RapportBladen $projectId) "Rapport $Project"
-        if ((Write-Rapport $path $bytes) -eq 'bezet') { Stop-Assistent "Bezet: '$path' is open. Sluit het bestand, dan schrijf ik het opnieuw. Er is niets geschreven." }
+        if ((Write-Rapport $path $bytes) -eq 'bezet') { Stop-Assistent "Bezet: '$path' is open. Sluit het bestand, dan schrijf ik het opnieuw. Er is geen bestand geschreven.$stored" }
         $note = if ($script:rapportFailures -gt 0) { " Let op: de controle vond $($script:rapportFailures) probleem/problemen; ze staan bovenaan Overzicht (zie: controle -Project)." } else { '' }
+        $note += $stored
         [Console]::Out.WriteLine("Excel geschreven: '$path'.$note")
     }
     'lezing' {
