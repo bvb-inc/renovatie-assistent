@@ -303,7 +303,8 @@ $unlinked = @($posten | Where-Object { -not $postLinks.ContainsKey("A$($_.rij)")
 Test-That 'XLS-01 every row of Posten links to its source Document' ($posten.Count -ge 7 -and $unlinked.Count -eq 0) "$($posten.Count) rows; without a link: $(($unlinked | ForEach-Object { $_.rij }) -join ',')"
 $fRows = Get-Rows $cells 'Fouten' 'Nr'
 $foutLinks = Get-Links $xlsx 5
-Test-That 'XLS-01 Fouten shows the Afhandeling from the database, linked to its Document' ($fRows.Count -eq 1 -and $fRows[0]['Afhandeling'] -eq 'Antwoord van de gebruiker: besproken, ok' -and $fRows[0]['Document'] -eq 'vordering-1.pdf' -and $foutLinks["B$($fRows[0].rij)"] -eq (New-Object Uri (Join-Path $w 'Vorderingen\vordering-1.pdf')).AbsoluteUri) "$($fRows | ConvertTo-Json -Compress)"
+$fVord = @($fRows | Where-Object { $_['Document'] -eq 'vordering-1.pdf' })
+Test-That 'XLS-01 Fouten shows the Afhandeling from the database, linked to its Document (and, TASK-110.20, the question for the option-word Post Optie dakraam, level Vraag)' ($fRows.Count -eq 2 -and @($fRows | Where-Object { $_['Zekerheid'] -eq 'Vraag' -and $_['Wat er staat'] -match 'Optie dakraam' }).Count -eq 1 -and $fVord.Count -eq 1 -and $fVord[0]['Afhandeling'] -eq 'Antwoord van de gebruiker: besproken, ok' -and $fVord[0]['Document'] -eq 'vordering-1.pdf' -and $foutLinks["B$($fVord[0].rij)"] -eq (New-Object Uri (Join-Path $w 'Vorderingen\vordering-1.pdf')).AbsoluteUri) "$($fRows | ConvertTo-Json -Compress)"
 $mmRows = Get-Rows $cells 'Meer- en minprijzen' 'Document'
 $mmLinks = Get-Links $xlsx 3
 Test-That 'XLS-01 every row of Meer- en minprijzen links to its source Document' ($mmRows.Count -ge 1 -and @($mmRows | Where-Object { -not $mmLinks.ContainsKey("A$($_.rij)") }).Count -eq 0) "$($mmRows | ConvertTo-Json -Compress)"
@@ -320,7 +321,7 @@ Test-That 'XLS-01 a rebuild gives the same file, byte for byte' ([Convert]::ToBa
 [void](Invoke-Werkmap 'afhandeling' @('-Fout', $foutId, '-Afhandeling', 'terugbetaald', '-Door', 'gebruiker'))
 [void](Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx))
 $fRows = Get-Rows (Read-Cells $xlsx) 'Fouten' 'Nr'
-Test-That 'XLS-01 a changed Afhandeling shows in the rebuilt file' ($fRows[0]['Afhandeling'] -eq 'Antwoord van de gebruiker: terugbetaald') "$($fRows | ConvertTo-Json -Compress)"
+Test-That 'XLS-01 a changed Afhandeling shows in the rebuilt file' (@($fRows | Where-Object { $_['Document'] -eq 'vordering-1.pdf' })[0]['Afhandeling'] -eq 'Antwoord van de gebruiker: terugbetaald') "$($fRows | ConvertTo-Json -Compress)"
 
 # ---- XLS-02: Facturen, one row per Vordering with its Factuur, Van and telt mee; Posten has Voorwaarden
 $cells = Read-Cells $xlsx

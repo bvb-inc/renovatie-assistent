@@ -180,8 +180,13 @@ Test-That 'TASK-110.13 AC1 S13 no date: an Offerte with no date that a Vordering
 Test-That 'TASK-110.13 AC1 S13 no charge: an Offerte that no Vordering charges is a line' ($text -match 'geen Vordering rekent' -and $text -match 'offerte-alleen') ''
 Test-That 'TASK-110.13 AC1 S4, S29, A3 type by copy name: a Factuur, a price comparison and a meetstaat are a line each' (
     $text -match 'type naar bestandsnaam' -and $text -match 'factuur-1' -and $text -match 'prijsvergelijking-keuken' -and $text -match 'meetstaat-dak') ''
-Test-That 'TASK-110.13 AC1 S22 option words: an option Post that no Vordering bills is a line with its price (Plinten 320,00)' ($skip -match 'Plinten \(320,00\): het papier noemt het een optie of alternatief, geen Vordering rekent het aan; niet als Vermoeden opgevoerd') ''
-Test-That 'TASK-110.13 AC1 S34 korting: a Post with a korting is a line (Dakwerk)' ($text -match 'Dakwerk[^<]*met korting, hoeveelheid maal eenheidsprijs niet nagekeken') ''
+# TASK-110.20 (EXP-10, EXP-18, EXP-21): S22 and S34 are no skip any more: a question or a Vermoeden with its amount.
+$plin = @(Get-Fouten $pc | Where-Object { $_.wat_er_staat -like 'Post met prijs telt niet mee:*Plinten*' })
+Test-That 'TASK-110.20 AC1 S22 option words: an option Post that no Vordering bills is a question (vraag) with its price (Plinten 320,00) and no skip line' (
+    $plin.Count -eq 1 -and $plin[0].zekerheid -eq 'vraag' -and $plin[0].bedrag_cent -eq 32000 -and $skip -notmatch 'Plinten') ($plin | ConvertTo-Json -Compress)
+$dak = @(Get-Fouten $pc | Where-Object { $_.wat_er_staat -like 'Hoeveelheid maal eenheidsprijs wijkt af:*Dakwerk*' })
+Test-That 'TASK-110.20 AC3 S34 korting: a Post with a korting is checked, no skip line: Dakwerk 10 m2 x 45,00 printed 400,00 at 10% korting is a Vermoeden of 5,00' (
+    $dak.Count -eq 1 -and $dak[0].zekerheid -eq 'vermoeden' -and $dak[0].bedrag_cent -eq 500 -and $text -notmatch 'met korting, hoeveelheid maal eenheidsprijs niet nagekeken') ($dak | ConvertTo-Json -Compress)
 Test-That 'TASK-110.13 AC1 S34 quantity: a Post with no number in its quantity is a line (Forfaitwerk)' ($skip -match 'Forfaitwerk \(80,00\): hoeveelheid ''forfait'' heeft geen getal of is 0, hoeveelheid maal eenheidsprijs niet nagekeken') ''
 Test-That 'TASK-110.13 AC1 L6, L7, S31 not counted: the Niet meegeteld lines have their line in Overzicht (XLS-04)' ($text -match 'regels niet meegeteld, zie Posten') ''
 Test-That 'TASK-110.13 AC1 the excel answer names the skip lines' ($r.out -match 'Bewust overgeslagen: \d+ regel') (Show $r)
@@ -230,8 +235,7 @@ $skipFunctions = @{
     'Add-NaamAanrekeningen' = @('aanrekening op naam')
     'Get-NooitOffertes' = @('type naar bestandsnaam')
     'Get-DocChecks' = @('type naar bestandsnaam')
-    'Get-PostZonderBedrag' = @('optie')
-    'Get-AantalPrijsAfwijkingen' = @('korting', 'hoeveelheid')
+    'Get-AantalPrijsAfwijkingen' = @('hoeveelheid')
 }
 foreach ($fn in $skipFunctions.Keys) {
     $body = Get-Body $fn

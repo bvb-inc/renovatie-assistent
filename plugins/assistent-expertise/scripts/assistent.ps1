@@ -3918,6 +3918,9 @@ $prijsPrefix = 'Nieuwe offerteversie wijzigt de prijs'
 # its price is no longer the one of the chain (see Save-RegelVermoedens): a newer price that fits is no answer of the user (EXP-18).
 $regelSluitPrefixes = @('Aangerekend bedrag wijkt af van de Post', 'Meerwerk zonder Post', 'Post zit niet in het gedrukte totaal', $overPrefix, 'Post met prijs telt niet mee', 'Btw-tarief wijkt af van de Post', 'Hoeveelheid maal eenheidsprijs wijkt af')
 $regelPrefixes = @($regelSluitPrefixes) + $prijsPrefix
+# TASK-110.20: the end of the text of a korting question of S34 (a Post with a korting that the script cannot work out): a ja on it never makes the
+# whole Post amount a Zeker Fout (beantwoord keeps no amount; the page answer goes to Claude), see Read-Antwoorden and the verb beantwoord.
+$kortingVraagEind = ' met korting, niet na te rekenen'
 
 # A line text as a name key: case and spacing aside.
 function Get-NaamSleutel($text) { return ([regex]::Replace(([string]$text).ToLowerInvariant(), '\s+', ' ')).Trim() }
@@ -4250,8 +4253,9 @@ function Get-BtwAfwijkingen($w, $book) {
 
 # TASK-105, EXP-21, EXP-05, EXP-10: a Post with a quantity, a unit price and an amount, on a current Document that is no Vordering: quantity x
 # unit price against the amount (signs aside: a minwerk Post is printed negative). A difference of no more than quantity x 0,5 ct + 1 ct is
-# rounding and raises nothing, also the rounding of the printed quantity (unit price x half of its last printed digit). Left alone: a quantity of 0 or with no number (Get-PostAantal), no unit price, no amount, and a Post with a
-# korting (its amount is after the discount). Above the margin: one Vermoeden on the Post's Document and page, amount the difference, with
+# rounding and raises nothing, also the rounding of the printed quantity (unit price x half of its last printed digit). Left alone: a quantity of 0 or with no number (Get-PostAantal), no unit price, no amount.
+# TASK-110.20: a Post with a korting is checked too (the amount may be before or after the korting: it fits when quantity x price fits one of them); when it
+# cannot be worked out (no usable quantity, a korting of 100% or more) it is a question to the user with its amount. Above the margin: one Vermoeden on the Post's Document and page, amount the difference, with
 # both amounts and a question: an agreed korting can explain it, so never a Zeker. The row closes by script when the Post no longer differs
 # (Save-RegelVermoedens) and an open Fout of the Expert on the same page and amount covers it (Save-VermoedenMetDekking).
 # The value of the last printed digit of a quantity printed with decimals: "13,48" 0,01; "1,00" 0,01. A whole number ("1", "3 st", "2.000":
@@ -4267,12 +4271,26 @@ function Get-AantalPrijsAfwijkingen($w) {
     $items = @()
     foreach ($d in @($w.documenten | Where-Object { $_ -and $_.staat -ne 'vervangen' -and -not $_.vordering })) {
         foreach ($p in @($d.posten | Where-Object { $_ -and $null -ne $_.prijs_cent -and $null -ne $_.eenheidsprijs_cent })) {
-            # TASK-110.13 (S34): what this check leaves alone is shown: a Post with a korting, a quantity with no number or 0.
+            # TASK-110.13 (S34): what this check leaves alone is shown: a quantity with no number or 0.
             $name = "$(([string]$p.nummer + ' ' + [string]$p.tekst).Trim()) ($(Format-Euro ([Math]::Abs([long]$p.prijs_cent))))"
-            if ($p.korting_bp) { Add-Overslag 'korting' $d "${name}: met korting, hoeveelheid maal eenheidsprijs niet nagekeken"; continue }
+            $kortBp = if ($p.korting_bp) { [long]$p.korting_bp } else { [long]0 }
             $qty = Get-PostAantal $p
             # A quantity of 0 with an amount of 0 is a sum that holds (0 x price = 0): nothing hides behind it, so no line.
             if ($qty -eq 0 -and [long]$p.prijs_cent -eq 0) { continue }
+            # TASK-110.20 (S34): a Post with a korting is checked too; when the script cannot work it out (no usable quantity, or a korting that is no
+            # share between 0% and 100%) it is a question to the user with the Post amount, never a skip.
+            $kortBad = ($null -eq $qty -or $qty -eq 0) -or $kortBp -lt 0 -or $kortBp -ge 10000
+            if ($kortBp -ne 0 -and $kortBad) {
+                $line = "$(([string]$p.nummer + ' ' + [string]$p.tekst).Trim())"; $amount = [Math]::Abs([long]$p.prijs_cent)
+                $pct = ([string]([decimal]$kortBp / 100)).Replace('.', ',')
+                $because = if ($kortBp -lt 0 -or $kortBp -ge 10000) { "de korting van $pct% is geen deel van de prijs" } else { "de hoeveelheid '$(([string]$p.hoeveelheid).Trim())' heeft geen getal, is 0 of negatief" }
+                $item = New-RegelItem $d $p.pagina "$($regelSluitPrefixes[6]): $line $(Format-Euro $amount)$kortingVraagEind" $amount `
+                    "'$line' heeft een korting van $pct% en een bedrag van $(Format-Euro $amount): $because, dus hoeveelheid maal eenheidsprijs is niet na te rekenen." `
+                    "'$line' heeft een korting van $pct% en het Document zegt $(Format-Euro $amount): $because, dus het script kan hoeveelheid maal eenheidsprijs niet narekenen. Klopt dit bedrag niet, ook niet na die korting? Ja: het wordt een Fout. Nee: het klopt en de vraag sluit. Antwoord met: beantwoord -Fout <dit nummer> -Antwoord ja of nee." (Get-RegelNamen $p.tekst)
+                $item.vraag = $true
+                $items += $item
+                continue
+            }
             if ($null -eq $qty -or $qty -eq 0) {
                 # A negative quantity ("-1,00 SOG": a deduction or a return) has its own reason; the check only holds positive quantities.
                 $reason = if (([string]$p.hoeveelheid) -match '^\s*-\s*\d') { 'is negatief (een aftrek of terugname)' } else { 'heeft geen getal of is 0' }
@@ -4282,10 +4300,24 @@ function Get-AantalPrijsAfwijkingen($w) {
             $printed = [Math]::Abs([long]$p.prijs_cent)
             $diff = [Math]::Abs($calc - $printed)
             # Margin (EXP-21): rounding of the amount (quantity x 0,5 ct + 1 ct) and of the printed quantity (the unit price times half of its last printed digit).
-            if ([decimal]$diff -le $qty * [decimal]0.5 + 1 + [Math]::Abs([decimal]$p.eenheidsprijs_cent) * (Get-PostAantalStap $p) / 2) { continue }
+            $margin = $qty * [decimal]0.5 + 1 + [Math]::Abs([decimal]$p.eenheidsprijs_cent) * (Get-PostAantalStap $p) / 2
+            if ([decimal]$diff -le $margin) { continue }
             $line = "$(([string]$p.nummer + ' ' + [string]$p.tekst).Trim())"
             $sum = "$(([string]$p.hoeveelheid).Trim()) x $(Format-Euro ([Math]::Abs([long]$p.eenheidsprijs_cent))) = $(Format-Euro $calc)"
             $dir = if ($printed -lt $calc) { 'minder' } else { 'meer' }
+            if ($kortBp -ne 0) {
+                # TASK-110.20: the stored amount may be before or after the korting (the data does not say which): it fits when quantity x price fits
+                # either one (the margin of the second reading holds 1 ct more for the share). Else the difference is the smaller of the two.
+                $pct = ([string]([decimal]$kortBp / 100)).Replace('.', ',')
+                $calcNet = Get-Rounded ([decimal]$calc * (10000 - $kortBp) / 10000)
+                $diffNet = [Math]::Abs($calcNet - $printed)
+                if ([decimal]$diffNet -le $margin + 1) { continue }
+                $diffMin = [Math]::Min($diff, $diffNet)
+                $items += New-RegelItem $d $p.pagina "$($regelSluitPrefixes[6]): $line $(Format-Euro $diffMin)" $diffMin `
+                    "'$line': $sum voor de korting van $pct% en $(Format-Euro $calcNet) na de korting, maar het Document zegt $(Format-Euro $printed) ($(Format-Euro $diffMin) verschil)." `
+                    "'$line': $sum voor de korting van $pct% en $(Format-Euro $calcNet) na de korting, het Document zegt $(Format-Euro $printed). Het kleinste verschil is $(Format-Euro $diffMin). Is de korting of een ander bedrag afgesproken, of is de hoeveelheid, de eenheidsprijs, de korting of het bedrag fout gelezen of gedrukt?" (Get-RegelNamen $p.tekst)
+                continue
+            }
             $items += New-RegelItem $d $p.pagina "$($regelSluitPrefixes[6]): $line $(Format-Euro $diff)" $diff `
                 "'$line': $sum, maar het Document zegt $(Format-Euro $printed) ($(Format-Euro $diff) $dir)." `
                 "'$line': $sum, het Document zegt $(Format-Euro $printed). Het verschil is $(Format-Euro $diff) $dir. Was er een korting of ander bedrag afgesproken, of is de hoeveelheid, de eenheidsprijs of het bedrag fout gelezen of gedrukt?" (Get-RegelNamen $p.tekst)
@@ -4356,9 +4388,10 @@ function Get-PostBuitenTotaal($w) {
 # Vordering: a Vermoeden on that Document and page with that amount. The Offerte leaves it out of its price, or it is an option (t67-r3
 # Post 308). Its price: prijs_cent; else, as the Expert rule says ("met eenheidsprijs en hoeveelheid"), a unit price with a quantity: the unit
 # price times the number that the quantity starts with (decimal comma or point), or the unit price alone when the quantity has no number
-# ("forfait"). Left alone: minwerk; a Post whose reason or text calls it an option, variant, alternative, not included or pro memorie (whole
-# words: the paper explains it; lezer.md); and a run of uncounted Posten right after a counted Post that add up to its price to the cent
-# (its breakdown, t67-r3 Kraanwerk). The question names each Vordering line that charges it: linked to its chain (Get-TopPost) or, unlinked,
+# ("forfait"). Left alone: minwerk. TASK-110.20: a Post whose reason or text calls it an option, variant, alternative, not included or pro
+# memorie (whole words; lezer.md) that no Vordering bills, and a run of uncounted Posten right after a counted Post that add up to its price to
+# the cent (its breakdown, t67-r3 Kraanwerk), are a question to the user each (flag vraag, its amount): never a skip, never a Vermoeden.
+# The Vermoeden question names each Vordering line that charges it: linked to its chain (Get-TopPost) or, unlinked,
 # of the same name. Save-RegelVermoedens links the row with the Vordering row of a linked line; the Vordering row stays (the money is
 # charged there). Expert cover: same page and amount, and a word of the Post (his own wording, t67-r3 plinten).
 $optieWoorden = '(?i)\b(opties?|optione(el|le)|alternatie(f|ven)|variant(e|en)?|var\.?|niet inbegrepen|pro memorie|p\.\s?m\.)(?![\p{L}\p{N}])'
@@ -4377,7 +4410,7 @@ function Get-PostPrijs($p) {
     if ($null -eq $qty) { return [long]$p.eenheidsprijs_cent }
     return Get-Rounded ([decimal]$p.eenheidsprijs_cent * $qty)
 }
-# The ids of the uncounted Posten that are the breakdown of the counted Post right before them (see Get-PostZonderBedrag).
+# The uncounted Posten that are the breakdown of the counted Post right before them (see Get-PostZonderBedrag): their ids, each with that counted Post.
 function Get-Uitsplitsing($posten) {
     $skip = @{}
     $list = @($posten | Where-Object { $_ })
@@ -4389,7 +4422,7 @@ function Get-Uitsplitsing($posten) {
         if ($run.Count -eq 0) { continue }
         $sum = [long]0; $all = $true
         foreach ($x in $run) { $a = Get-PostPrijs $x; if ($null -eq $a) { $all = $false } else { $sum += $a } }
-        if ($all -and $sum -eq [long]$head.prijs_cent) { foreach ($x in $run) { $skip[[long]$x.id] = $true } }
+        if ($all -and $sum -eq [long]$head.prijs_cent) { foreach ($x in $run) { $skip[[long]$x.id] = $head } }
     }
     return $skip
 }
@@ -4413,9 +4446,11 @@ function Get-PostZonderBedrag($w, $book) {
     }
     foreach ($d in @($w.documenten | Where-Object { $_ -and $_.staat -ne 'vervangen' -and -not $_.vordering })) {
         $breakdown = Get-Uitsplitsing $d.posten
+        $groups = [ordered]@{}
         foreach ($p in @($d.posten | Where-Object { $_ -and -not $_.meegeteld -and $_.soort -ne 'minwerk' })) {
-            if ($breakdown.ContainsKey([long]$p.id)) { continue }
-            if ($null -eq $p.prijs_cent -and -not ([string]$p.hoeveelheid).Trim()) { continue }
+            # TASK-110.20 (S22): a breakdown line and an option word are no skip any more: each is a question to the user, with its amount.
+            $head = if ($breakdown.ContainsKey([long]$p.id)) { $breakdown[[long]$p.id] } else { $null }
+            if (-not $head -and $null -eq $p.prijs_cent -and -not ([string]$p.hoeveelheid).Trim()) { continue }
             $amount = Get-PostPrijs $p
             if ($null -eq $amount -or $amount -eq 0) { continue }
             $line = "$(([string]$p.nummer + ' ' + [string]$p.tekst).Trim())"
@@ -4427,11 +4462,28 @@ function Get-PostZonderBedrag($w, $book) {
             $nameKey = Get-NaamSleutel $p.tekst
             if ($byName.ContainsKey($nameKey)) { $uses += $byName[$nameKey] }
             $use = if ($uses.Count -gt 0) { ' ' + ($uses -join '; ') + ': besteld en vergeten in het totaal, of een optie die te veel is aangerekend?' } else { '' }
-            # TASK-98: a Post that the paper calls an option or alternative is left alone, unless a Vordering bills it (money may have been charged for it).
+            # TASK-98: a Post that the paper calls an option or alternative is no Vermoeden unless a Vordering bills it (money may have been charged for it);
+            # TASK-110.20: without a Vordering it is a question to the user (below), never left alone.
             $isOptie = (([string]$p.waarom_niet + ' ' + [string]$p.tekst) -match $optieWoorden)
-            if ($uses.Count -eq 0 -and $isOptie) {
-                # TASK-110.13 (S22): the paper explains it, but the money is shown (keuken options were 15.515,02 on one dossier).
-                Add-Overslag 'optie' $d "$line ($(Format-Euro $amount))${how}: het papier noemt het een optie of alternatief, geen Vordering rekent het aan; niet als Vermoeden opgevoerd"
+            if ($uses.Count -eq 0 -and ($head -or $isOptie)) {
+                # TASK-110.20 (S22): the script never judges an option or a breakdown (keuken options were 15.515,02 on one dossier): a question to the
+                # user (level vraag, its amount), so it ranks by amount on vragen.html. The answer closes it or makes it a Fout. A question has its OWN
+                # text (never the text of the Vermoeden of a billed Post): after a nee, a Vordering that bills the Post later is a new open row.
+                if ($head) {
+                    # A breakdown is one sum: ONE question per counted Post that it belongs to (its lines together), never one Fout per line.
+                    $gk = [string][long]$head.id
+                    if (-not $groups.Contains($gk)) { $groups[$gk] = [pscustomobject]@{ head = $head; lines = @(); page = $p.pagina; amount = [long]0; names = @() } }
+                    $groups[$gk].lines += "$line ($(Format-Euro $amount))"
+                    $groups[$gk].amount += [Math]::Abs([long]$amount)
+                    $groups[$gk].names += @(Get-RegelNamen $p.tekst)
+                    continue
+                }
+                $words = @(@(Get-RegelNamen $p.tekst) + @([regex]::Matches([string]$p.tekst, '[\p{L}]{4,}') | ForEach-Object { $_.Value }))
+                $item = New-RegelItem $d $p.pagina "$($regelSluitPrefixes[4]): $line $(Format-Euro $amount), optie of vergeten?" ([Math]::Abs($amount)) `
+                    "'$line' heeft een prijs van $(Format-Euro $amount)$how, maar telt niet mee in het Document$reason; het papier noemt het een optie of alternatief." `
+                    "Het Document toont '$line' met een prijs van $(Format-Euro $amount)$how, zonder bedrag in het totaal, en het papier noemt het een optie of alternatief. Is het vergeten in het totaal, of is het echt een optie die buiten het totaal blijft? Ja: het is vergeten, het wordt een Fout. Nee: het is een optie en de vraag sluit. Antwoord met: beantwoord -Fout <dit nummer> -Antwoord ja of nee." $words
+                $item.vraag = $true
+                $items += $item
                 continue
             }
             $noOptie = if ($isOptie) { '' } else { ', en het papier noemt het geen optie' }; $noOptieVraag = if ($isOptie) { '' } else { ', en noemt het geen optie' }
@@ -4441,6 +4493,16 @@ function Get-PostZonderBedrag($w, $book) {
                 "Het Document toont '$line' met een prijs van $(Format-Euro $amount)$how, maar zonder bedrag in het totaal$noOptieVraag. Zit het in een andere prijs, is het vergeten in het totaal, of is het een optie?$use" $words
             $item.post = $top
             $item.billed = ($uses.Count -gt 0)   # TASK-100: a Vordering bills it: the money is charged, the version question never folds it in
+            $items += $item
+        }
+        foreach ($g in @($groups.Values)) {
+            $headName = "$(([string]$g.head.nummer + ' ' + [string]$g.head.tekst).Trim()) ($(Format-Euro ([long]$g.head.prijs_cent)))"
+            $list = $g.lines -join '; '
+            $which = if ($g.lines.Count -eq 1) { 'een regel' } else { "$($g.lines.Count) regels" }
+            $item = New-RegelItem $d $g.page "$($regelSluitPrefixes[4]): uitsplitsing van $headName, optie of vergeten? $list" $g.amount `
+                "Onder '$headName' staan $which zonder bedrag in het totaal: $list. Samen zijn het precies de prijs van die Post, die wel meetelt." `
+                "Het Document toont onder '$headName' $which zonder bedrag in het totaal: $list. Samen zijn het precies de prijs van die Post, die wel meetelt. Is het een vergissing (het zit dan twee keer of nog niet in het totaal), of is het de uitsplitsing van die Post? Ja: het wordt een Fout; zeg welke regels. Nee: het is de uitsplitsing en de vraag sluit. Antwoord met: beantwoord -Fout <dit nummer> -Antwoord ja of nee." @($g.names | Select-Object -Unique)
+            $item.vraag = $true
             $items += $item
         }
     }
@@ -4517,10 +4579,13 @@ function Save-RegelVermoedens([long]$projectId) {
     # twice and a line row does not hide a larger overcharge over several Vorderingen.
     $over = @(Get-Overaanrekeningen $w $book $afwijkingen)
     $zonder = @(Get-PostZonderBedrag $w $book)
+    # TASK-110.20: the option-word and breakdown lines are questions of their own (vraag): the version question never takes them in.
+    $zonderVraag = @($zonder | Where-Object { $_.vraag })
+    $zonder = @($zonder | Where-Object { -not $_.vraag })
     # TASK-100: priced Posten that a newer version leaves out of its total by the exact drop are one question to the user, the others stay Vermoeden.
     $versie = Get-VersieVal $w $zonder
     $zonder = @($versie.rest)
-    $items = $afwijkingen + @(Get-MeerwerkZonderPost $w $book $byName) + @(Get-PostBuitenTotaal $w) + $over + $prices + $zonder + @($versie.vragen) + @(Get-BtwAfwijkingen $w $book) + @(Get-AantalPrijsAfwijkingen $w)
+    $items = $afwijkingen + @(Get-MeerwerkZonderPost $w $book $byName) + @(Get-PostBuitenTotaal $w) + $over + $prices + $zonder + @($versie.vragen) + $zonderVraag + @(Get-BtwAfwijkingen $w $book) + @(Get-AantalPrijsAfwijkingen $w)
     # TASK-96, EXP-10, EXP-18: one point, one row. When an open Fout of the Expert holds the sum over 100% of a Post (same Document, page and
     # amount, and its text names the Post or a line that charges it: Save-VermoedenMetDekking), the line rows of that same Post on that
     # Document are parts of the same money: each is stored closed with the link to that Fout, as long as its amount is no more than the
@@ -6353,6 +6418,10 @@ function Read-VragenBlok([string]$text, [string]$code) {
                     # A ja here would make the whole text a Zeker Fout with no amount: the real Fout needs its own amount, so Claude stores it.
                     $claude++; $notes.Add((& $toClaude $id "Overgeslagen-vraag: $(Get-FoutLabel $wat 'vraag')" $answer 'Een ja betekent dat er echt iets niet nagekeken is: bewaar zelf de echte Fout met zijn eigen bedrag, en sluit daarna deze vraag.')); continue
                 }
+                if ($a.word -eq 'ja' -and $wat.EndsWith($kortingVraagEind, [StringComparison]::Ordinal)) {
+                    # TASK-110.20 (S34): the amount of the question is the Post amount, not the error: Claude works out the real amount from the Document.
+                    $claude++; $notes.Add((& $toClaude $id "Korting-vraag: $(Get-FoutLabel $wat 'vraag')" $answer 'Een ja betekent dat het bedrag niet klopt: reken uit het Document uit hoeveel het fout is, bewaar zelf de echte Fout met dat bedrag, en sluit daarna deze vraag.')); continue
+                }
                 $r = Invoke-Zelf @('beantwoord', '-Fout', [string]$a.id, '-Antwoord', $answer)
             } elseif ($a.word -eq 'ja' -and -not $a.text) {
                 $r = Invoke-Zelf @('bevestig', '-Fout', [string]$a.id, '-Antwoord', $answer)
@@ -7197,7 +7266,8 @@ COMMIT;
             $yn = [regex]::Match($Antwoord.Trim(), '^(?i)(ja|nee|neen)(?![\p{L}])')
             if (-not $yn.Success) { Stop-Assistent "Niet gedaan: Fout $foutId is een vraag met ja of nee: begin het antwoord met ja (het wordt een Zekere Fout) of nee (de vraag sluit). Ze blijft open." }
             $text = ConvertTo-SqlText $Antwoord.Trim()
-            $set = if ($yn.Groups[1].Value -ieq 'ja') { "zekerheid = 'zeker', antwoord = $text" } else { "afhandeling = 'Antwoord van de gebruiker: ' || $text" }
+            # TASK-110.20: a ja on a korting question of S34 keeps no amount (the amount is the Post amount, not the error; the real Fout has its own).
+            $set = if ($yn.Groups[1].Value -ieq 'ja') { "zekerheid = 'zeker', antwoord = $text, bedrag_cent = CASE WHEN wat_er_staat LIKE '%' || $(ConvertTo-SqlText $kortingVraagEind) THEN NULL ELSE bedrag_cent END" } else { "afhandeling = 'Antwoord van de gebruiker: ' || $text" }
             $done = (Invoke-Change ("UPDATE fouten SET $set WHERE id = $foutId AND zekerheid = 'vraag' AND antwoord IS NULL AND afhandeling IS NULL; SELECT changes();")).Trim()
             if ($done -ne '1') { Stop-Assistent "Niet gedaan: Fout $foutId is geen open vraag aan de gebruiker (ze bestaat niet, is al beantwoord, gesloten of Zeker). Er is niets veranderd." }
             if ($yn.Groups[1].Value -ieq 'ja') { [Console]::Out.WriteLine("Fout $foutId is nu Zeker: $($Antwoord.Trim())") }

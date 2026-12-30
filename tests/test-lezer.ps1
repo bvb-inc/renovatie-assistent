@@ -122,16 +122,16 @@ function Get-FoutenLijst {
     if ($spill.Success) { $out = [IO.File]::ReadAllText($spill.Groups[1].Value, [Text.Encoding]::UTF8) }
     return @($out | ConvertFrom-Json | ForEach-Object { $_ })
 }
-# The line check leaves a not counted alternative alone while no Vordering bills it ...
+# TASK-110.20 (EXP-10, EXP-18): a not counted alternative that no Vordering bills is a question to the user, never left alone ...
 $rx = Invoke-Werkmap 'excel' @('-Project', 'TS21-PRO', '-Bestand', (Join-Path $w 'Rapport.xlsx'))
 $rowsB = @(Get-FoutenLijst | Where-Object { $_.wat_er_staat -like 'Post met prijs telt niet mee:*Merk B*' })
-Test-That 'TASK-98 the line check leaves a not counted alternative alone while no Vordering bills it' ($rx.code -eq 0 -and $rowsB.Count -eq 0) "$(Show $rx) $($rowsB | ConvertTo-Json -Compress)"
+Test-That 'TASK-110.20 a not counted alternative that no Vordering bills is a question with its amount (optie of vergeten?)' ($rx.code -eq 0 -and $rowsB.Count -eq 1 -and $rowsB[0].zekerheid -eq 'vraag' -and $rowsB[0].bedrag_cent -eq 19000 -and $rowsB[0].wat_er_staat -like '*optie of vergeten?') "$(Show $rx) $($rowsB | ConvertTo-Json -Compress)"
 # ... but a Vordering that bills it (190,00) still gets the question: ordered and forgotten in the total, or an option billed too much? (money may be lost)
 $fpW = 'b7' * 32
 [void](Invoke-Werkmap 'document' @('-Project', 'TS21-PRO', '-Vingerafdruk', $fpW, '-Kopie', 'Vorderingen\vordering-4.pdf', '-Datum', '2026-04-01'))
 $rv = Save-Lezing "{ `"vingerafdruk`": `"$fpW`", `"vordering`": { `"project`": `"TS21-PRO`", `"nummer`": 4, `"datum`": `"2026-04-01`", `"regels`": [ { `"pagina`": 1, `"nummer`": `"1.2`", `"tekst`": `"Toestel Merk B`", `"aandeel_bp`": 10000, `"bedrag_cent`": 19000, `"btw_bp`": 600 } ] }, `"totalen`": [ { `"pagina`": 1, `"label`": `"Excl. btw`", `"gedrukt_cent`": 19000 } ] }"
 $rx = Invoke-Werkmap 'excel' @('-Project', 'TS21-PRO', '-Bestand', (Join-Path $w 'Rapport.xlsx'))
-$rowsB = @(Get-FoutenLijst | Where-Object { $_.wat_er_staat -like 'Post met prijs telt niet mee:*Merk B*' })
+$rowsB = @(Get-FoutenLijst | Where-Object { $_.wat_er_staat -like 'Post met prijs telt niet mee:*Merk B*' -and $_.zekerheid -eq 'vermoeden' })
 Test-That 'TASK-98 an alternative that a Vordering bills still gets the question (besteld en vergeten in het totaal, of een optie die te veel is aangerekend?), for 190,00' ($rv.code -eq 0 -and $rx.code -eq 0 -and $rowsB.Count -eq 1 -and $rowsB[0].bedrag_cent -eq 19000 -and $rowsB[0].zekerheid -eq 'vermoeden' -and $rowsB[0].vraag -match 'een optie die te veel is aangerekend' -and $rowsB[0].vraag -match 'Vordering 4') "$(Show $rv) $(Show $rx) $($rowsB | ConvertTo-Json -Compress)"
 # The Lezer text says it: the paper's own group total decides, an alternative is reason "alternatief", and the old rule (never to make totals fit) stays.
 $lezerText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\plugins\assistent-expertise\agents\lezer.md'), [Text.Encoding]::UTF8)

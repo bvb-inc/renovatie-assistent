@@ -555,9 +555,16 @@ foreach ($c in @(@('Variabele snelheidspomp', 30000), @('Vario-dak', 40000), @('
     $row = @(Get-Q81Row $c[0])
     Test-That "TASK-81 fix 1 '$($c[0])' only starts like an option word: a Vermoeden of $($c[1])" ($row.Count -eq 1 -and $row[0].bedrag_cent -eq $c[1] -and -not $row[0].afhandeling) $pzJson
 }
-Test-That 'TASK-81 fix 1 a real VAR, an Optie and an optioneel Post raise nothing' (@($q81 | Where-Object { $_.wat_er_staat -match 'Regendouche|zonnescherm|Afstandsbediening' }).Count -eq 0) $pzJson
+# TASK-110.20 (EXP-10, EXP-18, S22): a real VAR, an Optie and an optioneel Post are no longer left alone: each is a question with its amount.
+$optQ = @($q81 | Where-Object { $_.wat_er_staat -match 'Regendouche|zonnescherm|Afstandsbediening' })
+Test-That 'TASK-110.20 AC1 (EXP-10, EXP-18) a real VAR, an Optie and an optioneel Post are a question each (zekerheid vraag) with their amount 700,00, 800,00 and 54,90' (
+    $optQ.Count -eq 3 -and @($optQ | Where-Object { $_.zekerheid -eq 'vraag' }).Count -eq 3 -and (@($optQ | ForEach-Object { [long]$_.bedrag_cent } | Sort-Object) -join ',') -eq '5490,70000,80000' -and
+    @($optQ | Where-Object { $_.vraag -match 'optie' -and $_.vraag -match 'vergeten' }).Count -eq 3) $pzJson
 Test-That 'TASK-81 fix 3 a unit price with no quantity is not enough (the Expert rule: unit price and quantity): Kraan buiten raises nothing' (@($q81 | Where-Object { $_.wat_er_staat -match 'Kraan buiten' }).Count -eq 0) $pzJson
-Test-That 'TASK-81 fix 3 uncounted lines that add up to the cent to the counted Post just before them are its breakdown and raise nothing' (@($q81 | Where-Object { $_.wat_er_staat -match 'Dienstkraan|Kraanwerk' }).Count -eq 0) $pzJson
+# TASK-110.20 (S22): a breakdown is ONE question per counted Post (amount = that Post's price), never a skip and never one row per line.
+$brk = @($q81 | Where-Object { $_.wat_er_staat -match 'Dienstkraan|Kraanwerk' })
+Test-That 'TASK-110.20 AC2 (EXP-10, EXP-18) uncounted lines that add up to the counted Post just before them (its breakdown) are ONE question (vraag) for that Post, amount 450,00, naming both lines' (
+    $brk.Count -eq 1 -and $brk[0].zekerheid -eq 'vraag' -and $brk[0].bedrag_cent -eq 45000 -and $brk[0].wat_er_staat -match 'Dienstkraan A' -and $brk[0].wat_er_staat -match 'Dienstkraan B' -and $brk[0].vraag -match 'Kraanwerk') $pzJson
 $tegA = @(Get-Q81Row 'Tegel A'); $tegB = @(Get-Q81Row 'Tegel B')
 Test-That 'TASK-81 fix 6 a quantity with a decimal point (2.5 m2) or comma (2,5 m2) is read in full: 2,5 x 100,00 = 250,00' (
     $tegA.Count -eq 1 -and $tegA[0].bedrag_cent -eq 25000 -and $tegB.Count -eq 1 -and $tegB[0].bedrag_cent -eq 25000) $pzJson
@@ -570,8 +577,8 @@ Test-That 'TASK-81 fix 4 a Post the Expert holds in his own words (same Document
 $tuin = @(Get-Q81Row 'Pompput tuin')
 Test-That 'TASK-81 fix 2 an unlinked Vordering line of the same name is named in the Offerte question, with its amount; no "(pagina )" when the line has no page' (
     $tuin.Count -eq 1 -and $tuin[0].vraag -match 'Vordering 2 rekent het aan voor 900,00' -and ($tuin[0].vraag + $tuin[0].waarom) -notmatch '\(pagina \)|pagina \?') $pzJson
-Test-That 'TASK-81 AC1 a counted Post raises nothing; every row of the check is a Vermoeden with a question' (
-    @($q81 | Where-Object { $_.wat_er_staat -match 'Graafwerk' }).Count -eq 0 -and @($pz | Where-Object { $_.zekerheid -ne 'vermoeden' -or -not $_.vraag }).Count -eq 0) $pzJson
+Test-That 'TASK-81 AC1 a counted Post raises nothing; every row of the check is a Vermoeden with a question, except (TASK-110.20) the question rows of an option word or a breakdown' (
+    @($q81 | Where-Object { $_.wat_er_staat -match 'Graafwerk' }).Count -eq 0 -and @($pz | Where-Object { -not $_.vraag -or ($_.zekerheid -ne 'vermoeden' -and -not ($_.zekerheid -eq 'vraag' -and $_.wat_er_staat -match 'Regendouche|zonnescherm|Afstandsbediening|Dienstkraan')) }).Count -eq 0) $pzJson
 $qv = @($q81 | Where-Object { $_.document -eq $fpQV -and $_.wat_er_staat -like 'Aangerekend bedrag wijkt af van de Post: Pompput prefab*' })
 Test-That 'TASK-81 AC2 the Vordering row stays on the Vordering, page 1, with the charged 2.500,00' ($qv.Count -eq 1 -and $qv[0].pagina -eq 1 -and $qv[0].bedrag_cent -eq 250000 -and -not $qv[0].afhandeling) ($q81 | ConvertTo-Json -Compress)
 Test-That 'TASK-81 AC2 the two rows are linked: the Vordering row names the Offerte row by number, the Offerte row names the Vordering row, the Vordering and its page' (
@@ -979,6 +986,89 @@ $f105f = 'a6b0' * 16
 $r105e = Invoke-Excel $code105
 Test-That 'TASK-105 fix a Factuur Post is checked too: 2 st x 50,00 printed 90,00 gives a Vermoeden of 10,00 on the Factuur' (
     $r105e.code -eq 0 -and @(Get-Regel $code105 'Hoeveelheid maal eenheidsprijs wijkt af' | Where-Object { $_.bedrag_cent -eq 1000 -and $_.kopie -match 'Factuur 25700099' }).Count -eq 1) (Show $r105e)
+# ---- TASK-110.20 (EXP-10, EXP-18, EXP-21; S22, S34): an option-word line, a breakdown line and a korting Post that the script cannot work out are questions
+# with their amount, never a silent skip. Offerte (page 2): Optie plinten 320,00 and Optie keuken 15.515,02 (not counted, "optie", no Vordering); Optie dakraam
+# 500,00 (not counted, "optie") that Vordering 1 charges by name -> stays a Vermoeden as today; Kort fout 10,00 x 50,00 printed 400,00 with 10% korting
+# (before the korting 500,00 or after 450,00: 50,00 apart: Vermoeden 50,00); Kort bruto 500,00 and Kort netto 450,00 (nothing); Kort forfait (quantity with
+# no number, 80,00, korting 5%) and Kort volledig (korting 100%, 200,00): a question each, never a skip.
+$f1120 = 'c1d0' * 16; $fv1120 = 'c2d0' * 16; $code1120 = 'TS11020-PRO'
+[void](Invoke-Werkmap 'project' @('-Klant', $k, '-Naam', 'Opties en kortingen', '-Code', $code1120))
+[void](Invoke-Werkmap 'document' @('-Project', $code1120, '-Vingerafdruk', $f1120, '-Kopie', 'Offertes\offerte-opties.pdf', '-Datum', '2026-01-10'))
+[void](Invoke-Werkmap 'document' @('-Project', $code1120, '-Vingerafdruk', $fv1120, '-Kopie', 'Vorderingen\vordering-o1.pdf', '-Datum', '2026-03-01'))
+$o1120 = @"
+{ "vingerafdruk": "$f1120", "posten": [
+  { "pagina": 2, "nummer": "1", "tekst": "Hoofdwerk", "prijs_cent": 100000, "btw_bp": 600 },
+  { "pagina": 2, "nummer": "2", "tekst": "Optie plinten", "prijs_cent": 32000, "btw_bp": 600, "meegeteld": false, "waarom_niet": "optie" },
+  { "pagina": 2, "nummer": "3", "tekst": "Optie keuken", "prijs_cent": 1551502, "btw_bp": 600, "meegeteld": false, "waarom_niet": "optie" },
+  { "pagina": 2, "nummer": "4", "tekst": "Optie dakraam", "prijs_cent": 50000, "btw_bp": 600, "meegeteld": false, "waarom_niet": "optie" },
+  { "pagina": 3, "nummer": "5", "tekst": "Kort fout", "hoeveelheid": "10 m2", "eenheidsprijs_cent": 5000, "prijs_cent": 40000, "korting_bp": 1000, "btw_bp": 600 },
+  { "pagina": 3, "nummer": "6", "tekst": "Kort bruto", "hoeveelheid": "10 m2", "eenheidsprijs_cent": 5000, "prijs_cent": 50000, "korting_bp": 1000, "btw_bp": 600 },
+  { "pagina": 3, "nummer": "7", "tekst": "Kort netto", "hoeveelheid": "10 m2", "eenheidsprijs_cent": 5000, "prijs_cent": 45000, "korting_bp": 1000, "btw_bp": 600 },
+  { "pagina": 3, "nummer": "8", "tekst": "Kort forfait", "hoeveelheid": "forfait", "eenheidsprijs_cent": 8000, "prijs_cent": 8000, "korting_bp": 500, "btw_bp": 600 },
+  { "pagina": 2, "nummer": "10", "tekst": "Kraanwerk", "prijs_cent": 45000, "btw_bp": 600 },
+  { "pagina": 2, "nummer": "11", "tekst": "Dienst A", "prijs_cent": 15000, "btw_bp": 600, "meegeteld": false, "waarom_niet": "uitsplitsing" },
+  { "pagina": 2, "nummer": "12", "tekst": "Dienst B", "prijs_cent": 30000, "btw_bp": 600, "meegeteld": false, "waarom_niet": "uitsplitsing" },
+  { "pagina": 2, "nummer": "13", "tekst": "Pomp", "prijs_cent": 20000, "btw_bp": 600 },
+  { "pagina": 2, "nummer": "14", "tekst": "Pomp een", "prijs_cent": 12000, "btw_bp": 600, "meegeteld": false, "waarom_niet": "uitsplitsing" },
+  { "pagina": 2, "nummer": "15", "tekst": "Pomp twee", "prijs_cent": 8000, "btw_bp": 600, "meegeteld": false, "waarom_niet": "uitsplitsing" },
+  { "pagina": 3, "nummer": "9", "tekst": "Kort volledig", "hoeveelheid": "2 st", "eenheidsprijs_cent": 10000, "prijs_cent": 20000, "korting_bp": 10000, "btw_bp": 600 } ] }
+"@
+$s1120 = Save-Lezing $o1120 @('-TeltNietOp')
+$v1120 = Save-Lezing "{ `"vingerafdruk`": `"$fv1120`", `"vordering`": { `"project`": `"$code1120`", `"nummer`": 1, `"datum`": `"2026-03-01`", `"regels`": [ { `"pagina`": 1, `"tekst`": `"Optie dakraam`", `"aandeel_bp`": 10000, `"bedrag_cent`": 50000, `"btw_bp`": 600 }, { `"pagina`": 1, `"tekst`": `"Pomp twee`", `"aandeel_bp`": 10000, `"bedrag_cent`": 8000, `"btw_bp`": 600 } ] } }" @('-TeltNietOp')
+$r1120 = Invoke-Excel $code1120
+$q1120 = @(Get-Fouten $code1120); $qj1120 = $q1120 | ConvertTo-Json -Compress
+Test-That 'setup TASK-110.20: the Offerte and the Vordering are stored and the excel step runs' (($s1120.code + $v1120.code + $r1120.code) -eq 0) "$(Show $s1120) $(Show $v1120) $(Show $r1120)"
+$opt1120 = @($q1120 | Where-Object { $_.wat_er_staat -like 'Post met prijs telt niet mee:*' -and $_.wat_er_staat -match 'Optie plinten|Optie keuken' })
+Test-That 'TASK-110.20 AC1 (EXP-10, EXP-18) a priced not-counted Post with an option word is a question (vraag) on its Offerte and page with its amount 320,00 and 15.515,02, never a skip' (
+    $opt1120.Count -eq 2 -and @($opt1120 | Where-Object { $_.zekerheid -eq 'vraag' -and $_.pagina -eq 2 -and -not $_.afhandeling }).Count -eq 2 -and (@($opt1120 | ForEach-Object { [long]$_.bedrag_cent } | Sort-Object) -join ',') -eq '32000,1551502' -and
+    @($opt1120 | Where-Object { $_.vraag -match 'optie' -and $_.vraag -match 'vergeten' -and $_.vraag -match '320,00|15515,02' }).Count -eq 2) $qj1120
+$bil1120 = @($q1120 | Where-Object { $_.wat_er_staat -like 'Post met prijs telt niet mee:*' -and $_.wat_er_staat -match 'Optie dakraam' })
+Test-That 'TASK-110.20 AC1 (EXP-10, EXP-18) an option Post that a Vordering bills behaves as today: a Vermoeden (not a question) that names the Vordering' (
+    $bil1120.Count -eq 1 -and $bil1120[0].zekerheid -eq 'vermoeden' -and $bil1120[0].bedrag_cent -eq 50000 -and $bil1120[0].vraag -match 'Vordering 1') $qj1120
+$kf1120 = @(Get-Regel $code1120 'Hoeveelheid maal eenheidsprijs wijkt af')
+$kfError = @($kf1120 | Where-Object { $_.wat_er_staat -match 'Kort fout' })
+Test-That 'TASK-110.20 AC3 (EXP-21) a korting Post whose quantity x price is off beyond the margin, before and after the korting, is a Vermoeden with the difference (50,00) and both readings' (
+    $kfError.Count -eq 1 -and $kfError[0].zekerheid -eq 'vermoeden' -and $kfError[0].bedrag_cent -eq 5000 -and $kfError[0].pagina -eq 3 -and $kfError[0].vraag -match 'korting' -and $kfError[0].vraag -match '500,00' -and $kfError[0].vraag -match '400,00') ($kf1120 | ConvertTo-Json -Compress)
+Test-That 'TASK-110.20 AC3 (EXP-21) a korting Post that fits before the korting (500,00) or after it (450,00) raises nothing' (@($kf1120 | Where-Object { $_.wat_er_staat -match 'Kort bruto|Kort netto' }).Count -eq 0) ($kf1120 | ConvertTo-Json -Compress)
+$kq1120 = @($kf1120 | Where-Object { $_.wat_er_staat -match 'Kort forfait|Kort volledig' })
+Test-That 'TASK-110.20 AC4 (EXP-21) a korting Post that cannot be worked out (a quantity with no number; a korting of 100%) is a question (vraag) with the Post amount (80,00; 200,00), never a skip' (
+    $kq1120.Count -eq 2 -and @($kq1120 | Where-Object { $_.zekerheid -eq 'vraag' }).Count -eq 2 -and (@($kq1120 | ForEach-Object { [long]$_.bedrag_cent } | Sort-Object) -join ',') -eq '8000,20000' -and @($kq1120 | Where-Object { $_.vraag -match 'korting' }).Count -eq 2) ($kf1120 | ConvertTo-Json -Compress)
+$grp1120 = @($q1120 | Where-Object { $_.wat_er_staat -like 'Post met prijs telt niet mee:*' -and $_.wat_er_staat -match 'Dienst A' })
+Test-That 'TASK-110.20 fix 3 (EXP-10, EXP-18) a breakdown is ONE question for its head Post Kraanwerk, amount its price 450,00 (not 150,00 and 300,00 apart: one sum, one answer)' (
+    $grp1120.Count -eq 1 -and $grp1120[0].zekerheid -eq 'vraag' -and $grp1120[0].bedrag_cent -eq 45000 -and $grp1120[0].wat_er_staat -match 'Dienst B' -and @($q1120 | Where-Object { $_.wat_er_staat -match 'Dienst B' }).Count -eq 1) $qj1120
+$pomp1120 = @($q1120 | Where-Object { $_.wat_er_staat -like 'Post met prijs telt niet mee:*' -and $_.wat_er_staat -match 'Pomp' })
+$pompBill = @($pomp1120 | Where-Object { $_.wat_er_staat -match 'Pomp twee' -and $_.zekerheid -eq 'vermoeden' })
+$pompGrp = @($pomp1120 | Where-Object { $_.zekerheid -eq 'vraag' })
+Test-That 'TASK-110.20 fix 4 (EXP-10, EXP-18) a breakdown line that a Vordering bills (Pomp twee 80,00) is a Vermoeden naming the Vordering, as a billed option; the group question holds the other line only (Pomp een, 120,00)' (
+    $pompBill.Count -eq 1 -and $pompBill[0].bedrag_cent -eq 8000 -and $pompBill[0].vraag -match 'Vordering 1' -and $pompGrp.Count -eq 1 -and $pompGrp[0].bedrag_cent -eq 12000 -and $pompGrp[0].wat_er_staat -match 'Pomp een' -and $pompGrp[0].wat_er_staat -notmatch 'Pomp twee') ($pomp1120 | ConvertTo-Json -Compress)
+$rv1120 = Invoke-Werkmap 'vragen-schrijven' @('-Project', $code1120)
+$pg1120 = ([regex]::Match($rv1120.out, "'([^']+vragen\.html)'")).Groups[1].Value
+$html1120 = if ($pg1120 -and [IO.File]::Exists($pg1120)) { [IO.File]::ReadAllText($pg1120, [Text.Encoding]::UTF8) } else { '' }
+$ix1120 = @($opt1120 + $kq1120 + $grp1120 | Sort-Object { [long]$_.bedrag_cent } -Descending | ForEach-Object { $html1120.IndexOf("data-key=`"F$($_.id)`"") })
+Test-That 'TASK-110.20 AC5 (EXP-23) the questions show on vragen.html, one card each, ranked by amount (the biggest first: 15.515,02 before 450,00 before 200,00 before 80,00)' (
+    $rv1120.code -eq 0 -and $html1120.Length -gt 1000 -and @($ix1120 | Where-Object { $_ -lt 0 }).Count -eq 0 -and $ix1120.Count -eq 5 -and (($ix1120 | Sort-Object) -join ',') -eq ($ix1120 -join ',')) "$(Show $rv1120) idx=$($ix1120 -join ',')"
+# Fix 1: the question has its own text. The user answers nee (a real option); a Vordering that bills it later is a NEW open Vermoeden, never folded into the closed row.
+$qp1120 = @($opt1120 | Where-Object { $_.wat_er_staat -match 'Optie plinten' })[0]
+$rn1120 = Invoke-Werkmap 'beantwoord' @('-Fout', [string]$qp1120.id, '-Antwoord', 'nee')
+$fv1120b = 'c3d0' * 16
+[void](Invoke-Werkmap 'document' @('-Project', $code1120, '-Vingerafdruk', $fv1120b, '-Kopie', 'Vorderingen\vordering-o2.pdf', '-Datum', '2026-04-01'))
+$v1120b = Save-Lezing "{ `"vingerafdruk`": `"$fv1120b`", `"vordering`": { `"project`": `"$code1120`", `"nummer`": 2, `"datum`": `"2026-04-01`", `"regels`": [ { `"pagina`": 1, `"tekst`": `"Optie plinten`", `"aandeel_bp`": 10000, `"bedrag_cent`": 32000, `"btw_bp`": 600 } ] } }" @('-TeltNietOp')
+$r1120b = Invoke-Excel $code1120
+$pl1120 = @(Get-Fouten $code1120 | Where-Object { $_.wat_er_staat -like 'Post met prijs telt niet mee:*' -and $_.wat_er_staat -match 'Optie plinten' })
+Test-That 'TASK-110.20 fix 1 (EXP-10, EXP-18) after the user answered nee to the option question, a Vordering that bills the Post later gives a NEW open Vermoeden; the answered question row stays closed' (
+    ($rn1120.code + $v1120b.code + $r1120b.code) -eq 0 -and $pl1120.Count -eq 2 -and @($pl1120 | Where-Object { $_.zekerheid -eq 'vraag' -and $_.afhandeling -match '^Antwoord van de gebruiker: nee' }).Count -eq 1 -and
+    @($pl1120 | Where-Object { $_.zekerheid -eq 'vermoeden' -and -not $_.afhandeling -and $_.bedrag_cent -eq 32000 -and $_.vraag -match 'Vordering 2' }).Count -eq 1) "$(Show $rn1120) $(Show $r1120b) $($pl1120 | ConvertTo-Json -Compress)"
+# Fix 2: a ja on a korting question that cannot be worked out never makes the whole Post amount a Zeker Fout.
+$kfo1120 = @($kq1120 | Where-Object { $_.wat_er_staat -match 'Kort forfait' })[0]
+$kvo1120 = @($kq1120 | Where-Object { $_.wat_er_staat -match 'Kort volledig' })[0]
+$rl1120 = Invoke-Werkmap 'vragen-lezen' @('-Project', $code1120, '-Tekst', "F$($kfo1120.id) ja")
+$kfo1120b = @(Get-Fouten $code1120 | Where-Object { $_.id -eq $kfo1120.id })[0]
+Test-That 'TASK-110.20 fix 2 (EXP-21) a ja from the page on a korting question goes to Claude (the amount is worked out from the Document): nothing stored, the question stays open with its amount' (
+    $rl1120.code -eq 0 -and $rl1120.out -match "Voor Claude: F$($kfo1120.id)" -and $kfo1120b.zekerheid -eq 'vraag' -and -not $kfo1120b.antwoord -and $kfo1120b.bedrag_cent -eq 8000) "$(Show $rl1120) $($kfo1120b | ConvertTo-Json -Compress)"
+$rb1120 = Invoke-Werkmap 'beantwoord' @('-Fout', [string]$kvo1120.id, '-Antwoord', 'ja')
+$kvo1120b = @(Get-Fouten $code1120 | Where-Object { $_.id -eq $kvo1120.id })[0]
+Test-That 'TASK-110.20 fix 2 (EXP-21) a ja through the verb on a korting question stores no amount: never a Zeker Fout of the whole Post amount (200,00)' (
+    $rb1120.code -eq 0 -and $kvo1120b.zekerheid -eq 'zeker' -and $null -eq $kvo1120b.bedrag_cent) "$(Show $rb1120) $($kvo1120b | ConvertTo-Json -Compress)"
 # ---- AC4: what only the model can see is in the Expert text, and the Expert text says what the script stores by itself
 $skill = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\plugins\assistent-expertise\skills\expert\SKILL.md'), [Text.Encoding]::UTF8)
 Test-That 'TASK-47 AC4 the Expert text says the excel step stores the line checks itself as Vermoeden (amount against its Post, meerwerk without a Post, a Post left out of a printed total) and the Expert stores none of them again' (
