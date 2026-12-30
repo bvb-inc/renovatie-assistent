@@ -237,6 +237,21 @@ Test-That 'AC1 the number is stored trimmed: "F-9 " and "F-9" are one Factuur' (
 $r = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpF2, '-Nummer', 'C-1', '-Bedrag', '-5000', '-Btw', '-300', '-TeltMee', 'nee')
 Test-That 'AC1 a negative amount is stored, and the reply says creditnota' ($r.code -eq 0 -and $r.out -match 'creditnota' -and (Get-Factuur 'C-1')[0]['Factuur excl. btw'] -eq '-50.00') (Show $r)
 
+# TASK-110.10 fix round 1: two copies of one voorschot (no Vordering) must not both count: the compare is NULL-safe.
+$fpP1 = 'c3' * 32; $fpP2 = 'c4' * 32
+[void](Invoke-Werkmap 'document' @('-Project', 'TS26-PRO', '-Vingerafdruk', $fpP1, '-Kopie', 'Facturen\voorschot-a.pdf'))
+[void](Invoke-Werkmap 'document' @('-Project', 'TS26-PRO', '-Vingerafdruk', $fpP2, '-Kopie', 'Facturen\voorschot-b.pdf'))
+$r1 = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpP1, '-Nummer', 'V-1', '-Bedrag', '10000')
+$before = Get-AllRows
+$r2 = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpP2, '-Nummer', 'V-1', '-Bedrag', '10000')
+Test-That 'TASK-110.10 a second counting Factuur without a Vordering is refused naming the first, nothing changed' ($r1.code -eq 0 -and $r2.code -eq 1 -and $r2.out -match '^Niet gedaan: .*V-1' -and (Get-AllRows) -ceq $before) "$(Show $r1) $(Show $r2)"
+$r3 = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpP2, '-Nummer', 'V-1', '-Bedrag', '10000', '-TeltMee', 'nee')
+Test-That 'TASK-110.10 the second copy of a voorschot is stored when it does not count' ($r3.code -eq 0) (Show $r3)
+# Two different voorschot invoices (other numbers, no Vordering) are normal: both count.
+$r4 = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpP2, '-Nummer', 'V-2', '-Bedrag', '20000')
+$cnt = ("SELECT count(*) FROM facturen WHERE vordering_id IS NULL AND telt_mee = 1 AND nummer IN ('V-1', 'V-2');" | & $env:ASSISTENT_SQLITE3 -batch $db) -join ''
+Test-That 'TASK-110.10 two voorschot Facturen with different numbers both count' ($r4.code -eq 0 -and $cnt -eq '2') "$(Show $r4) counting=$cnt"
+
 # ---- Review fix 2: a kept line that is no longer meerwerk or minwerk loses its Akkoord, with one question
 $r = Save-Lezing "{ `"vingerafdruk`": `"$fpO`", `"posten`": [ { `"pagina`": 1, `"nummer`": `"1.1`", `"tekst`": `"Sloopwerk`", `"prijs_cent`": 100000, `"btw_bp`": 600 }, { `"pagina`": 2, `"nummer`": `"3.1`", `"tekst`": `"Extra stopcontact`", `"prijs_cent`": 12000, `"btw_bp`": 600 } ] }"
 $wd = (Invoke-Werkmap 'waarden' @('-Project', 'TS26-PRO')).out | ConvertFrom-Json
@@ -288,6 +303,55 @@ foreach ($c in $wrong) {
     $lines = @($r.out -split "`r?`n" | Where-Object { $_ })
     Test-That "AC4 $($c[0]) is refused with one Dutch line and changes nothing" ($r.code -eq 1 -and $lines.Count -eq 1 -and $lines[0] -match '^Niet gedaan: ' -and $lines[0] -match [regex]::Escape($c[3]) -and
         -not $r.err -and $before -match 'K-77' -and (Get-AllRows) -ceq $before) (Show $r)
+}
+
+# ---- TASK-110.10: the Expert text names factuur and akkoord, so a live run stores the Factuur and the Akkoord.
+# Replay: take the command of the Expert's table as written, fill its placeholders, run it, read the table and the tab.
+$skillText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\plugins\assistent-expertise\skills\expert\SKILL.md'), [Text.Encoding]::UTF8)
+function Get-TextCommand([string]$verb) {
+    $m = [regex]::Match($skillText, '\|[^\r\n|]*\|\s*`(' + $verb + ' -[^`\r\n]*)`')
+    if (-not $m.Success) { return $null }
+    return $m.Groups[1].Value
+}
+# The text command as an argument list: each -Name '<placeholder>' takes its value from $values.
+function ConvertTo-ReplayArgs([string]$command, [hashtable]$values) {
+    $list = @()
+    foreach ($m in [regex]::Matches($command, "-(\w+) '<[^>]*>'")) {
+        if (-not $values.ContainsKey($m.Groups[1].Value)) { throw "text option -$($m.Groups[1].Value) has no test value" }
+        $list += @("-$($m.Groups[1].Value)", $values[$m.Groups[1].Value])
+    }
+    return $list
+}
+$fpTO = '71' * 32; $fpTV = '72' * 32; $fpTF = '73' * 32; $fpTA = '74' * 32
+[void](Invoke-Werkmap 'project' @('-Klant', $k, '-Naam', 'Teksten', '-Code', 'TS26-TXT'))
+foreach ($d in @(@($fpTO, 'Offertes\o.pdf'), @($fpTV, 'Vorderingen\v.pdf'), @($fpTF, 'Facturen\f.pdf'), @($fpTA, 'Akkoorden\a.eml'))) {
+    [void](Invoke-Werkmap 'document' @('-Project', 'TS26-TXT', '-Vingerafdruk', $d[0], '-Kopie', $d[1]))
+}
+[void](Save-Lezing "{ `"vingerafdruk`": `"$fpTO`", `"posten`": [ { `"pagina`": 1, `"nummer`": `"1.1`", `"tekst`": `"Dakwerk`", `"prijs_cent`": 100000, `"btw_bp`": 600 }, { `"pagina`": 2, `"nummer`": `"3.1`", `"tekst`": `"Extra raam`", `"prijs_cent`": 12000, `"btw_bp`": 600, `"soort`": `"meerwerk`" } ] }")
+[void](Save-Lezing "{ `"vingerafdruk`": `"$fpTV`", `"vordering`": { `"project`": `"TS26-TXT`", `"nummer`": 1, `"datum`": `"2026-05-01`", `"regels`": [ { `"pagina`": 1, `"nummer`": `"1.1`", `"tekst`": `"Dakwerk`", `"aandeel_bp`": 5000, `"bedrag_cent`": 50000, `"btw_bp`": 600 } ] } }")
+$wdT = (Invoke-Werkmap 'waarden' @('-Project', 'TS26-TXT')).out | ConvertFrom-Json
+$raam = [string](@(@($wdT.documenten | Where-Object { $_.vingerafdruk -eq $fpTO })[0].posten | Where-Object { $_.nummer -eq '3.1' })[0].id)
+$cmdF = Get-TextCommand 'factuur'
+Test-That 'TASK-110.10 AC1 the Expert text names the verb factuur in a command with its options' ($null -ne $cmdF -and $cmdF -match '-Vingerafdruk' -and $cmdF -match '-Nummer' -and $cmdF -match '-Vordering' -and $cmdF -match '-Bedrag' -and $cmdF -match '-Btw') "$cmdF"
+$factuurRow = [regex]::Match($skillText, '(?m)^\|[^\r\n]*`factuur -[^\r\n]*$').Value
+Test-That 'TASK-110.10 fix 1 the factuur row names -NieuwNummer for a number fix and says a repeat call never changes the number' ($factuurRow -match "-NieuwNummer '<juist nummer>'" -and $factuurRow -match 'nooit het nummer' -and $factuurRow -notmatch 'verbetert ze') $factuurRow
+Test-That 'TASK-110.10 fix 2 SKILL.md stays within the 120 line limit' (@($skillText -split "`n").Count -le 120) "$(@($skillText -split "`n").Count)"
+$cmdA = Get-TextCommand 'akkoord'
+Test-That 'TASK-110.10 AC1 the Expert text names the verb akkoord in a command with its options' ($null -ne $cmdA -and $cmdA -match '-Rij' -and $cmdA -match '-Vingerafdruk') "$cmdA"
+Test-That 'TASK-110.10 AC1 step 3 of the Expert text tells the Expert to store each Factuur' ($skillText -match '(?m)^3\. [^\r\n]*`factuur`') ''
+if ($cmdF) {
+    $r = Invoke-Werkmap 'factuur' (ConvertTo-ReplayArgs $cmdF @{ Vingerafdruk = $fpTF; Nummer = 'T-1'; Vordering = '1'; Bedrag = '50000'; Btw = '3000' })
+    Test-That 'TASK-110.10 AC2 replay: the factuur command of the text stores a Factuur' ($r.code -eq 0 -and $r.out -match 'T-1') (Show $r)
+    $rows = ("SELECT nummer || '|' || excl_btw_cent || '|' || btw_cent FROM facturen;" | & $env:ASSISTENT_SQLITE3 -batch $db) -join ','
+    Test-That 'TASK-110.10 AC2 replay: the facturen table has the row of the text command' ($rows -match 'T-1\|50000\|3000') $rows
+    [void](Invoke-Werkmap 'excel' @('-Project', 'TS26-TXT', '-Bestand', $xlsx))
+    $tab = @((Get-Rows $xlsx 'Facturen' 'Vordering') | Where-Object { $_['Factuur'] -eq 'T-1' })
+    Test-That 'TASK-110.10 AC2 replay: the Facturen tab shows the Factuur on its Vordering' ($tab.Count -eq 1 -and $tab[0]['Vordering'] -eq 'Vordering 1' -and $tab[0]['Factuur excl. btw'] -eq '500.00') "$($tab | ConvertTo-Json -Compress)"
+}
+if ($cmdA) {
+    $r = Invoke-Werkmap 'akkoord' (ConvertTo-ReplayArgs $cmdA @{ Rij = $raam; Vingerafdruk = $fpTA })
+    $akk = ("SELECT akkoord_id = (SELECT id FROM documenten WHERE vingerafdruk = '$fpTA') FROM posten WHERE id = $raam;" | & $env:ASSISTENT_SQLITE3 -batch $db) -join ','
+    Test-That 'TASK-110.10 AC1 replay: the akkoord command of the text stores the Akkoord of a meerwerk Post' ($raam -match '^\d+$' -and $r.code -eq 0 -and $r.out -match 'a\.eml' -and $akk -eq '1') "$(Show $r) akkoord=$akk raam=$raam"
 }
 
 if ($fail -gt 0) { "$fail failed (test folder kept: $base)"; exit 1 }

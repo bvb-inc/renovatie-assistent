@@ -12,7 +12,8 @@ using namespace System.Management.Automation.Language
 # as -Werkmap; the write script checks every step itself when it runs (GRD-08). Undo asks. The store script of the
 # expertise plugin passes only for a reading verb, called alone, with fixed text (GRD-14); its other verbs ask.
 # Claude's own write and edit tools pass only inside the work folder, never through a link or into a file that steers
-# Claude (GRD-09, GRD-10, GRD-04). The web tools and Monitor always ask (GRD-12). Bash: every command asks.
+# Claude (GRD-09, GRD-10, GRD-04). The web tools and Monitor always ask (GRD-12). Bash: every command asks. SendMessage is
+# refused (GRD-16, TASK-76): it resumes a helper in the background and ends the chat's turn mid-check.
 # Input it cannot read or parse asks (GRD-06); a guard that fails blocks the call (hooks.json). PowerShell 5.1; ASCII.
 $ErrorActionPreference = 'Stop'
 $readTools = @(
@@ -29,6 +30,7 @@ $askOverwrite = 'Bewaking: Claude wil een bestaand bestand helemaal overschrijve
 $fileTools = @('Write', 'Edit', 'MultiEdit', 'NotebookEdit')
 $askWeb = 'Bewaking: Claude wil iets op internet opzoeken of openen. Zo kan ook informatie naar buiten gaan. Mag dat?'
 $askMail = 'Bewaking: Claude wil je mail lezen of doorzoeken. Mag dat?'
+$denySendMessage = 'Bewaking: een helper verder laten werken met SendMessage loopt op de achtergrond, en dan stopt je beurt midden in het werk. Start de helper opnieuw, niet op de achtergrond, met de hele opdracht, en wacht op zijn antwoord.'
 $packageRoot = Split-Path -Parent $PSScriptRoot
 # Names of files and folders that steer Claude: settings, tools, instructions (GRD-04).
 $steering = @('.claude', '.git', '.mcp.json', 'claude.md', 'claude.local.md', 'agents.md', 'assistent.db')
@@ -171,7 +173,7 @@ $storeReads = @{
     'controle' = @('project'); 'fouten' = @('project'); 'vragen' = @('project')
     'reken' = @('bedrag', 'aandeel', 'aantal', 'project'); 'tel' = @('bestand'); 'nooitaangerekend' = @('vingerafdruk', 'datum')
     'lezing' = @('vingerafdruk'); 'documenten' = @('project'); 'projectgegevens' = @('code'); 'projectcode' = @('adres'); 'gelijkend' = @('project')
-    'taken' = @('project'); 'vandaag' = @('project')
+    'taken' = @('project'); 'vandaag' = @('project'); 'vragen-schrijven' = @('project')
 }
 # TASK-28: a helper gets only the package calls its role needs. Claude Code puts agent_type in the input of every hook
 # that fires inside a subagent (hooks docs, common input fields); plugin helpers report it as <plugin>:<name>. Inside
@@ -188,7 +190,10 @@ $helperRoles = @{
         'klant', 'project', 'firma', 'categorie', 'rol', 'alias')
 }
 $helperFolders = @{ lezer = 'lezingen' }
+$denyNoStore = 'Bewaking: het archiefscript van de expertise-plugin is niet gevonden voor deze map. Zonder dat script mag deze helper ({0}) het niet aanroepen. Meld dit aan de gebruiker.'
 $denyHelper = 'Bewaking: deze helper ({0}) mag dit niet doen. Het hoort niet bij zijn taak, dus het is geweigerd.'
+# TASK-75 (GRD-15, EXP-04): a helper's Write over an existing file in its own folder is still refused, but the text names the cause.
+$denyExists = 'Bewaking: dit bestand bestaat al ({1}). Deze helper ({0}) overschrijft nooit een bestand: schrijf een nieuw bestand met het volgende vrije nummer.'
 
 # The helper's own name ("assistent-expertise:lezer" -> "lezer"), or $null when the call is not inside a helper.
 $script:helperName = $null
@@ -206,27 +211,46 @@ function Get-RoleUse([string]$command, [string]$helper) {
     $verbs = $helperRoles[$helper]
     if (-not $verbs) { return 'none' }
     if ($command -match '(?i)schrijf\.ps1') { return 'outside' }
-    $named = [regex]::Matches($command, '(?i)assistent\.ps1').Count
-    if ($named -eq 0) { return 'none' }
+    if ($command -notmatch '(?i)assistent\.ps1') { return 'none' }
     $tokens = $null; $errors = $null
     $ast = [Parser]::ParseInput($command, [ref]$tokens, [ref]$errors)
     if ($errors.Count -gt 0) { return 'outside' }
-    $own = 0
-    foreach ($c in $ast.FindAll({ param($x) $x -is [CommandAst] }, $true)) {
+    $commands = @($ast.FindAll({ param($x) $x -is [CommandAst] }, $true))
+    # TASK-70: the own call is one powershell command, alone in the input, whose only words before -File are the
+    # harmless flags of Get-ShellPrefixEnd, with no redirection. After the verb only fixed text may follow (checked
+    # below). So no helper-written code runs first, after, or inside an argument: -Command, -EncodedCommand, an
+    # abbreviation, a colon form, dot-sourcing, & calls, a chain, a pipe, a newline, a second script, $( ) and method
+    # calls all end here as 'outside'. The file name inside a fixed argument is data for the script.
+    $call = $null
+    foreach ($c in $commands) {
         if ($shells -notcontains (Get-PlainName $c)) { continue }
         $elements = @($c.CommandElements | Select-Object -Skip 1)
-        for ($i = 0; $i -lt $elements.Count - 1; $i++) {
-            if ($elements[$i].Extent.Text -notmatch '^(?i)-(f|file)$' -or -not ($elements[$i + 1] -is [StringConstantExpressionAst])) { continue }
-            if (-not ($elements[$i + 1].Value -match '(?i)(^|[\\/])assistent\.ps1$')) { continue }
-            $verb = if (($i + 2) -lt $elements.Count) { $elements[$i + 2] } else { $null }
-            if (-not ($verb -is [StringConstantExpressionAst])) { return 'outside' }
-            if (-not ($verbs | Where-Object { [string]::Equals($_, $verb.Value, [StringComparison]::OrdinalIgnoreCase) })) { return 'outside' }
-            $own++
-        }
+        $i = Get-ShellPrefixEnd $elements
+        if (($i + 1) -ge $elements.Count -or $elements[$i].Extent.Text -notmatch '^(?i)-(f|file)$' -or
+            -not ($elements[$i + 1] -is [StringConstantExpressionAst]) -or
+            -not ($elements[$i + 1].Value -match '(?i)(^|[\\/])assistent\.ps1$')) { continue }
+        if ($call) { return 'outside' }
+        $call = @{ c = $c; elements = $elements; i = $i }
     }
-    if ($own -ne $named) { return 'outside' }
-    if ($own -eq 1 -and @($ast.FindAll({ param($x) $x -is [CommandAst] }, $true)).Count -eq 1) { return 'own' }
-    return 'none'
+    if (-not $call -or $commands.Count -ne 1 -or -not (Test-LoneCommand $call.c)) { return 'outside' }
+    if ($call.c.Redirections.Count -ne 0) { return 'outside' }
+    $target = $call.elements[$call.i + 1]
+    $verb = if (($call.i + 2) -lt $call.elements.Count) { $call.elements[$call.i + 2] } else { $null }
+    if (-not ($verb -is [StringConstantExpressionAst])) { return 'outside' }
+    if (-not ($verbs | Where-Object { [string]::Equals($_, $verb.Value, [StringComparison]::OrdinalIgnoreCase) })) { return 'outside' }
+    # Every word after the verb is fixed text: a $( ), a method call or a variable there would run helper-written code
+    # when the user answers the routine question.
+    if (-not (Test-FixedArguments @($call.elements | Select-Object -Skip ($call.i + 3)))) { return 'outside' }
+    # TASK-62: the own call is the installed store script itself, written as its full real path (same checks as
+    # Test-StoreScript: location, links, hard links). A lookalike, such as lezingen\assistent.ps1 that the Lezer wrote,
+    # counts as outside. With no store script installed at all, a full path outside the work folder gets a text that
+    # says so (the verb and the arguments were checked first).
+    if (-not (Test-StoreScript $target)) {
+        if (-not (Get-StoreScript) -and (Test-FullPath $target.Value) -and
+            -not ($workRoot -and $target.Value.StartsWith($workRoot + '\', [StringComparison]::OrdinalIgnoreCase))) { return 'nostore' }
+        return 'outside'
+    }
+    return 'own'
 }
 
 # PowerShell reads a hyphen, an en dash, an em dash or a horizontal bar in front of a word as a parameter name.
@@ -290,6 +314,13 @@ public static class GuardFileFacts {
 # The script needs a full path with no link on the way, one name only (no hard link), and a final path outside the
 # work folder (there Claude could change it without a question).
 function Get-StoreScript {
+    # TASK-70: one look-up for each hook run (the hook judges one call), not one for each place that asks.
+    if (-not $script:storeLooked) { $script:storeScript = Find-StoreScript; $script:storeLooked = $true }
+    return $script:storeScript
+}
+$script:storeLooked = $false
+$script:storeScript = $null
+function Find-StoreScript {
     if (-not $workRoot) { return $null }
     $config = $env:CLAUDE_CONFIG_DIR
     if (-not $config) { $config = Join-Path $env:USERPROFILE '.claude' }
@@ -299,6 +330,8 @@ function Get-StoreScript {
     if (-not ('GuardFileFacts' -as [type])) { Add-Type -TypeDefinition $fileFacts }
     $work = [GuardFileFacts]::FinalPath($workRoot)
     foreach ($p in @($installed.plugins.PSObject.Properties | Where-Object { $_.Name -ceq 'assistent-expertise@renovatie-assistent' } | ForEach-Object { @($_.Value) })) {
+        # Project installs only (install.ps1 installs no other): an entry must name this work folder. A user-scope entry
+        # has no projectPath and is never used (TASK-70, architect decision: nothing new passes without a question).
         if (-not ($p.projectPath -is [string] -and $p.installPath -is [string])) { continue }
         try {
             $listed = [IO.Path]::GetFullPath($p.projectPath).TrimEnd('\')
@@ -322,14 +355,18 @@ function Test-StoreScript($e) {
 
 # The call is the only command of the input, with no redirection, and its arguments are one reading verb, then only
 # that verb's parameters, each once, each with fixed text: -Werkmap equal to the project folder, -Bestand a file in it.
-function Test-StoreRead($c, $list) {
+function Test-LoneCommand($c) {
     $pipe = $c.Parent
-    if (-not ($pipe -is [PipelineAst]) -or $pipe.PipelineElements.Count -ne 1 -or $c.Redirections.Count -ne 0) { return $false }
+    if (-not ($pipe -is [PipelineAst]) -or $pipe.PipelineElements.Count -ne 1) { return $false }
     $named = $pipe.Parent
     if (-not ($named -is [NamedBlockAst]) -or $named.Statements.Count -ne 1 -or $named.Traps) { return $false }
     $top = $named.Parent
-    if ($top.Parent -or $top.ParamBlock -or $top.BeginBlock -or $top.ProcessBlock -or $top.DynamicParamBlock -or
-        @($top.UsingStatements).Count -ne 0) { return $false }
+    return -not ($top.Parent -or $top.ParamBlock -or $top.BeginBlock -or $top.ProcessBlock -or $top.DynamicParamBlock -or
+        @($top.UsingStatements).Count -ne 0)
+}
+
+function Test-StoreRead($c, $list) {
+    if (-not (Test-LoneCommand $c) -or $c.Redirections.Count -ne 0) { return $false }
     if ($c.Extent.Text.Contains('--%') -or $list.Count -lt 1) { return $false }
     $verb = $list[0]
     if (-not ($verb -is [StringConstantExpressionAst]) -or @($storeReads.Keys) -cnotcontains $verb.Value) { return $false }
@@ -431,6 +468,27 @@ function Test-WorkPath([string]$path) {
     return $true
 }
 
+# TASK-70: where the words of a powershell call that are no flags we know begin: the index of the first element after
+# -NoProfile, -NonInteractive, -NoLogo and -ExecutionPolicy <word> (the only words allowed in front of -File). Anything
+# else ends the scan: -Command, -EncodedCommand, an abbreviation, a colon form, a built value.
+function Get-ShellPrefixEnd($elements) {
+    $i = 0
+    while ($i -lt $elements.Count) {
+        $text = $elements[$i].Extent.Text
+        if ($text -match '^(?i)-(noprofile|nop|noninteractive|nologo)$') { $i++; continue }
+        if ($text -match '^(?i)-(executionpolicy|ep|ex)$') {
+            # Only a plain policy word: a list or a built value could hand powershell a -Command (fifth review).
+            if (($i + 1) -ge $elements.Count) { break }
+            $policy = $elements[$i + 1]
+            if (-not ($policy -is [StringConstantExpressionAst]) -or
+                -not ($policies | Where-Object { [string]::Equals($_, $policy.Value, [StringComparison]::OrdinalIgnoreCase) })) { break }
+            $i += 2; continue
+        }
+        break
+    }
+    return $i
+}
+
 function Get-CommandRisk($c) {
     if ($c.InvocationOperator -ne 'Unknown') { return $askOther }
     $name = Get-PlainName $c
@@ -439,24 +497,12 @@ function Get-CommandRisk($c) {
     if ($shells -contains $name) {
         # Only "powershell [-NoProfile] [-ExecutionPolicy x] -File <script> <fixed text>" passes, for our reader, our
         # write script, and a reading call of the installed store script (GRD-14).
-        $i = 0
-        while ($i -lt $elements.Count) {
-            $text = $elements[$i].Extent.Text
-            if ($text -match '^(?i)-(noprofile|nop|noninteractive|nologo)$') { $i++; continue }
-            if ($text -match '^(?i)-(executionpolicy|ep|ex)$') {
-                # Only a plain policy word: a list or a built value could hand powershell a -Command (fifth review).
-                $policy = $elements[$i + 1]
-                if (-not ($policy -is [StringConstantExpressionAst]) -or
-                    -not ($policies | Where-Object { [string]::Equals($_, $policy.Value, [StringComparison]::OrdinalIgnoreCase) })) { break }
-                $i += 2; continue
-            }
-            if ($text -match '^(?i)-(f|file)$' -and ($i + 1) -lt $elements.Count) {
-                $rest = @($elements | Select-Object -Skip ($i + 2))
-                if ((Test-PackageScript $elements[$i + 1] 'lees.ps1') -and (Test-FixedArguments $rest)) { return $null }
-                if ((Test-PackageScript $elements[$i + 1] 'schrijf.ps1') -and (Test-WriteArguments $rest)) { return $null }
-                if ((Test-StoreRead $c $rest) -and (Test-StoreScript $elements[$i + 1])) { return $null }
-            }
-            break
+        $i = Get-ShellPrefixEnd $elements
+        if ($i -lt $elements.Count -and $elements[$i].Extent.Text -match '^(?i)-(f|file)$' -and ($i + 1) -lt $elements.Count) {
+            $rest = @($elements | Select-Object -Skip ($i + 2))
+            if ((Test-PackageScript $elements[$i + 1] 'lees.ps1') -and (Test-FixedArguments $rest)) { return $null }
+            if ((Test-PackageScript $elements[$i + 1] 'schrijf.ps1') -and (Test-WriteArguments $rest)) { return $null }
+            if ((Test-StoreRead $c $rest) -and (Test-StoreScript $elements[$i + 1])) { return $null }
         }
         return $askOther
     }
@@ -606,6 +652,9 @@ try {
     if ($tool -eq 'WebFetch' -or $tool -eq 'WebSearch') { Write-Ask $askWeb }
     # Monitor runs a shell command in the background, like Bash (GRD-12).
     if ($tool -eq 'Monitor') { Write-Ask $askBash }
+    # GRD-16 (TASK-76, EXP-04): SendMessage resumes a helper in the background, so the chat's turn ends mid-check (runs t24 to t67: every
+    # SendMessage ended a turn). A refusal, not a question: the user cannot judge it, and a new helper in the foreground does the same job.
+    if ($tool -eq 'SendMessage') { Write-Deny $denySendMessage }
     if ($fileTools -contains $tool) {
         $path = $in.tool_input.file_path
         if ($tool -eq 'NotebookEdit') { $path = $in.tool_input.notebook_path }
@@ -623,7 +672,10 @@ try {
         if ($workRoot -and [string]::Equals($path, $workRoot + '\CLAUDE.md', [StringComparison]::OrdinalIgnoreCase)) { Write-Ask $askMemory }
         if (-not (Test-WorkPath $path)) { Write-Ask ($askFile -f $path) }
         # Write replaces a whole file; like the write script, it never overwrites without a question.
-        if ($tool -eq 'Write' -and (Test-Path -LiteralPath $path)) { Write-Ask ($askOverwrite -f $path) }
+        if ($tool -eq 'Write' -and (Test-Path -LiteralPath $path)) {
+            if ($script:helperName) { Write-Deny ($denyExists -f $script:helperName, $path) }
+            Write-Ask ($askOverwrite -f $path)
+        }
         exit 0
     }
     if ($tool -eq 'Bash' -or $tool -eq 'PowerShell') {
@@ -632,6 +684,7 @@ try {
         if ($tool -eq 'PowerShell' -and $script:helperName) {
             $use = Get-RoleUse $command $script:helperName
             if ($use -eq 'outside') { Write-Deny ($denyHelper -f $script:helperName) }
+            if ($use -eq 'nostore') { Write-Deny ($denyNoStore -f $script:helperName) }
             if ($use -eq 'own') { $script:keepAsk = $true }
         }
         if ($tool -eq 'PowerShell') { $risk = Get-PowerShellRisk $command } else { $risk = Get-BashRisk $command }

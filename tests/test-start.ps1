@@ -13,16 +13,29 @@ $checks = @(
     @{ n='holds the proefcode';      ok=($out -match 'Proefcode: [A-Z]+-\d+') }
     @{ n='holds the rules title';    ok=($out -match 'Werkregels') }
     @{ n='Dutch letters intact';     ok=($out.Contains([string][char]0x00E9)) }
-    @{ n='undo path filled in';      ok=($out.Contains((Join-Path $pluginRoot 'scripts\undo.ps1'))) }
-    @{ n='reader path filled in';    ok=($out.Contains((Join-Path $pluginRoot 'scripts\lees.ps1'))) }
+    @{ n='the scripts folder is named once, with its real path'; ok=(([regex]::Matches($out, [regex]::Escape((Join-Path $pluginRoot 'scripts')))).Count -eq 1 -and $out.Contains('-File "<scripts>\<naam>.ps1"')) }
+    @{ n='undo script named'; ok=($out -match 'script `undo\.ps1` uit') }
+    @{ n='reader script named, its file in single quotes (a $ stays text)'; ok=$out.Contains('`lees.ps1 ''<bestand>''`') }
     @{ n='no placeholder left';      ok=(-not $out.Contains('{PLUGIN}')) }
-    @{ n='write script path filled in (GRD-08)'; ok=($out.Contains((Join-Path $pluginRoot 'scripts\schrijf.ps1')) -and $out.Contains("-Werkmap '") -and
+    @{ n='write script named (GRD-08)'; ok=($out.Contains('`schrijf.ps1 -Werkmap ') -and
         $out.Contains(' kopieer ') -and $out.Contains(' verplaats ') -and $out.Contains(' hernoem ') -and $out.Contains(' map ')) }
-    @{ n='write steps shown in a working order: map first'; ok=($out -match "-Werkmap '<werkmap>' map '<map>' kopieer") }
-    @{ n='reader file in single quotes (a $ stays text)'; ok=$out.Contains("lees.ps1`" '<bestand>'") }
+    @{ n='write steps shown in a working order: map first'; ok=($out -match "schrijf\.ps1 -Werkmap '<werkmap>' map '<map>' kopieer") }
     @{ n='no list of forms that avoid a question'; ok=(-not $out.Contains('Copy-Item -LiteralPath') -and -not $out.Contains('zonder vraag')) }
     @{ n='stop after a no (RPL-07)'; ok=($out -match '(?m)^17\. .*\bnee\b') }
     @{ n='under 10000 characters';   ok=($out.Length -gt 0 -and $out.Length -lt 10000) }
+)
+# LRN-03 to LRN-06: rule 12, the one rule for what Claude keeps in the Werkmap's CLAUDE.md.
+$rule12 = ([regex]::Match($out, '(?ms)^12\. .*?(?=^13\. )')).Value
+$checks += @(
+    @{ n='LRN-03: rule 12: an answer for one Document stays in the database, not in CLAUDE.md'; ok=($rule12 -match 'database' -and $rule12 -match 'nooit in CLAUDE\.md') }
+    @{ n='LRN-03: rule 12: asks "Onthouden?" with the choices firma X, alle projecten, niet'; ok=($rule12 -match 'Onthouden\?' -and $rule12 -match 'Voor firma' -and $rule12 -match 'Voor alle projecten' -and $rule12 -match '"Niet"') }
+    @{ n='LRN-03: rule 12: the line form with date, scope, rule and source, under Algemeen or Per firma'; ok=($rule12.Contains('- <jjjj-mm-dd> | <alle projecten of firma X> | <regel> | bron: <waar>') -and
+        $rule12.Contains('## Algemeen') -and $rule12.Contains('## Per firma')) }
+    @{ n='LRN-04: rule 12: reads CLAUDE.md first; the same topic asks "Vervangt dit de regel van" and is replaced, never a second line'; ok=($rule12 -match 'Lees eerst CLAUDE\.md' -and $rule12 -match 'Vervangt dit de regel van <datum>\?' -and $rule12 -match 'nooit een tweede regel') }
+    @{ n='LRN-06: rule 12: no headings yet, ask "Je afspraken ordenen?"; no means append; an old line counts as alle projecten'; ok=($rule12 -match 'Je afspraken ordenen\?' -and $rule12 -match 'nee: onderaan' -and $rule12 -match 'oude regel telt als alle projecten') }
+    @{ n='LRN-03: rule 12: the line form is exactly date | scope | rule | source'; ok=($rule12 -match '(?m)Kort: `- <jjjj-mm-dd> \| <alle projecten of firma X> \| <regel> \| bron: <waar>`,') }
+    @{ n='LRN-06: rule 12: the ordering question comes once per session'; ok=($rule12 -match 'keer per sessie "Je afspraken ordenen\?"') }
+    @{ n='LRN-03: rule 12 does not use "correctie" alone (a Correctie is one Document field)'; ok=($rule12 -match 'een correctie van hoe je werkt' -and $rule12 -notmatch 'firma, correctie') }
 )
 
 # GRD-13: the start hook leaves a mark for its session in the work folder's .claude folder, so the reserve guard knows
@@ -115,9 +128,9 @@ try {
     $checks += @{ n='STA-01, TAK-04: expertise: the project rules are in the context, after the basis rules'; ok=($r.out -match '(?m)^# Werkregels voor projecten' -and
         $r.out.IndexOf('Werkregels van de renovatie-assistent') -lt $r.out.IndexOf('Werkregels voor projecten')) }
     $checks += @{ n='GRD-14: the project rules give the store script call with its real path and work folder'; ok=($r.out.Contains("-File '$assistent' <opdracht> -<naam> '<waarde>' -Werkmap '$werk'")) }
-    $checks += @{ n='TAK-03: the project rules give the write script call for a Klaar Taak'; ok=($r.out.Contains("-File `"$(Join-Path $pluginRoot 'scripts\schrijf.ps1')`" -Werkmap '$werk' map '<bord>\completed' verplaats")) }
+    $checks += @{ n='TAK-03: the project rules give the write script call for a Klaar Taak'; ok=($r.out.Contains('`schrijf.ps1 -Werkmap ''<werkmap>'' map ''<bord>\completed'' verplaats')) }
     $checks += @{ n='the project rules leave no placeholder'; ok=($r.out -notmatch '\{(ARCHIEF|WERKMAP|PLUGIN)\}') }
-    $checks += @{ n="the project rules double a ' in the work folder (rules head, Klaar move)"; ok=(([regex]::Matches($rq.out, [regex]::Escape("-Werkmap '" + $tmp + "\Werk O''Testers'"))).Count -ge 2) }
+    $checks += @{ n="the project rules double a ' in the work folder (rules head)"; ok=(([regex]::Matches($rq.out, [regex]::Escape("-Werkmap '" + $tmp + "\Werk O''Testers'"))).Count -ge 1) }
     Set-Installed @('assistent-basis@renovatie-assistent')
     $ru = Invoke-StartCheck $werk
     $checks += @{ n='ARC-09: utilities only: no store script line'; ok=($ru.out -notmatch 'assistent\.ps1') }
@@ -206,7 +219,7 @@ try {
 
     # Review 1 of TASK-22: the biggest start output stays under the 10,000 characters Claude Code takes from a hook:
     # a long OneDrive-like work folder path (made up), the project rules, 30 missing copies and 60 items with long names
-    # in _te_verwijderen. The delete question names at most 5 items and says how many more there are.
+    # in _te_verwijderen. The delete question names at most 3 items and says how many more there are.
     $real = $werk
     $werk = Join-Path $tmp 'OneDrive - Testbedrijf Renovaties BV\Documenten\Werkmap van de renovatie-assistent proef'
     New-Item -ItemType Directory -Force -Path (Join-Path $werk '.claude'), (Join-Path $werk '_te_verwijderen') | Out-Null
@@ -217,12 +230,20 @@ try {
     $values = @(for ($d = 1; $d -le 30; $d++) { "(1, '$($d.ToString('x64'))', 'klanten\Klant Proef\Project\Offertes\$long $d.pdf')" }) -join ', '
     Invoke-Sqlite ("INSERT INTO klanten (naam) VALUES ('Klant Proef'); INSERT INTO projecten (klant_id, naam, code) VALUES (1, 'Project', 'P1-PRF');" +
         "INSERT INTO documenten (project_id, vingerafdruk, kopie_pad) VALUES $values;")
+    # LRN-05: the warning for a CLAUDE.md of 151 lines is part of the worst case too.
+    [IO.File]::WriteAllText((Join-Path $werk 'CLAUDE.md'), ((1..151 | ForEach-Object { "- regel $_" }) -join "`r`n"), (New-Object Text.UTF8Encoding $false))
     $r = Invoke-StartCheck $werk
     $werk = $real
-    $checks += @{ n="the biggest start output stays under 10000 characters ($($r.out.Length))"; ok=($r.code -eq 0 -and $r.out.Length -lt 10000 -and
+    # The size must not depend on where the package is checked out or on the TEMP folder: the real paths are swapped for
+    # fixed, realistic ones (Claude Code's plugin cache under a profile; a profile Temp folder) before it is measured.
+    $sized = $r.out.Replace($expertise, 'C:\Users\x\.claude\plugins\cache\renovatie-assistent\assistent-expertise\0.1.0').Replace($pluginRoot,
+        'C:\Users\x\.claude\plugins\cache\renovatie-assistent\assistent-basis\0.1.0').Replace($tmp, 'C:\Users\x\AppData\Local\Temp\ra-st-0123abcd')
+    $room = 10000 - $sized.Length
+    "      biggest start output with fixed paths: $($sized.Length) characters, $room to spare (real paths here: $($r.out.Length))"
+    $checks += @{ n="the biggest start output, with the 151-line warning and fixed paths, leaves 700 characters of room ($($sized.Length))"; ok=($r.code -eq 0 -and $room -ge 700 -and $r.out -match 'Samen nakijken\? \(ja/nee\)' -and
         $r.out -match 'Werkregels voor projecten' -and $r.out -match '30 kopie.n ontbreken' -and $r.out -match 'Leegmaken\? \(ja/nee\)') }
-    $checks += @{ n='UPK-02: the delete question names at most 5 items and the number of the others'; ok=($r.out -match 'staan 60 items' -and
-        $r.out -match 'en 55 andere' -and ([regex]::Matches($r.out, [regex]::Escape($long))).Count -le 10) }
+    $checks += @{ n='UPK-02: the delete question names at most 3 items and the number of the others'; ok=($r.out -match 'staan 60 items' -and
+        $r.out -match 'en 57 andere' -and ([regex]::Matches($r.out, [regex]::Escape($long))).Count -le 10) }
 } finally {
     Get-ChildItem -LiteralPath $tmp -Recurse -Force | ForEach-Object { $_.Attributes = 'Normal' }
     [IO.Directory]::Delete($tmp, $true)

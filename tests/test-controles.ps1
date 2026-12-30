@@ -202,19 +202,25 @@ $list = ConvertFrom-JsonList (Invoke-Werkmap 'vragen' @('-Project', 'TS15-PRO'))
 Test-That 'DB-09 an answered question is no longer listed' ($list.Count -eq 2 -and -not ($list | Where-Object { $_.soort -eq 'correctie' })) ($list | ConvertTo-Json -Compress -Depth 6)
 
 # ---- DB-09: a Fout found again updates the old Fout, so its Afhandeling stays
-function Get-Fouten { return ConvertFrom-JsonList (Invoke-Werkmap 'fouten' @('-Project', 'TS15-PRO')).out }
+# TASK-53: a re-read that drops a line stores a Vermoeden of the script ("Herlezing liet ..."); these tests are about the Fouten of the user.
+function Get-Fouten {
+    $out = (Invoke-Werkmap 'fouten' @('-Project', 'TS15-PRO')).out
+    $spill = [regex]::Match($out, "volledige uitvoer staat in '([^']+)'")
+    if ($spill.Success) { $out = [IO.File]::ReadAllText($spill.Groups[1].Value, [Text.Encoding]::UTF8) }
+    return @(ConvertFrom-JsonList $out | Where-Object { $_.wat_er_staat -notlike 'Herlezing:*' })
+}
 function Add-Fout([string]$staat, [string]$waarom) {
     return Invoke-Werkmap 'fout' @('-Vingerafdruk', $fpA, '-Pagina', '2', '-WatErStaat', $staat, '-Juist', '180,00', '-Bedrag', '2000', '-Waarom', $waarom)
 }
 $r = Add-Fout 'Tegels 200,00 met 10% korting' 'korting niet afgetrokken'
 $f1 = @(Get-Fouten)
 Test-That 'DB-09 a Fout is stored' ($r.code -eq 0 -and $f1.Count -eq 1 -and $f1[0].wat_er_staat -eq 'Tegels 200,00 met 10% korting' -and $null -eq $f1[0].afhandeling) ((Show $r) + ($f1 | ConvertTo-Json -Compress))
-$r = Invoke-Werkmap 'afhandeling' @('-Fout', [string]$f1[0].id, '-Afhandeling', "besproken, ok caf$e")
-Test-That 'DB-09 the user Afhandeling is stored' ($r.code -eq 0 -and @(Get-Fouten)[0].afhandeling -ceq "besproken, ok caf$e") (Show $r)
+$r = Invoke-Werkmap 'afhandeling' @('-Fout', [string]$f1[0].id, '-Afhandeling', "besproken, ok caf$e", '-Door', 'gebruiker')
+Test-That 'DB-09 the user Afhandeling is stored' ($r.code -eq 0 -and @(Get-Fouten)[0].afhandeling -ceq "Antwoord van de gebruiker: besproken, ok caf$e") (Show $r)
 [void](Save-Lezing $changed)
 $r = Add-Fout 'Tegels 200,00 met 10% korting' 'korting niet afgetrokken (opnieuw gevonden)'
 $f2 = @(Get-Fouten)
-Test-That 'DB-09 a Fout found again after a re-read keeps its row and Afhandeling' ($r.code -eq 0 -and $f2.Count -eq 1 -and $f2[0].id -eq $f1[0].id -and $f2[0].afhandeling -ceq "besproken, ok caf$e" -and $f2[0].waarom -eq 'korting niet afgetrokken (opnieuw gevonden)') ((Show $r) + ($f2 | ConvertTo-Json -Compress))
+Test-That 'DB-09 a Fout found again after a re-read keeps its row and Afhandeling' ($r.code -eq 0 -and $f2.Count -eq 1 -and $f2[0].id -eq $f1[0].id -and $f2[0].afhandeling -ceq "Antwoord van de gebruiker: besproken, ok caf$e" -and $f2[0].waarom -eq 'korting niet afgetrokken (opnieuw gevonden)') ((Show $r) + ($f2 | ConvertTo-Json -Compress))
 
 # ---- DB-06: a Correctie on a value with an open Fout settles that Fout; it makes no new Fout
 $r = Invoke-Werkmap 'fout' @('-Vingerafdruk', $fpA, '-Pagina', '3', '-WatErStaat', 'Geen plint -30,00', '-Juist', '-25,00', '-Bedrag', '500', '-Waarom', 'minwerk te hoog')
@@ -228,9 +234,14 @@ Test-That 'DB-06 the open Fout gets the Afhandeling gecorrigeerd and the link to
 Test-That 'DB-06 no new Fout is made' ($fs.Count -eq 2) ($fs | ConvertTo-Json -Compress)
 Test-That 'DB-06 a Correctie without a Fout stands alone' ($null -eq @((Get-Post $fpA '1.2').correcties)[0].fout_id -and @($fs | Where-Object { $_.correctie_id -eq $c[0].id }).Count -eq 0) ''
 $r = Invoke-Werkmap 'correctie' @('-Tabel', 'posten', '-Rij', [string](Get-Post $fpA '2.1').id, '-Veld', 'korting_bp', '-Waarde', '1000', '-Reden', 'bevestigd', '-Fout', [string]$f1[0].id)
-Test-That 'DB-06 a Fout with an Afhandeling keeps it' ($r.code -eq 0 -and @(Get-Fouten | Where-Object { $_.id -eq $f1[0].id })[0].afhandeling -ceq "besproken, ok caf$e") (Show $r)
+Test-That 'DB-06 a Fout with an Afhandeling keeps it' ($r.code -eq 0 -and @(Get-Fouten | Where-Object { $_.id -eq $f1[0].id })[0].afhandeling -ceq "Antwoord van de gebruiker: besproken, ok caf$e") (Show $r)
 $r = Invoke-Werkmap 'correctie' @('-Tabel', 'posten', '-Rij', [string]$s1.id, '-Veld', 'prijs_cent', '-Waarde', '1', '-Reden', 'x', '-Fout', [string]$open.id)
 Test-That 'DB-06 a Fout of another Document is refused' ($r.code -eq 1 -and @((Get-Post $fpS 'S.1').correcties).Count -eq 0) (Show $r)
+# TASK-79: only a Correctie that a Document confirmed (staat bevestigd) lets an Expert close its Fout without a document
+# fact; an open Correctie (the user's value, not yet confirmed) does not.
+$r = Invoke-Werkmap 'afhandeling' @('-Fout', [string]$open.id, '-Afhandeling', 'gecorrigeerd: minwerk -25,00 zoals afgesproken')
+Test-That 'TASK-79 an Expert close of a Fout with an open Correctie is refused without a document fact; the Afhandeling stays' ($r.code -eq 1 -and
+    @(Get-Fouten | Where-Object { $_.id -eq $open.id })[0].afhandeling -eq 'gecorrigeerd') (Show $r)
 
 # ---- DB-05: a replacing Document confirms a Correctie or gives one question
 # The newer version: 1.2 now says 45,00 (the user's value), 3.1 says -28,00 (the user said -25,00).
@@ -252,6 +263,10 @@ $oldDoc = @((Get-Waarden).documenten | Where-Object { $_.vingerafdruk -eq $fpA }
 Test-That 'DB-05 the old Document is Vervangen by the new one' ($r.code -eq 0 -and $oldDoc.staat -eq 'vervangen' -and $oldDoc.vervangen_door -eq $fpB) ((Show $r) + ($oldDoc | ConvertTo-Json -Compress -Depth 2))
 $c12 = @((Get-Post $fpA '1.2').correcties)[0]
 Test-That 'DB-05 the same value closes the Correctie as bevestigd by the new Document' ($c12.staat -eq 'bevestigd' -and $c12.bevestigd_door -eq $fpB) ($c12 | ConvertTo-Json -Compress)
+$c21 = @((Get-Post $fpA '2.1').correcties)[0]
+$r = Invoke-Werkmap 'afhandeling' @('-Fout', [string]$f1[0].id, '-Afhandeling', 'gecorrigeerd: de korting van 10% staat in de nieuwe versie')
+Test-That 'TASK-79 an Expert close of a Fout whose Correctie a Document confirmed (bevestigd) passes without a document fact' ($c21.staat -eq 'bevestigd' -and $c21.fout_id -eq $f1[0].id -and
+    $r.code -eq 0 -and @(Get-Fouten | Where-Object { $_.id -eq $f1[0].id })[0].afhandeling -ceq 'gecorrigeerd: de korting van 10% staat in de nieuwe versie') "$(Show $r) $($c21 | ConvertTo-Json -Compress)"
 $other = @(ConvertFrom-JsonList (Invoke-Werkmap 'vragen' @('-Project', 'TS15-PRO')).out | Where-Object { $_.soort -eq 'andere waarde' })
 Test-That 'DB-05 another value gives one question with both values and their sources' ($other.Count -eq 1 -and $other[0].correctie_id -eq $pc.id -and $other[0].gegevens.eigen_waarde -eq 2500 -and $other[0].gegevens.datum -eq $today -and $other[0].gegevens.nieuwe_waarde -eq 2800 -and $other[0].document -eq $fpB -and $other[0].vraag) ($other | ConvertTo-Json -Compress -Depth 6)
 Test-That 'DB-05 until the answer, the user value still wins' (@((Get-Post $fpA '3.1').correcties)[0].staat -eq 'open' -and (Get-Post $fpA '3.1').prijs_cent -eq 2500) ''
@@ -268,10 +283,10 @@ function Get-Gelijkend { return ConvertFrom-JsonList (Invoke-Werkmap 'gelijkend'
 function Get-PairName($pair) { return (@($pair.regels | ForEach-Object { "$($_.document.Substring(0, 2)):$($_.nummer)" } | Sort-Object) -join '+') }
 $pairs = @(Get-Gelijkend)
 $names = @($pairs | ForEach-Object { Get-PairName $_ } | Sort-Object) -join ' '
-# The Vorderingsregel 1.1 'Afbraak' (its link was lost above) looks like 1.1 'Afbraak keuken' of both versions and S.1.
-Test-That 'DB-10 gelijkend lists each pair of look-alike lines from two Documents, Vorderingsregels too' ($names -eq 'a1:1.1+b2:1.1 a1:1.1+c3:S.1 a1:1.1+d4:1.1 a1:1.2+b2:1.2 a1:2.1+b2:2.1 a1:3.1+b2:3.1 b2:1.1+c3:S.1 b2:1.1+d4:1.1 c3:S.1+d4:1.1') $names
+# The Vorderingsregel 1.1 'Afbraak' (its link was lost above) looks like 1.1 'Afbraak keuken' of the new version and S.1. The Vervangen version a1 takes no part in a pair (EXP-19).
+Test-That 'DB-10 gelijkend lists each pair of look-alike lines from two Documents, Vorderingsregels too' ($names -eq 'b2:1.1+c3:S.1 b2:1.1+d4:1.1 c3:S.1+d4:1.1') $names
 $r = Invoke-Werkmap 'controle' @('-Project', 'TS15-PRO')
-Test-That 'XLS-05 the check fails while look-alike lines do not count as one Post, and lists them' ($r.code -eq 1 -and $r.out -match 'lijken op elkaar' -and $r.out -match 'S\.1') (Show $r)
+Test-That 'XLS-05 the check fails while look-alike lines do not count as one Post, and counts them (gelijkend lists them, TASK-44)' ($r.code -eq 1 -and $r.out -match '\d+ paar\(en\) regels lijken op elkaar' -and $r.out -notmatch 'Twee regels lijken' -and $r.out -match 'gelijkend' -and $names -match 'c3:S\.1') (Show $r)
 foreach ($nr in @('1.1', '1.2', '2.1', '3.1')) {
     [void](Invoke-Werkmap 'koppel' @('-Tabel', 'posten', '-Rij', [string](Get-Post $fpA $nr).id, '-Post', [string](Get-Post $fpB $nr).id, '-Door', 'Claude'))
 }
@@ -314,7 +329,7 @@ $gevel = @"
 "@
 [void](Save-Lezing $gevel)
 $r = Invoke-Werkmap 'controle' @('-Project', 'TS15-PRO')
-Test-That 'XLS-05 a new look-alike pair fails the check' ($r.code -eq 1 -and $r.out -match 'Schilderwerk') (Show $r)
+Test-That 'XLS-05 a new look-alike pair fails the check' ($r.code -eq 1 -and $r.out -match '1 paar\(en\) regels lijken op elkaar' -and @(Get-Gelijkend | Where-Object { (Get-PairName $_) -match 'e5:' }).Count -eq 1) (Show $r)
 $r = Invoke-Werkmap 'verschillend' @('-Tabel', 'posten', '-Rij', [string](Get-Post $fpH '9.1').id, '-Post', [string](Get-Post $fpG '7.1').id, '-Door', 'gebruiker')
 $r2 = Invoke-Werkmap 'controle' @('-Project', 'TS15-PRO')
 Test-That 'DB-10 a pair marked verschillend no longer fails the check' ($r.code -eq 0 -and $r2.code -eq 0 -and @(Get-Gelijkend).Count -eq 0) ((Show $r) + (Show $r2))

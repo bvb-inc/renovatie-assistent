@@ -92,6 +92,11 @@ try {
     Test-That 'no user settings written' (-not (Test-Path (Join-Path $config 'settings.json')))
     Test-That 'no global CLAUDE.md written' (-not (Test-Path (Join-Path $config 'CLAUDE.md')))
     Test-That 'CLAUDE.md made' (Test-Path (Join-Path $werkmap 'CLAUDE.md'))
+    # LRN-06: a new CLAUDE.md has both headings, so the first line of a learning has its place.
+    $newMemory = [IO.File]::ReadAllText((Join-Path $werkmap 'CLAUDE.md'), [Text.Encoding]::UTF8)
+    Test-That 'LRN-06: a new CLAUDE.md has the headings Algemeen and Per firma, in that order' ($newMemory -match '(?m)^## Algemeen\r?$' -and $newMemory -match '(?m)^## Per firma\r?$' -and
+        $newMemory.IndexOf('## Algemeen') -lt $newMemory.IndexOf('## Per firma'))
+    Test-That 'LRN-06: a new CLAUDE.md is under 150 lines' (@($newMemory -split "`n").Count -lt 150)
     Test-That 'delete folder made' (Test-Path (Join-Path $werkmap '_te_verwijderen'))
     $icon = Join-Path $desk 'Proef.url'
     Test-That 'icon opens the work folder' ((Test-Path $icon) -and ((Get-Content -Raw $icon) -match 'claude://code/new\?folder='))
@@ -215,6 +220,15 @@ $i = @{ version = 2; plugins = @{ $plugin = @(@{ scope = 'project'; installPath 
         $r = Invoke-Script (Join-Path $repo 'install.ps1') @('-Werkmap', $link, '-Catalogus', $repo, '-Bureaublad', $desk, '-IcoonNaam', 'Link')
         Test-That 'install through a junction finds the package of the real folder' ($r.code -eq 0 -and $r.out -match 'Klaar' -and
             (Test-Path -LiteralPath (Join-Path $realDir '.claude\reservebewaking.ps1')))
+        # LRN-02, LRN-06: an old flat CLAUDE.md (no headings) stays as it is, byte for byte; only Claude, after the user's yes, orders it.
+        $flat = Join-Path $root 'home\Plat'
+        New-Item -ItemType Directory -Force -Path $flat | Out-Null
+        $flatText = "# Afspraken`r`n`r`n- 12-12-2026: een meetstaat heet bij ons een telblad`r`n"
+        [IO.File]::WriteAllText((Join-Path $flat 'CLAUDE.md'), $flatText, (New-Object Text.UTF8Encoding $false))
+        $env:STUB_PROJECT = $flat
+        $r = Invoke-Script (Join-Path $repo 'install.ps1') @('-Werkmap', $flat, '-Catalogus', $repo, '-Bureaublad', $desk, '-IcoonNaam', 'Plat')
+        Test-That 'LRN-02, LRN-06: install leaves an old flat CLAUDE.md as it is, no headings added' ($r.code -eq 0 -and
+            [IO.File]::ReadAllText((Join-Path $flat 'CLAUDE.md')) -ceq $flatText)
         $env:STUB_NONE = '1'
         $none = Join-Path $root 'home\Geen'
         Remove-Item -LiteralPath (Join-Path $stubConfig 'plugins\installed_plugins.json')

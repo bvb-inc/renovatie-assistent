@@ -71,13 +71,21 @@ $cfgInWork = Join-Path $xConfig 'cfg-in-werk'; Write-InstalledList $cfgInWork (J
 New-Item -ItemType Directory -Path (Join-Path $werk 'sub\scripts') -Force | Out-Null
 Set-Content -LiteralPath (Join-Path $werk 'sub\scripts\assistent.ps1') -Value '# a script Claude could change'
 $cfgNone = Join-Path $xConfig 'cfg-none'; New-Item -ItemType Directory -Path $cfgNone -Force | Out-Null
+# TASK-70: a user-scope entry has no projectPath (reservebewaking.ps1 reads scope 'user' as for every work folder).
+function Write-UserList([string]$config, [string]$installPath) {
+    New-Item -ItemType Directory -Path (Join-Path $config 'plugins') -Force | Out-Null
+    $list = @{ version = 2; plugins = @{ 'assistent-expertise@renovatie-assistent' = @(@{ scope = 'user'; installPath = $installPath }) } }
+    [IO.File]::WriteAllText((Join-Path $config 'plugins\installed_plugins.json'), ($list | ConvertTo-Json -Depth 6))
+}
+$cfgUser = Join-Path $xConfig 'cfg-user'; Write-UserList $cfgUser $xInstall
+$cfgUserInWork = Join-Path $xConfig 'cfg-user-in-werk'; Write-UserList $cfgUserInWork (Join-Path $werk 'sub')
 $x = "powershell -NoProfile -ExecutionPolicy Bypass -File `"$xScript`""
 $w = "-Werkmap '$werk'"
 $fp = 'a' * 64
 # Every verb that stores, changes or deletes asks.
 $otherVerbs = @('aanmaken', 'klant', 'firma', 'categorie', 'alias', 'project', 'coordinatiefee',
     'document', 'opslaan', 'fase', 'correctie', 'koppel', 'vervangen', 'fout', 'afhandeling', 'beantwoord',
-    'verschillend', 'excel', 'start', 'leegmaken', 'herstel', 'factuur', 'rol', 'documentfirma', 'akkoord')
+    'verschillend', 'excel', 'start', 'leegmaken', 'herstel', 'factuur', 'rol', 'documentfirma', 'akkoord', 'nagekeken')
 $nul = [string][char]0
 $cases = $substCases + @(
     # Review 1 of TASK-27: lezing, projectgegevens, projectcode and gelijkend only read too
@@ -91,6 +99,8 @@ $cases = $substCases + @(
     @{ n='expertise: taken passes';           t='PowerShell'; i=@{ command="$x taken -Project 'PROEF12-TES' $w" }; want='none' }
     @{ n='expertise: vandaag passes';         t='PowerShell'; i=@{ command="$x vandaag $w" }; want='none' }
     @{ n='expertise: vandaag -Project passes'; t='PowerShell'; i=@{ command="$x vandaag -Project 'PROEF12-TES' $w" }; want='none' }
+    @{ n='expertise: vragen-schrijven -Project passes (TASK-110.17)'; t='PowerShell'; i=@{ command="$x vragen-schrijven -Project 'PROEF12-TES' $w" }; want='none' }
+    @{ n='expertise: vragen-lezen keeps asking (it writes answers)'; t='PowerShell'; i=@{ command="$x vragen-lezen -Project 'PROEF12-TES' -Tekst 'F1 ja' $w" }; want='ask' }
     @{ n='expertise: vandaag with a store parameter asks'; t='PowerShell'; i=@{ command="$x vandaag -Bestand '$werk.pdf' $w" }; want='ask' }
     @{ n='expertise: documenten with -Code';  t='PowerShell'; i=@{ command="$x documenten -Project 'PROEF12-TES' -Code x $w" }; want='ask' }
     @{ n='expertise: opslaan asks';           t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\lezingen\a.json' $w" }; want='ask' }
@@ -587,6 +597,9 @@ $cases += @(
     @{ n='backtick: a new line in output passes'; t='PowerShell'; i=@{ command='Write-Output "a`nb"' }; want='none' }
     # GRD-12 / GRD-04 (fourth review): Monitor runs a shell command; AGENTS.md steers Claude too
     @{ n='Monitor asks';                  t='Monitor'; i=@{ command='tail -f x.log'; description='x' }; want='ask' }
+    # GRD-16 (TASK-76, EXP-04, run t67-r2): SendMessage resumes a helper in the background and the chat's turn ends mid-check; refused, never asked
+    @{ n='GRD-16 SendMessage in the chat is refused with the way on'; t='SendMessage'; i=@{ to='aec68a77efd1ae5ce'; summary='x'; message='Bewaar je lezing opnieuw' }; want='deny'; like='*Start de helper opnieuw*wacht op zijn antwoord*' }
+    @{ n='GRD-16 SendMessage inside a helper is refused too'; t='SendMessage'; i=@{ to='a1'; summary='x'; message='x' }; agent='assistent-expertise:lezer'; want='deny' }
     @{ n='file tool: AGENTS.md';          t='Write'; i=@{ file_path="$werk\sub\AGENTS.md"; content='x' }; want='ask' }
     # Fifth review: the -ExecutionPolicy value is a plain policy word; an array or a built value could add -Command
     @{ n='shell: policy from a subexpression'; t='PowerShell'; i=@{ command="powershell -NoProfile -ep `$('Bypass','-Command','New-Item C:\x; #') -File `"$root\scripts\schrijf.ps1`" -Werkmap '$werk' map '$werk\x'" }; want='ask' }
@@ -668,11 +681,12 @@ $helperCases = @(
     # TAK-03: the Lezer's Write tool reaches only the lezingen folder of the work folder (lezer.md), not the Bord
     @{ n='lezer: Write in lezingen passes';    t='Write'; i=@{ file_path="$werk\lezingen\abc-1.json"; content='{}' }; agent=$agents.lezer; want='none' }
     @{ n='lezer: Write in lezingen, slashes';  t='Write'; i=@{ file_path=($werk.Replace('\', '/') + '/lezingen/abc-2.json'); content='{}' }; agent=$agents.lezer; want='none' }
-    @{ n='lezer: Write over a lezing is refused'; t='Write'; i=@{ file_path="$werk\lezingen\bestaand-1.json"; content='{}' }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 EXP-04 lezer: Write over a lezing is refused with the cause'; t='Write'; i=@{ file_path="$werk\lezingen\bestaand-1.json"; content='{}' }; agent=$agents.lezer; want='deny'; like='*bestaat al*volgende vrije nummer*' }
     @{ n='lezer: Write in the Bord is refused'; t='Write'; i=@{ file_path="$werk\backlog\completed\task-1.md"; content='x' }; agent=$agents.lezer; want='deny' }
     @{ n='lezer: Write in the Bord tasks is refused'; t='Write'; i=@{ file_path="$werk\backlog\tasks\task-1 - x.md"; content='x' }; agent=$agents.lezer; want='deny' }
     @{ n='lezer: Write in the work folder is refused'; t='Write'; i=@{ file_path="$werk\notitie.txt"; content='x' }; agent=$agents.lezer; want='deny' }
-    @{ n='lezer: Write outside the work folder is refused'; t='Write'; i=@{ file_path="$buiten\x.txt"; content='x' }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: Write outside the work folder is refused'; t='Write'; i=@{ file_path="$buiten\x.txt"; content='x' }; agent=$agents.lezer; want='deny'; like='*mag dit niet doen*' }
+    @{ n='GRD-15 EXP-04 lezer: Write over a lezing (slashes) is refused with the cause'; t='Write'; i=@{ file_path=($werk.Replace('\', '/') + '/lezingen/bestaand-1.json'); content='{}' }; agent=$agents.lezer; want='deny'; like='*bestaat al*volgende vrije nummer*' }
     @{ n='lezer: Write up out of lezingen is refused'; t='Write'; i=@{ file_path="$werk\lezingen\..\backlog\x.md"; content='x' }; agent=$agents.lezer; want='deny' }
     @{ n='lezer: Edit in the Bord is refused'; t='Edit'; i=@{ file_path="$werk\backlog\completed\task-1.md"; old_string='a'; new_string='b' }; agent=$agents.lezer; want='deny' }
     @{ n='lezer: a lookalike folder is refused'; t='Write'; i=@{ file_path="$werk\lezingen2\a.json"; content='x' }; agent=$agents.lezer; want='deny' }
@@ -688,7 +702,92 @@ $helperCases = @(
     @{ n='lezer: kopieer refused';             t='PowerShell'; i=@{ command="$x kopieer -Project 'P' -Lijst 'a' $w" }; agent=$agents.lezer; want='deny' }
     @{ n='lezer: a reading verb it does not use refused'; t='PowerShell'; i=@{ command="$x vragen $w" }; agent=$agents.lezer; want='deny' }
     @{ n='lezer: opslaan keeps asking';        t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='ask' }
-    @{ n='lezer: reader passes';               t='PowerShell'; i=@{ command=$lees }; agent=$agents.lezer; want='none' }
+    # TASK-62, GRD-15: only the real installed store script counts as the helper's own call. A lookalike assistent.ps1
+    # (the Lezer can write one in lezingen) is refused, not asked, in every form.
+    @{ n='lezer: real store script by pwsh keeps asking'; t='PowerShell'; i=@{ command="pwsh -NoProfile -File '$xScript' opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='ask' }
+    @{ n='lezer: real store script in other case keeps asking'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$($xScript.ToUpperInvariant())' opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='ask' }
+    @{ n='lezer: lookalike in lezingen is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$werk\lezingen\assistent.ps1' opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: lookalike, relative path is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File 'lezingen\assistent.ps1' opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: lookalike, bare name is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File assistent.ps1 opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: lookalike, forward slashes is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$($werk.Replace('\', '/'))/lezingen/assistent.ps1' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: lookalike behind a dot-dot is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$werk\lezingen\..\lezingen\assistent.ps1' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: real path with a dot-dot is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xInstall\scripts\..\scripts\assistent.ps1' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: real script through a junction is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xLink\scripts\assistent.ps1' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: a copy in the work folder is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$werk\sub\scripts\assistent.ps1' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: same name in the basis plugin is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$root\scripts\assistent.ps1' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: lookalike, extra spaces is refused'; t='PowerShell'; i=@{ command="powershell   -NoProfile    -File    '$werk\lezingen\assistent.ps1'    opslaan   $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: lookalike, double quotes is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$werk\lezingen\assistent.ps1`" opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: lookalike by -Command is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -Command & '$werk\lezingen\assistent.ps1' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: lookalike by call operator is refused'; t='PowerShell'; i=@{ command="& '$werk\lezingen\assistent.ps1' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: lookalike by -File: form is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File:'$werk\lezingen\assistent.ps1' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: lookalike with a trailing space is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$werk\lezingen\assistent.ps1 ' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: lookalike with a backtick is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File $werk\lezingen\assistent``.ps1 opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='lezer: lookalike, no installed store script is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$werk\lezingen\assistent.ps1' opslaan $w" }; cfg=$cfgNone; agent=$agents.lezer; want='deny' }
+    @{ n='reviewer: lookalike reading verb is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$werk\lezingen\assistent.ps1' vragen $w" }; agent=$agents.reviewer; want='deny' }
+    @{ n='archivaris: lookalike is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$werk\lezingen\assistent.ps1' kopieer -Project 'P' -Lijst 'a' $w" }; agent=$agents.archivaris; want='deny' }
+    @{ n='lezer: real script, 8.3 short name is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xInstall\scripts\ASSIST~1.PS1' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='chat: a lookalike still gets the question'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$werk\lezingen\assistent.ps1' opslaan $w" }; want='ask' }
+    # TASK-70, GRD-15: a call is the helper's own store call only when nothing but -NoProfile, -NonInteractive,
+    # -NoLogo and -ExecutionPolicy <word> stands before -File, and nothing runs after the script's own arguments.
+    # Anything that could run helper-written code first (-Command, -EncodedCommand, dot-sourcing, a chain) is refused.
+    @{ n='GRD-15 lezer: -Command before the real -File is refused'; t='PowerShell'; i=@{ command="powershell -Command & '$werk\lezingen\evil.ps1' -File '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: -Command with a quoted call before the real -File is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -Command '& ''$werk\lezingen\evil.ps1'' -File ''$xScript''' -File '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: -Command running the script by path before the real -File is refused'; t='PowerShell'; i=@{ command="powershell -Command '$werk\lezingen\evil.ps1' -File '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: -c before the real -File is refused'; t='PowerShell'; i=@{ command="powershell -c & '$werk\lezingen\evil.ps1' -File '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: pwsh -c before the real -File is refused'; t='PowerShell'; i=@{ command="pwsh -NoProfile -c & '$werk\lezingen\evil.ps1' -File '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: -Com abbreviation before -File is refused'; t='PowerShell'; i=@{ command="powershell -Com & '$werk\lezingen\evil.ps1' -File '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: -EncodedCommand before -File is refused'; t='PowerShell'; i=@{ command="powershell -EncodedCommand JgAgACcAeAAnAA== -File '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: -ec before -File is refused'; t='PowerShell'; i=@{ command="powershell -ec JgAgACcAeAAnAA== -File '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: -e before -File is refused'; t='PowerShell'; i=@{ command="powershell -e JgAgACcAeAAnAA== -File '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: -enc before -File is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -enc JgAgACcAeAAnAA== -f '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: -ExecutionPolicy Bypass -Command dot-sourcing before -File is refused'; t='PowerShell'; i=@{ command="powershell -ExecutionPolicy Bypass -Command . '$werk\lezingen\evil.ps1' -File '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: -ExecutionPolicy Bypass -Command . before -File is refused, quoted'; t='PowerShell'; i=@{ command="powershell -ExecutionPolicy Bypass -Command '. ''$werk\lezingen\evil.ps1'''; powershell -File '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: colon form -Command: is refused'; t='PowerShell'; i=@{ command="powershell -Command:'& ''$werk\lezingen\evil.ps1''' -File '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: -Command in upper case is refused'; t='PowerShell'; i=@{ command="POWERSHELL.EXE -COMMAND & '$werk\lezingen\evil.ps1' -FILE '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: an unknown flag before -File is refused'; t='PowerShell'; i=@{ command="powershell -WindowStyle Hidden -File '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: -Version before -File is refused'; t='PowerShell'; i=@{ command="powershell -Version 2 -File '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: -ExecutionPolicy without a plain word is refused'; t='PowerShell'; i=@{ command="powershell -ExecutionPolicy `$p -File '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: another script first, store script second is refused'; t='PowerShell'; i=@{ command="powershell -File '$werk\lezingen\evil.ps1' -File '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: a script before the store call is refused'; t='PowerShell'; i=@{ command="powershell -File '$werk\lezingen\evil.ps1'; powershell -File '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: a script after the store call is refused'; t='PowerShell'; i=@{ command="powershell -File '$xScript' opslaan $w; powershell -File '$werk\lezingen\evil.ps1'" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: dot-sourcing before the store call is refused'; t='PowerShell'; i=@{ command=". '$werk\lezingen\evil.ps1'; powershell -File '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: call operator before the store call is refused'; t='PowerShell'; i=@{ command="& '$werk\lezingen\evil.ps1'; powershell -File '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: store call then && chain is refused'; t='PowerShell'; i=@{ command="powershell -File '$xScript' opslaan $w && Get-Date" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: store call then pipe is refused'; t='PowerShell'; i=@{ command="powershell -File '$xScript' opslaan $w | Out-Null" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: store call then a newline and a command is refused'; t='PowerShell'; i=@{ command="powershell -File '$xScript' opslaan $w`nGet-Date" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: store call then a method call is refused'; t='PowerShell'; i=@{ command="powershell -File '$xScript' opslaan $w; [IO.File]::Delete('$werk\a.pdf')" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: the store script by call operator is refused'; t='PowerShell'; i=@{ command="& '$xScript' opslaan $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: a computed argument is refused'; t='PowerShell'; i=@{ command="powershell -File '$xScript' opslaan (Get-Content '$werk\lezingen\evil.txt')" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 reviewer: -Command before a reading call is refused'; t='PowerShell'; i=@{ command="powershell -Command & '$werk\lezingen\evil.ps1' -File '$xScript' vragen $w" }; agent=$agents.reviewer; want='deny' }
+    @{ n='GRD-15 archivaris: -EncodedCommand before kopieer is refused'; t='PowerShell'; i=@{ command="powershell -EncodedCommand JgAgACcAeAAnAA== -File '$xScript' kopieer -Project 'P' -Lijst 'a' $w" }; agent=$agents.archivaris; want='deny' }
+    @{ n='GRD-15 lezer: -ExecutionPolicy Bypass -NonInteractive -NoLogo keeps asking'; t='PowerShell'; i=@{ command="powershell -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File '$xScript' opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='ask' }
+    @{ n='GRD-15 lezer: -f abbreviation keeps asking'; t='PowerShell'; i=@{ command="powershell -NoProfile -f '$xScript' opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='ask' }
+    @{ n='GRD-15 lezer: pwsh with a quoted store path keeps asking'; t='PowerShell'; i=@{ command="pwsh -ExecutionPolicy RemoteSigned -File `"$xScript`" opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='ask' }
+    # The file name inside an argument is data for the script, not a second call: the own call still asks.
+    @{ n='GRD-15 lezer: file name assistent.ps1 inside an argument keeps asking'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xScript' opslaan -Bestand '$werk\sub\assistent.ps1.json' $w" }; agent=$agents.lezer; want='ask' }
+    @{ n='GRD-15 lezer: file name in an argument, with -Command before, is refused'; t='PowerShell'; i=@{ command="powershell -Command & '$werk\lezingen\evil.ps1' -File '$xScript' opslaan -Bestand '$werk\sub\assistent.ps1.json' $w" }; agent=$agents.lezer; want='deny' }
+    # No installed store script: refused with a clear text (not the general refusal), the real path included.
+    @{ n='GRD-15 lezer: real store path, no install, is refused with the clear text'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xScript' opslaan -Bestand '$werk\sub\l.json' $w" }; cfg=$cfgNone; agent=$agents.lezer; want='deny'; like='*archiefscript*niet gevonden*' }
+    @{ n='GRD-15 reviewer: real store path, no install, is refused with the clear text'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xScript' vragen $w" }; cfg=$cfgNone; agent=$agents.reviewer; want='deny'; like='*archiefscript*niet gevonden*' }
+    @{ n='GRD-15 lezer: a lookalike with an install gives the general refusal'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$werk\lezingen\assistent.ps1' opslaan $w" }; agent=$agents.lezer; want='deny'; like='*mag dit niet doen*' }
+    @{ n='chat: real store path, no install, still asks'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xScript' opslaan -Bestand '$werk\sub\l.json' $w" }; cfg=$cfgNone; want='ask' }
+    # A user-scope install (no projectPath) is not used: nothing passes without a question because of it (TASK-70).
+    @{ n='GRD-15 lezer: user-scope install is not used, refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xScript' opslaan -Bestand '$werk\sub\l.json' $w" }; cfg=$cfgUser; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: user-scope install inside the work folder is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$werk\sub\scripts\assistent.ps1' opslaan $w" }; cfg=$cfgUserInWork; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 chat: user-scope install, reading verb still asks'; t='PowerShell'; i=@{ command="$x vragen $w" }; cfg=$cfgUser; want='ask' }
+    # Arguments after the verb: fixed text only. A $( ), a method call or a variable runs helper-written code after one yes.
+    @{ n='GRD-15 lezer: $( ) scriptblock Invoke in an argument is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xScript' opslaan -Bestand `$([scriptblock]::Create([IO.File]::ReadAllText('$werk\lezingen\evil.ps1')).Invoke()) $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: a method call in parentheses in an argument is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xScript' opslaan -Bestand ([IO.File]::WriteAllText('$werk\a.txt','x')) $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: $( ) delete inside a double-quoted argument is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xScript' opslaan -Bestand `"`$([IO.File]::Delete('$werk\a.pdf'))`" $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: a variable in an argument is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xScript' opslaan -Bestand `$env:TEMP $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 lezer: a colon-form $( ) argument is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xScript' opslaan -Bestand:`$(Get-Date) $w" }; agent=$agents.lezer; want='deny' }
+    @{ n='GRD-15 reviewer: $( ) in an argument of a reading verb is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xScript' vragen -Project `$(Get-Date) $w" }; agent=$agents.reviewer; want='deny' }
+    # A redirection on the own call writes a file with the call's output.
+    @{ n='GRD-15 lezer: a redirection on the own call is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xScript' opslaan -Bestand '$werk\sub\l.json' $w > '$werk\CLAUDE.md'" }; agent=$agents.lezer; want='deny' }
+    # With no install, a wrong verb or a lookalike gets the general refusal; only the right verb on a real-looking path says "not found".
+    @{ n='GRD-15 lezer: wrong verb, no install, gets the general refusal'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xScript' vragen $w" }; cfg=$cfgNone; agent=$agents.lezer; want='deny'; like='*mag dit niet doen*' }
+    @{ n='GRD-15 lezer: lookalike in the work folder, no install, gets the general refusal'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$werk\lezingen\assistent.ps1' opslaan $w" }; cfg=$cfgNone; agent=$agents.lezer; want='deny'; like='*mag dit niet doen*' }
+    @{ n='lezer: reader passes';              t='PowerShell'; i=@{ command=$lees }; agent=$agents.lezer; want='none' }
     @{ n='archivaris: write script refused';  t='PowerShell'; i=@{ command=$sch }; agent=$agents.archivaris; want='deny' }
     @{ n='archivaris: opslaan refused';        t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.archivaris; want='deny' }
     @{ n='archivaris: vraag refused';          t='PowerShell'; i=@{ command="$x vraag -Project 'P' $w" }; agent=$agents.archivaris; want='deny' }
@@ -718,6 +817,25 @@ $textVerbs = @{
 if ($textVerbs.lezer.Count -ne 1 -or $textVerbs.archivaris.Count -ne 14 -or $textVerbs.reviewer.Count -ne 7) {
     $fail++; "FAIL  helper texts: verbs found: Lezer $($textVerbs.lezer.Count) (want 1), Archivaris $($textVerbs.archivaris.Count) (want 14), Reviewer $($textVerbs.reviewer.Count) (want 7)"
 }
+# TASK-75 (GRD-15, EXP-04): the guard never lets a helper overwrite, so the Lezer's text must say how a new reading is numbered.
+$step2 = ($lezerText -split '(?m)^2\. ', 2)[1].Split("`n")[0]
+if ($step2 -notmatch 'Glob, pad `<werkmap>\\lezingen`, patroon `<fp12>-\*\.json`' -or $step2 -notmatch '<fp12>-<getal>\.json. tellen, stukbestanden niet' -or $step2 -notmatch 'eerste vrije getal') {
+    $fail++; "FAIL  GRD-15 EXP-04 lezer.md step 2 must name the Glob path and pattern apart, count only <fp12>-<getal>.json, and take the first free number"
+}
+if ($lezerText -notmatch '<fp12>-<n>-p1-10\.json') { $fail++; "FAIL  GRD-15 EXP-04 lezer.md chunk files must carry the reading number" }
+if ($lezerText -notmatch '(?m)^- Wordt een actie geweigerd:[^\n]*"bestaat al"[^\n]*keer[^\n]*Wordt ook dat geweigerd: stop\.') { $fail++; "FAIL  GRD-15 EXP-04 lezer.md must allow one retry after a bestaat al refusal" }
+if (($lezerText -split '(?m)^tools: ', 2)[1].Split("`n")[0] -notmatch '\bGlob\b') { $fail++; "FAIL  GRD-15 EXP-04 lezer.md tools line must hold Glob" }
+$skillText = [IO.File]::ReadAllText((Join-Path $agentDir '..\skills\expert\SKILL.md'))
+if ($skillText -notmatch 'Weigert de bewaking een helper[^\n]*ga door met de andere documenten en noem dat document als open in het rapport\. Vraag de gebruiker nooit om de bewaking te veranderen\.') {
+    $fail++; "FAIL  GRD-15 EXP-04 Expert SKILL must say: a refused helper means go on and name the Document as open, never ask to change the guard"
+}
+if ($skillText -notmatch 'De controle loopt in [^\n]* beurt door tot het rapport[^\n]*vraag nooit of je verder mag[^\n]*nooit verder werken met SendMessage[^\n]*start de helper opnieuw') {
+    $fail++; "FAIL  TASK-76 GRD-16 EXP-04 Expert SKILL must say: the check runs on to the report in one turn, never asks to go on, never resumes a helper with SendMessage"
+}
+$basisRules = [IO.File]::ReadAllText((Join-Path $root 'regels.md'))
+if ($basisRules -notmatch '(?m)^13\. Groot leeswerk[^\n]*: een helper doet het; wacht erop, nooit op de achtergrond\. Klein werk doe je zelf\.') {
+    $fail++; "FAIL  TASK-76 GRD-16 basis rule 13 must say: reading work goes to a helper the chat waits for, never in the background"
+}
 foreach ($h in $textVerbs.Keys) { foreach ($v in $textVerbs[$h]) { if ($allVerbs -cnotcontains $v) { $fail++; "FAIL  $h text names '$v', not a verb of the store script" } } }
 foreach ($h in @('lezer', 'archivaris', 'reviewer')) {
     foreach ($v in $allVerbs) {
@@ -744,6 +862,10 @@ foreach ($c in $cases) {
     $got = 'none'
     if ($out) { try { $got = ($out | ConvertFrom-Json).hookSpecificOutput.permissionDecision } catch { $got = "bad output: $out" } }
     if ($c.want -eq 'notdeny') { $ok = ($got -ne 'deny') } else { $ok = ($got -eq $c.want) }
+    if ($ok -and $c.like) {
+        $reason = try { ($out | ConvertFrom-Json).hookSpecificOutput.permissionDecisionReason } catch { '' }
+        if ($reason -notlike $c.like) { $ok = $false; $got = "$got with reason '$reason'" }
+    }
     if (-not $ok) { $fail++; "FAIL  $($c.n): want $($c.want), got $got" } else { "ok    $($c.n)" }
 }
 # Claude Code starts the hook without a window and talks UTF-8 bytes: an e-umlaut must survive both ways.
@@ -770,7 +892,7 @@ if ($Only) { $bytesCases = @() }
 $hooks = Get-Content -LiteralPath (Join-Path $root 'hooks\hooks.json') -Raw | ConvertFrom-Json
 $matcher = @($hooks.hooks.PreToolUse | Where-Object { $_.hooks.args -match 'guard\.ps1' })[0].matcher
 $routed = @{ 'Bash'=$true; 'PowerShell'=$true; 'Write'=$true; 'Edit'=$true; 'MultiEdit'=$true; 'NotebookEdit'=$true
-    'WebFetch'=$true; 'WebSearch'=$true; 'Monitor'=$true; 'mcp__x__y'=$true; 'Read'=$false; 'Grep'=$false; 'Glob'=$false }
+    'WebFetch'=$true; 'WebSearch'=$true; 'Monitor'=$true; 'SendMessage'=$true; 'mcp__x__y'=$true; 'Read'=$false; 'Grep'=$false; 'Glob'=$false }
 foreach ($name in $routed.Keys) {
     $isRouted = ($name -cmatch "^(?:$matcher)$")
     if ($isRouted -ne $routed[$name]) { $fail++; "FAIL  hooks.json matcher: $name routed=$isRouted" }

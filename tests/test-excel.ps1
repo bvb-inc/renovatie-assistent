@@ -243,7 +243,7 @@ $sloopRegel = [string](@(@($waarden.documenten | Where-Object { $_.vingerafdruk 
 [void](Invoke-Werkmap 'correctie' @('-Tabel', 'posten', '-Rij', (Get-PostId $fpO '1.2'), '-Veld', 'prijs_cent', '-Waarde', '30000', '-Reden', 'afspraak op de werf'))
 $r = Invoke-Werkmap 'fout' @('-Vingerafdruk', $fpV1, '-Pagina', '1', '-WatErStaat', '60% van 1.000,00', '-Juist', '50%', '-Bedrag', '10000', '-Waarom', 'te veel aangerekend')
 $foutId = [regex]::Match($r.out, 'Fout (\d+)').Groups[1].Value
-[void](Invoke-Werkmap 'afhandeling' @('-Fout', $foutId, '-Afhandeling', 'besproken, ok'))
+[void](Invoke-Werkmap 'afhandeling' @('-Fout', $foutId, '-Afhandeling', 'besproken, ok', '-Door', 'gebruiker'))
 # Companies, their roles, the Documents' companies and the Facturen, through the store verbs (TASK-26).
 $bouw = [regex]::Match((Invoke-Werkmap 'firma' @('-Naam', 'Bouwbedrijf Test')).out, '(\d+)').Groups[1].Value
 $keuken = [regex]::Match((Invoke-Werkmap 'firma' @('-Naam', 'Keukenzaak Test')).out, '(\d+)').Groups[1].Value
@@ -303,7 +303,7 @@ $unlinked = @($posten | Where-Object { -not $postLinks.ContainsKey("A$($_.rij)")
 Test-That 'XLS-01 every row of Posten links to its source Document' ($posten.Count -ge 7 -and $unlinked.Count -eq 0) "$($posten.Count) rows; without a link: $(($unlinked | ForEach-Object { $_.rij }) -join ',')"
 $fRows = Get-Rows $cells 'Fouten' 'Nr'
 $foutLinks = Get-Links $xlsx 5
-Test-That 'XLS-01 Fouten shows the Afhandeling from the database, linked to its Document' ($fRows.Count -eq 1 -and $fRows[0]['Afhandeling'] -eq 'besproken, ok' -and $fRows[0]['Document'] -eq 'vordering-1.pdf' -and $foutLinks["B$($fRows[0].rij)"] -eq (New-Object Uri (Join-Path $w 'Vorderingen\vordering-1.pdf')).AbsoluteUri) "$($fRows | ConvertTo-Json -Compress)"
+Test-That 'XLS-01 Fouten shows the Afhandeling from the database, linked to its Document' ($fRows.Count -eq 1 -and $fRows[0]['Afhandeling'] -eq 'Antwoord van de gebruiker: besproken, ok' -and $fRows[0]['Document'] -eq 'vordering-1.pdf' -and $foutLinks["B$($fRows[0].rij)"] -eq (New-Object Uri (Join-Path $w 'Vorderingen\vordering-1.pdf')).AbsoluteUri) "$($fRows | ConvertTo-Json -Compress)"
 $mmRows = Get-Rows $cells 'Meer- en minprijzen' 'Document'
 $mmLinks = Get-Links $xlsx 3
 Test-That 'XLS-01 every row of Meer- en minprijzen links to its source Document' ($mmRows.Count -ge 1 -and @($mmRows | Where-Object { -not $mmLinks.ContainsKey("A$($_.rij)") }).Count -eq 0) "$($mmRows | ConvertTo-Json -Compress)"
@@ -317,10 +317,10 @@ $first = [IO.File]::ReadAllBytes($xlsx)
 [void](Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx))
 $second = [IO.File]::ReadAllBytes($xlsx)
 Test-That 'XLS-01 a rebuild gives the same file, byte for byte' ([Convert]::ToBase64String($first) -eq [Convert]::ToBase64String($second)) "$($first.Length) vs $($second.Length) bytes"
-[void](Invoke-Werkmap 'afhandeling' @('-Fout', $foutId, '-Afhandeling', 'terugbetaald'))
+[void](Invoke-Werkmap 'afhandeling' @('-Fout', $foutId, '-Afhandeling', 'terugbetaald', '-Door', 'gebruiker'))
 [void](Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx))
 $fRows = Get-Rows (Read-Cells $xlsx) 'Fouten' 'Nr'
-Test-That 'XLS-01 a changed Afhandeling shows in the rebuilt file' ($fRows[0]['Afhandeling'] -eq 'terugbetaald') "$($fRows | ConvertTo-Json -Compress)"
+Test-That 'XLS-01 a changed Afhandeling shows in the rebuilt file' ($fRows[0]['Afhandeling'] -eq 'Antwoord van de gebruiker: terugbetaald') "$($fRows | ConvertTo-Json -Compress)"
 
 # ---- XLS-02: Facturen, one row per Vordering with its Factuur, Van and telt mee; Posten has Voorwaarden
 $cells = Read-Cells $xlsx
@@ -403,7 +403,7 @@ Test-That 'Posten: a line that counts as another Post names that Post' ($linked[
 
 # ---- XLS-05: a failed check shows at the top of Overzicht
 $text = Get-Text $xlsx
-Test-That 'XLS-05 with every check passed, Overzicht says so at the top' ($text -match 'A2 = "Controle: geen problemen gevonden\."') $text
+Test-That 'XLS-05 with every check passed, Overzicht says so at the top' ($text -match 'A2 = "CONTROLE NIET VOLLEDIG' -and $text -match 'A3 = "Controle: geen problemen gevonden\."') $text
 $fpG = 'f1' * 32
 [void](Invoke-Werkmap 'document' @('-Project', 'TS17-PRO', '-Vingerafdruk', $fpG, '-Kopie', 'Offertes\schilder.pdf'))
 # 80,00 + 30,00 = 110,00, but the page says 120,00: a gap of 10,00, stored on purpose with the mark telt niet op.
@@ -413,11 +413,11 @@ $r = Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx)
 Test-That 'XLS-05 the report is still written when the check fails, and says so' ($r.code -eq 0 -and $r.out -match 'de controle vond 1 probleem' -and $r.out -match 'bovenaan Overzicht') (Show $r)
 $cells = Read-Cells $xlsx
 $check = (Invoke-Werkmap 'controle' @('-Project', 'TS17-PRO')).out -split "`r?`n" | Where-Object { $_ -match 'telt niet op' }
-Test-That 'XLS-05 a failed check shows at the top of Overzicht, with the same line as controle' ($cells['Overzicht!A2'].waarde -match '^CONTROLE MISLUKT: 1 ' -and $cells['Overzicht!A3'].waarde -eq $check -and $cells['Overzicht!A3'].waarde -match 'verschil 1000\b') "A2=$($cells['Overzicht!A2'].waarde) A3=$($cells['Overzicht!A3'].waarde) controle=$check"
-Test-That 'XLS-05 the failure lines are red' ((Get-FontColor $xlsx 1 'A2') -eq 'FFC00000' -and (Get-FontColor $xlsx 1 'A3') -eq 'FFC00000')
+Test-That 'XLS-05 a failed check shows at the top of Overzicht, with the same line as controle' ($cells['Overzicht!A2'].waarde -match '^CONTROLE NIET VOLLEDIG' -and $cells['Overzicht!A3'].waarde -match '^CONTROLE MISLUKT: 1 ' -and $cells['Overzicht!A4'].waarde -eq $check -and $cells['Overzicht!A4'].waarde -match 'verschil 1000\b') "A2=$($cells['Overzicht!A2'].waarde) A3=$($cells['Overzicht!A3'].waarde) A4=$($cells['Overzicht!A4'].waarde) controle=$check"
+Test-That 'XLS-05 the failure lines are red' ((Get-FontColor $xlsx 1 'A3') -eq 'FFC00000' -and (Get-FontColor $xlsx 1 'A4') -eq 'FFC00000')
 
 # ---- XLS-03: with the file open, excel returns bezet and writes nothing
-[void](Invoke-Werkmap 'afhandeling' @('-Fout', $foutId, '-Afhandeling', 'nog te bespreken'))
+[void](Invoke-Werkmap 'afhandeling' @('-Fout', $foutId, '-Afhandeling', 'nog te bespreken', '-Door', 'gebruiker'))
 $before = [IO.File]::ReadAllBytes($xlsx)
 $open = [IO.File]::Open($xlsx, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
 try { $r = Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx) } finally { $open.Dispose() }
@@ -426,10 +426,10 @@ Test-That 'XLS-03 with the file open, excel returns bezet and asks to close it' 
 Test-That 'XLS-03 with the file open, the file stays as it was' ([Convert]::ToBase64String($before) -eq [Convert]::ToBase64String($after))
 Test-That 'XLS-03 with the file open, no temp file is left' (@([IO.Directory]::GetFiles($w) | Where-Object { $_ -match '\.tmp$' }).Count -eq 0) (([IO.Directory]::GetFiles($w)) -join ', ')
 $r = Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx)
-Test-That 'XLS-03 after the file is closed, excel writes it with the change' ($r.code -eq 0 -and (Get-Rows (Read-Cells $xlsx) 'Fouten' 'Nr')[0]['Afhandeling'] -eq 'nog te bespreken') (Show $r)
+Test-That 'XLS-03 after the file is closed, excel writes it with the change' ($r.code -eq 0 -and (Get-Rows (Read-Cells $xlsx) 'Fouten' 'Nr')[0]['Afhandeling'] -eq 'Antwoord van de gebruiker: nog te bespreken') (Show $r)
 Test-That 'XLS-03 a written file leaves no temp file' (@([IO.Directory]::GetFiles($w) | Where-Object { $_ -match '\.tmp$' }).Count -eq 0) (([IO.Directory]::GetFiles($w)) -join ', ')
 # A read-only file is not open: it is no "bezet", but a refusal that names the reason; it stays as it was.
-[void](Invoke-Werkmap 'afhandeling' @('-Fout', $foutId, '-Afhandeling', 'na de werf'))
+[void](Invoke-Werkmap 'afhandeling' @('-Fout', $foutId, '-Afhandeling', 'na de werf', '-Door', 'gebruiker'))
 [IO.File]::SetAttributes($xlsx, [IO.FileAttributes]::ReadOnly)
 $before = [IO.File]::ReadAllBytes($xlsx)
 $r = Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx)

@@ -65,6 +65,12 @@ try {
         $unknown = @([regex]::Matches($text, "``([a-z]+) -[A-Z]") | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -ne "powershell" -and $verbs -notcontains $_ } | Select-Object -Unique)
         Test-That "$name names no verb the store script lacks" ($unknown.Count -eq 0) ($unknown -join ', ')
     }
+    # LRN-03, LRN-04: the Expert applies the basis rule about Onthouden to an answer with a general reason, and names the afspraak a finding leans on.
+    $skillPath = $texts['Expert skill']
+    $skill = [IO.File]::ReadAllText($skillPath, [Text.Encoding]::UTF8)
+    Test-That 'LRN-03: the Expert skill applies the basis rule about Onthouden to an answer with a reason beyond this Document' ($skill -match 'basisregel over .Onthouden\?.' -and $skill -match 'blijft in de database')
+    Test-That 'LRN-04: the Expert skill names the afspraak of the date in the waarom' ($skill -match 'afspraak van <datum>' -and $skill -match 'waarom')
+    Test-That 'the Expert skill stays at most 120 lines' (@([IO.File]::ReadAllLines($skillPath)).Count -le 120)
 } finally {
     $env:CLAUDE_CONFIG_DIR = $keepConfig; $env:CLAUDE_PROJECT_DIR = $keepProject
     foreach ($d in @($werk, $config)) { if ([IO.Directory]::Exists($d)) { [IO.Directory]::Delete($d, $true) } }

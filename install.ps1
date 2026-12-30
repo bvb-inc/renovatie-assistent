@@ -98,7 +98,8 @@ New-Item -ItemType Directory -Force -Path $Werkmap, (Join-Path $Werkmap '_te_ver
 $memory = Join-Path $Werkmap 'CLAUDE.md'
 if (-not (Test-Path -LiteralPath $memory)) {
     Add-Done 'CLAUDE.md'
-    Write-Utf8 $memory ("# Afspraken`r`n`r`nClaude zet hier een regel met de datum als je " + [char]0x201C + 'Onthouden? ja' + [char]0x201D + " kiest.`r`n")
+    # LRN-06: both headings from the start; Claude puts a line under one of them (rule 12).
+    Write-Utf8 $memory ("# Afspraken`r`n`r`nClaude zet hier een regel met de datum als je " + [char]0x201C + 'Onthouden?' + [char]0x201D + " beantwoordt.`r`n`r`n## Algemeen`r`n`r`n## Per firma`r`n")
 }
 
 # 4. Catalogue and package, for this work folder only (INS-04)

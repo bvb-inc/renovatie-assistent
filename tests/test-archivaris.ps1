@@ -112,6 +112,21 @@ Test-That 'ARC-05 a changed Origineel: new row, the old one Vervangen with date 
 Test-That 'ARC-05 the old copy stays; the new one gets (2)' ([IO.File]::Exists($copy) -and (Get-Sha $copy) -eq $fp1 -and
     $rows[0].nieuwe_kopie -like '*Vordering 1 (goedgekeurd) (2).pdf') "$($rows[0].nieuwe_kopie)"
 
+# TASK-110.11 AC2: a read Vordering is not marked Vervangen when its changed Origineel is copied (the new copy has no lines yet).
+$v2 = Join-Path $h 'vordering twee.pdf'
+New-File $v2 'Vordering 2 van de testklant'
+[void](Invoke-Werkmap 'kopieer' @('-Project', $code, '-Lijst', "$v2|Vorderingen|Vordering|2|goedgekeurd|2025-09-21||"))
+$fp2 = Get-Sha $v2
+$lez = Join-Path $base 'lezing-v2.json'
+New-File $lez ('{ "vingerafdruk": "' + $fp2 + '", "vordering": { "project": "' + $code + '", "nummer": 2, "regels": [ { "pagina": 1, "tekst": "Sloopwerk", "aandeel_bp": 10000, "bedrag_cent": 50000, "btw_bp": 600 } ] } }')
+$rl = Invoke-Werkmap 'opslaan' @('-Bestand', $lez)
+New-File $v2 'Vordering 2 van de testklant, nieuwe versie'
+$r = Invoke-Werkmap 'kopieer' @('-Project', $code, '-Lijst', "$v2|Vorderingen|Vordering|2|goedgekeurd|2025-09-21||")
+$j = Get-Json $r
+$rows = @(Get-Rows "SELECT staat, vervangen_door_id FROM documenten WHERE vingerafdruk = '$fp2';")
+Test-That 'TASK-110.11 AC2 ARC-05: the read Vordering stays actief when a new copy without lines arrives; the run line says it waits' ($rl.code -eq 0 -and $r.code -eq 0 -and $j.vervangen -eq 0 -and $j.gekopieerd -eq 1 -and
+    $rows[0].staat -eq 'actief' -and $null -eq $rows[0].vervangen_door_id -and $j.kopieen[0].vervangt_na_lezing -like '*Vordering 2*') "$($rl.out) $($r.out) $($rows | ConvertTo-Json -Compress)"
+
 # ---- ARC-01, ARC-11: a file inside a zip is copied straight from the zip; a photo is marked Uit foto
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $zipPath = Join-Path $h 'mail bijlagen.zip'
@@ -311,6 +326,12 @@ Test-That 'ARC-14 the Projectcode still finds its file' ($by['THD12-TES vorderin
 [IO.Directory]::Move($s, "$s-verhuisd")
 $r = Invoke-Werkmap 'zoekronde' @('-Project', $code)
 Test-That 'ARC-02 a moved Hoofdmap is asked again, in one line' ($r.code -eq 1 -and $r.out -match 'Kies je hoofdmap' -and @($r.out.Trim() -split "`n").Count -eq 1) $r.out
+
+# TASK-110.18: PowerShell lets a later function of the same name replace an earlier one; the question page once did that
+# to Get-KopieNaam and broke every copy run. No function name may be defined twice in the script.
+$defs = @([regex]::Matches([IO.File]::ReadAllText($Script), '(?im)^function\s+([A-Za-z][\w-]*)') | ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() })
+$twice = @($defs | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
+Test-That 'ARC-04 no function of assistent.ps1 is defined twice (a copy of the name would replace the copy-name rule)' ($twice.Count -eq 0) ($twice -join ', ')
 
 Remove-Item -LiteralPath $base -Recurse -Force
 "$fail failed"

@@ -37,7 +37,14 @@ function Invoke-Assistent([string[]]$arguments) {
 }
 function Invoke-Werkmap([string]$verb, [string[]]$rest = @()) { return Invoke-Assistent (@($verb, '-Werkmap', $w) + $rest) }
 function Show([hashtable]$r) { return "code=$($r.code) out=$($r.out) err=$($r.err)" }
-function Get-Json([hashtable]$r) { if ($r.code -ne 0) { return $null }; try { return $r.out | ConvertFrom-Json } catch { return $null } }
+# TASK-44: a result of more than 24000 characters is in a file whose path the screen names; read that file then.
+function Get-Json([hashtable]$r) {
+    if ($r.code -ne 0) { return $null }
+    $text = $r.out
+    $m = [regex]::Match($text, "volledige uitvoer staat in '([^']+)'")
+    if ($m.Success) { $text = [IO.File]::ReadAllText($m.Groups[1].Value, [Text.Encoding]::UTF8) }
+    try { return $text | ConvertFrom-Json } catch { return $null }
+}
 
 [void](Invoke-Werkmap 'aanmaken')
 
@@ -224,6 +231,68 @@ Test-That 'EXP-14 nooitaangerekend: a Vordering is no Offerte' ($r.code -eq 1) (
 $names = @((Get-Json (Get-Nooit $fpS $signed)).posten | Where-Object { $_ } | ForEach-Object { $_.nummer }) -join ','
 Test-That 'DB-04 nooitaangerekend: a Correctie on a share wins' ($names -eq '4.1,4.6') $names
 
+# ---- TASK-37, EXP-06, EXP-14: a Niet meegeteld Post is never listed; an Offerte charged as one lump line is not listed
+# Post by Post; an Offerte that a lump line covers only in part, or a Post never charged in an Offerte charged in part, is.
+# Summary offer fpSm: HVAC 1.234,00 (charged at 50% by Vordering 10), Dak 600,00 (charged by Vordering 11), Groot 90.000,00
+# (charged by Vordering 12). Offerte fpH: Posten 20,00 + 30,00 + 50,00 + 1.134,00 (a alternative-offer 1.614,00 is Niet meegeteld) = 1.234,00: covered
+# by the HVAC lump. Offerte fpP: the same kind of lump, but 1.614,00 is wrongly counted too; its printed Excl. btw total is 833,33,
+# which the summary line Net 833,33 (charged) equals. Offerte fpJ: 300,00 + 600,00 = 900,00: no lump has that price, so both are listed,
+# and its alternative-offer Niet meegeteld Post (1.614,00) is not. Offerte fpKk: 410,00 charged line by line + 370,00 never charged.
+$fpSm = '71' * 32; $fpH = '72' * 32; $fpP = '73' * 32; $fpJ = '74' * 32; $fpKk = '75' * 32; $fpL1 = '76' * 32; $fpL2 = '77' * 32; $fpL3 = '78' * 32; $fpL4 = '79' * 32
+# The file name of an Offerte is the second link of a lump: a word of the lump Post's text must be in it.
+$fpN = '7a' * 32; $fpR = '7b' * 32; $fpP2 = '7c' * 32; $fpP3 = '7d' * 32; $fpL5 = '7e' * 32
+$kopie = @{ $fpH = 'Offerte HVAC.pdf'; $fpP = 'Offerte Net A.pdf'; $fpJ = 'Offerte Dakwerken.pdf'; $fpKk = 'Offerte Vloeren.pdf'
+    $fpN = 'Offerte Tuin.pdf'; $fpR = 'Offerte Renovatie.pdf'; $fpP2 = 'Offerte Net B.pdf'; $fpP3 = 'Offerte Net C.pdf' }
+foreach ($fp in @($fpSm, $fpH, $fpP, $fpJ, $fpKk, $fpL1, $fpL2, $fpL3, $fpL4, $fpN, $fpR, $fpP2, $fpP3, $fpL5)) {
+    $args2 = @('-Project', 'TS16-PRO', '-Vingerafdruk', $fp); if ($kopie.ContainsKey($fp)) { $args2 += @('-Kopie', "Offertes\$($kopie[$fp])") }
+    [void](Invoke-Werkmap 'document' $args2)
+}
+$alt = '{ "nummer": "9.9", "tekst": "Sanitaire toestellen volgens alternatief offerte A", "prijs_cent": 161400, "btw_bp": 600, "meegeteld": false, "waarom_niet": "alternatief, niet gekozen" }'
+$rSm = Save-Lezing "{ `"vingerafdruk`": `"$fpSm`", `"posten`": [ { `"nummer`": `"S1`", `"tekst`": `"HVAC`", `"prijs_cent`": 123400, `"btw_bp`": 600 }, { `"nummer`": `"S2`", `"tekst`": `"Dak`", `"prijs_cent`": 60000, `"btw_bp`": 600 }, { `"nummer`": `"S3`", `"tekst`": `"Groot`", `"prijs_cent`": 9000000, `"btw_bp`": 600 }, { `"nummer`": `"S4`", `"tekst`": `"Net`", `"prijs_cent`": 83333, `"btw_bp`": 600 }, { `"nummer`": `"S5`", `"tekst`": `"Renovatie`", `"prijs_cent`": 40000, `"btw_bp`": 2100 } ] }"
+$rH = Save-Lezing "{ `"vingerafdruk`": `"$fpH`", `"posten`": [ { `"nummer`": `"H1`", `"tekst`": `"Leiding`", `"prijs_cent`": 2000, `"btw_bp`": 600 }, { `"nummer`": `"H2`", `"tekst`": `"Tapkraan`", `"prijs_cent`": 3000, `"btw_bp`": 600 }, { `"nummer`": `"H3`", `"tekst`": `"Ketel`", `"prijs_cent`": 5000, `"btw_bp`": 600 }, { `"nummer`": `"H4`", `"tekst`": `"Boiler`", `"prijs_cent`": 113400, `"btw_bp`": 600 }, $alt ] }"
+$rP = Save-Lezing "{ `"vingerafdruk`": `"$fpP`", `"posten`": [ { `"nummer`": `"P1`", `"tekst`": `"Pomp`", `"prijs_cent`": 20000, `"btw_bp`": 600 }, { `"nummer`": `"P2`", `"tekst`": `"Put`", `"prijs_cent`": 33333, `"btw_bp`": 600 }, { `"nummer`": `"P3`", `"tekst`": `"Filter`", `"prijs_cent`": 30000, `"btw_bp`": 600 }, { `"nummer`": `"P4`", `"tekst`": `"Sanitaire toestellen volgens alternatief offerte A`", `"prijs_cent`": 161400, `"btw_bp`": 600 } ], `"totalen`": [ { `"pagina`": 1, `"label`": `"Excl. btw`", `"gedrukt_cent`": 83333 } ] }" @('-TeltNietOp')
+$rJ = Save-Lezing "{ `"vingerafdruk`": `"$fpJ`", `"posten`": [ { `"nummer`": `"J1`", `"tekst`": `"Dakrand`", `"prijs_cent`": 30000, `"btw_bp`": 600 }, { `"nummer`": `"J2`", `"tekst`": `"Pannen`", `"prijs_cent`": 60000, `"btw_bp`": 600 }, $alt ] }"
+$rK = Save-Lezing "{ `"vingerafdruk`": `"$fpKk`", `"posten`": [ { `"nummer`": `"K1`", `"tekst`": `"Vloer`", `"prijs_cent`": 41000, `"btw_bp`": 600 }, { `"nummer`": `"K2`", `"tekst`": `"Plint`", `"prijs_cent`": 37000, `"btw_bp`": 600 } ] }"
+# Offerte fpN has the price of the HVAC lump (1.234,00) but not its name. Offerte fpR has 6% Posten (600,00) and 21% Posten (400,00)
+# and printed rows for the 21% block, a group and the whole (1.000,00): the Renovatie lump of 400,00 equals only the 21% block.
+# Offertes fpP2 and fpP3 print their total as "Totaal exclusief btw" and "Totaal (excl. btw)" (833,33, the Net lump).
+$rN = Save-Lezing "{ `"vingerafdruk`": `"$fpN`", `"posten`": [ { `"nummer`": `"N1`", `"tekst`": `"Terras`", `"prijs_cent`": 20000, `"btw_bp`": 600 }, { `"nummer`": `"N2`", `"tekst`": `"Tuinhuis`", `"prijs_cent`": 103400, `"btw_bp`": 600 } ] }"
+$rR = Save-Lezing "{ `"vingerafdruk`": `"$fpR`", `"posten`": [ { `"nummer`": `"R1`", `"tekst`": `"Muren`", `"prijs_cent`": 60000, `"btw_bp`": 600 }, { `"nummer`": `"R2`", `"tekst`": `"Ramen`", `"prijs_cent`": 40000, `"btw_bp`": 2100 } ], `"totalen`": [ { `"pagina`": 1, `"label`": `"Excl. btw 21,00% BTW`", `"gedrukt_cent`": 40000 }, { `"pagina`": 1, `"label`": `"Totaal excl. btw`", `"postgroep`": `"A`", `"gedrukt_cent`": 40000 }, { `"pagina`": 1, `"label`": `"Excl. btw`", `"gedrukt_cent`": 100000 } ] }" @('-TeltNietOp')
+$rP2 = Save-Lezing "{ `"vingerafdruk`": `"$fpP2`", `"posten`": [ { `"nummer`": `"Q1`", `"tekst`": `"Pomp`", `"prijs_cent`": 200000, `"btw_bp`": 600 } ], `"totalen`": [ { `"pagina`": 1, `"label`": `"Totaal exclusief btw`", `"gedrukt_cent`": 83333 } ] }" @('-TeltNietOp')
+$rP3 = Save-Lezing "{ `"vingerafdruk`": `"$fpP3`", `"posten`": [ { `"nummer`": `"Q2`", `"tekst`": `"Pomp`", `"prijs_cent`": 200000, `"btw_bp`": 600 } ], `"totalen`": [ { `"pagina`": 1, `"label`": `"Totaal (excl. btw)`", `"gedrukt_cent`": 83333 } ] }" @('-TeltNietOp')
+$rV13 = New-Vordering $fpL5 13 '{ "nummer": "S5", "tekst": "Renovatie", "aandeel_bp": 10000, "bedrag_cent": 40000, "btw_bp": 2100 }'
+$rV10 = New-Vordering $fpL1 10 '{ "nummer": "S1", "tekst": "Nieuwe installatie", "aandeel_bp": 5000, "bedrag_cent": 61700, "btw_bp": 600 }'
+$rV11 = New-Vordering $fpL2 11 '{ "nummer": "S2", "tekst": "Dak", "aandeel_bp": 5000, "bedrag_cent": 30000, "btw_bp": 600 }'
+$rV12 = New-Vordering $fpL3 12 (@('{ "nummer": "S3", "tekst": "Groot", "aandeel_bp": 100, "bedrag_cent": 90000, "btw_bp": 600 }',
+    '{ "nummer": "S4", "tekst": "Net", "aandeel_bp": 5000, "bedrag_cent": 41667, "btw_bp": 600 }',
+    '{ "nummer": "K1", "tekst": "Vloer", "aandeel_bp": 10000, "bedrag_cent": 41000, "btw_bp": 600 }') -join ', ')
+Test-That 'setup: the lump Offertes and their Vorderingen are stored' (($rSm.code + $rH.code + $rP.code + $rJ.code + $rK.code + $rV10.code + $rV11.code + $rV12.code + $rN.code + $rR.code + $rP2.code + $rP3.code + $rV13.code) -eq 0) "$(Show $rSm) $(Show $rH) $(Show $rP) $(Show $rJ) $(Show $rK) $(Show $rV12) $(Show $rN) $(Show $rR) $(Show $rP2) $(Show $rP3) $(Show $rV13)"
+$wv = Get-Json (Invoke-Werkmap 'waarden' @('-Project', 'TS16-PRO'))
+foreach ($pair in @(@($fpL1, 'S1', (Get-Id $fpSm 'S1')), @($fpL2, 'S2', (Get-Id $fpSm 'S2')), @($fpL3, 'S3', (Get-Id $fpSm 'S3')), @($fpL3, 'S4', (Get-Id $fpSm 'S4')), @($fpL3, 'K1', (Get-Id $fpKk 'K1')), @($fpL5, 'S5', (Get-Id $fpSm 'S5')))) {
+    $k = Invoke-Werkmap 'koppel' @('-Tabel', 'vorderingsregels', '-Rij', (Get-Id $pair[0] $pair[1]), '-Post', $pair[2], '-Door', 'Claude')
+    if ($k.code -ne 0) { "setup koppel failed: $(Show $k)" }
+}
+function Get-NooitNames([string]$fp) { return (@((Get-Json (Get-Nooit $fp $signed)).posten | Where-Object { $_ } | ForEach-Object { $_.nummer }) -join ',') }
+$names = Get-NooitNames $fpH
+Test-That 'EXP-14 nooitaangerekend: an Offerte that Vorderingen charge as one lump line is not listed Post by Post' ($names -eq '') $names
+$lumpJson = Get-Json (Get-Nooit $fpH $signed)
+Test-That 'EXP-14 nooitaangerekend: the lump says which Post covers the Offerte, and counts its Posten as charged' ($lumpJson.samengevat.tekst -eq 'HVAC' -and $lumpJson.geteld -eq 4 -and $lumpJson.aangerekend -eq 4) (Show (Get-Nooit $fpH $signed))
+$names = Get-NooitNames $fpP
+Test-That 'EXP-14 nooitaangerekend: the printed Excl. btw total of the Offerte counts as its total for the lump' ($names -eq '') $names
+$names = Get-NooitNames $fpJ
+Test-That 'EXP-14 nooitaangerekend: a lump line that charges only part of an Offerte, or is for another one, hides no Post' ($names -match '(^|,)J1(,|$)' -and $names -match '(^|,)J2(,|$)') $names
+Test-That 'EXP-06 nooitaangerekend: a Niet meegeteld Post (alternative 1.614,00) is never listed' ($names -notmatch '9\.9' -and $names -eq 'J1,J2') $names
+$names = Get-NooitNames $fpKk
+Test-That 'EXP-14 nooitaangerekend: a Post never charged in an Offerte charged in part is still listed' ($names -eq 'K2') $names
+$names = Get-NooitNames $fpN
+Test-That 'EXP-14 nooitaangerekend: a lump of the same price but another name covers nothing (the name is the second link)' ($names -eq 'N1,N2') $names
+$names = Get-NooitNames $fpR
+Test-That 'EXP-14 nooitaangerekend: a rate row, a group row and the 21% block are no Offerte total: a lump equal to the 21% block hides nothing' ($names -eq 'R1,R2') $names
+$names = Get-NooitNames $fpP2
+Test-That 'EXP-14 nooitaangerekend: the total "Totaal exclusief btw" counts for a lump' ($names -eq '') $names
+$names = Get-NooitNames $fpP3
+Test-That 'EXP-14 nooitaangerekend: the total "Totaal (excl. btw)" counts for a lump' ($names -eq '') $names
+
 # ---- DLG-01: tel, the number of Documenten and pages of a job, and chat or helper
 $latin = [Text.Encoding]::GetEncoding(28591)
 $job = Join-Path $base 'job'
@@ -366,7 +435,7 @@ $pa = @($t.posten | Where-Object { [string]$_.id -eq $postA })[0]
 Test-That 'EXP-03 totalen: a charge on a Post that counts as another lands on the top Post' ($pa.aangerekend_bp -eq 5000 -and $pa.aangerekend_cent -eq 50000) "$($pa | ConvertTo-Json -Compress -Depth 5)"
 $na = @((Get-Json (Get-Nooit $fpA $signed)).posten | Where-Object { $_ }).Count
 $nb = @((Get-Json (Get-Nooit $fpB $signed)).posten | Where-Object { $_ }).Count
-Test-That 'EXP-14 nooitaangerekend: a charge through an old chain counts for both Offertes' ($na -eq 0 -and $nb -eq 0) "A $na, B $nb"
+Test-That 'EXP-14 nooitaangerekend: a charge through an old chain counts for both Offertes (by the chain, not by a lump)' ($na -eq 0 -and $nb -eq 0 -and -not (Get-Json (Get-Nooit $fpA $signed)).samengevat -and -not (Get-Json (Get-Nooit $fpB $signed)).samengevat) "A $na, B $nb"
 
 # EXP-03: the Posten of a Vervangen Offerte leave the per-Post sums; only the current Offerte's Posten count.
 $fpQ1 = 'f1' * 32; $fpQ2 = 'f2' * 32

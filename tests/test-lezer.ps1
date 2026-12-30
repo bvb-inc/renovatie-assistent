@@ -102,6 +102,48 @@ Test-That 'LZR-04 documenten gives the mark Uit foto' ((Get-Doc $fpF).uit_foto -
 $r = Invoke-Werkmap 'documenten' @('-Project', 'GEEN-PRO')
 Test-That 'LZR-02 documenten of an unknown Project is refused with one Dutch line' ($r.code -eq 1 -and $r.out -match '^Niet gedaan') (Show $r)
 
+# ---- TASK-98, LZR-01, LZR-03: an option the printed group total does not take is read as not counted
+# Made up: group 1 has two alternatives for one job (Merk A 150,00 or Merk B 190,00); the printed group total takes A: 100,00 + 150,00 = 250,00.
+# The Lezer stores B with "meegeteld": false and "alternatief" in waarom_niet, so the group adds up and the lines check leaves B alone.
+$fpA = 'a6' * 32
+[void](Invoke-Werkmap 'document' @('-Project', 'TS21-PRO', '-Vingerafdruk', $fpA))
+$keuze = "{ `"vingerafdruk`": `"$fpA`", `"posten`": [ { `"pagina`": 1, `"postgroep`": `"1`", `"nummer`": `"1.1`", `"tekst`": `"Basis`", `"prijs_cent`": 10000 }, { `"pagina`": 1, `"postgroep`": `"1`", `"nummer`": `"1.2`", `"tekst`": `"Toestel Merk A`", `"prijs_cent`": 15000 }, { `"pagina`": 1, `"postgroep`": `"1`", `"nummer`": `"1.2`", `"tekst`": `"Toestel Merk B`", `"prijs_cent`": 19000MEEGETELD } ], `"totalen`": [ { `"pagina`": 1, `"postgroep`": `"1`", `"label`": `"Totaal groep 1`", `"gedrukt_cent`": 25000 } ] }"
+$r = Save-Lezing ($keuze.Replace('MEEGETELD', ''))
+Test-That 'LZR-03 TASK-98 an alternative read as counted makes the group total a gap by the price of the alternative' ($r.code -eq 1 -and $r.out -match 'verschil -19000\.') (Show $r)
+$r = Save-Lezing ($keuze.Replace('MEEGETELD', ', "meegeteld": false, "waarom_niet": "alternatief: het gedrukte groepstotaal neemt het niet mee"'))
+$l = Get-Lezing $fpA
+$b = @($l.posten | Where-Object { $_.tekst -eq 'Toestel Merk B' })[0]
+Test-That 'TASK-98 AC1 an option line the group total does not take is stored as not counted (meegeteld 0) with its price and reason, and the group adds up' ($r.code -eq 0 -and $l.leesstaat -eq 'gelezen' -and $b.meegeteld -eq $false -and $b.prijs_cent -eq 19000 -and $b.waarom_niet -match 'alternatief') "$(Show $r) $($l | ConvertTo-Json -Compress -Depth 5)"
+$r = Invoke-Werkmap 'controle' @('-Project', 'TS21-PRO')
+Test-That 'TASK-98 the check names no gap for the group with a not counted alternative' ($r.code -le 1 -and $r.err -eq '' -and $r.out -notmatch 'telt niet op' -and $r.out -notmatch 'Totaal groep 1') (Show $r)
+function Get-FoutenLijst {
+    $out = (Invoke-Werkmap 'fouten' @('-Project', 'TS21-PRO')).out
+    $spill = [regex]::Match($out, "volledige uitvoer staat in '([^']+)'")
+    if ($spill.Success) { $out = [IO.File]::ReadAllText($spill.Groups[1].Value, [Text.Encoding]::UTF8) }
+    return @($out | ConvertFrom-Json | ForEach-Object { $_ })
+}
+# The line check leaves a not counted alternative alone while no Vordering bills it ...
+$rx = Invoke-Werkmap 'excel' @('-Project', 'TS21-PRO', '-Bestand', (Join-Path $w 'Rapport.xlsx'))
+$rowsB = @(Get-FoutenLijst | Where-Object { $_.wat_er_staat -like 'Post met prijs telt niet mee:*Merk B*' })
+Test-That 'TASK-98 the line check leaves a not counted alternative alone while no Vordering bills it' ($rx.code -eq 0 -and $rowsB.Count -eq 0) "$(Show $rx) $($rowsB | ConvertTo-Json -Compress)"
+# ... but a Vordering that bills it (190,00) still gets the question: ordered and forgotten in the total, or an option billed too much? (money may be lost)
+$fpW = 'b7' * 32
+[void](Invoke-Werkmap 'document' @('-Project', 'TS21-PRO', '-Vingerafdruk', $fpW, '-Kopie', 'Vorderingen\vordering-4.pdf', '-Datum', '2026-04-01'))
+$rv = Save-Lezing "{ `"vingerafdruk`": `"$fpW`", `"vordering`": { `"project`": `"TS21-PRO`", `"nummer`": 4, `"datum`": `"2026-04-01`", `"regels`": [ { `"pagina`": 1, `"nummer`": `"1.2`", `"tekst`": `"Toestel Merk B`", `"aandeel_bp`": 10000, `"bedrag_cent`": 19000, `"btw_bp`": 600 } ] }, `"totalen`": [ { `"pagina`": 1, `"label`": `"Excl. btw`", `"gedrukt_cent`": 19000 } ] }"
+$rx = Invoke-Werkmap 'excel' @('-Project', 'TS21-PRO', '-Bestand', (Join-Path $w 'Rapport.xlsx'))
+$rowsB = @(Get-FoutenLijst | Where-Object { $_.wat_er_staat -like 'Post met prijs telt niet mee:*Merk B*' })
+Test-That 'TASK-98 an alternative that a Vordering bills still gets the question (besteld en vergeten in het totaal, of een optie die te veel is aangerekend?), for 190,00' ($rv.code -eq 0 -and $rx.code -eq 0 -and $rowsB.Count -eq 1 -and $rowsB[0].bedrag_cent -eq 19000 -and $rowsB[0].zekerheid -eq 'vermoeden' -and $rowsB[0].vraag -match 'een optie die te veel is aangerekend' -and $rowsB[0].vraag -match 'Vordering 4') "$(Show $rv) $(Show $rx) $($rowsB | ConvertTo-Json -Compress)"
+# The Lezer text says it: the paper's own group total decides, an alternative is reason "alternatief", and the old rule (never to make totals fit) stays.
+$lezerText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\plugins\assistent-expertise\agents\lezer.md'), [Text.Encoding]::UTF8)
+Test-That 'TASK-98 AC1 lezer.md: of alternative lines for one job, the one the printed group total does not take is meegeteld false with "alternatief" in waarom_niet' ($lezerText -match '(?i)alternatie[^\r\n]*groepstotaal[^\r\n]*neemt[^\r\n]*"meegeteld": false[^\r\n]*alternatief:') ''
+Test-That 'TASK-98 lezer.md step 4 (telt niet op) does not push the Lezer to look for an alternative' (($lezerText -split '(?m)^4\. ',2)[1].Split("`n")[0] -notmatch '(?i)alternatie') ''
+Test-That 'TASK-98 lezer.md marks an alternative only when the paper shows choices for one job (same number, "of", variant, optie, another supplier), and leaves equal prices, an end total only, or a plain missing line counted' ($lezerText -match '(?i)alleen als alternatief[^
+]*papier zelf toont[^
+]*regelnummer[^
+]*leverancier' -and $lezerText -match '(?i)alle regels meetellen[^
+]*zonder merk' -and $lezerText -match '(?i)verschil is voor het script') ''
+Test-That 'TASK-98 lezer.md keeps the rule never to leave a line out just to make totals fit' ($lezerText -match 'Nooit om de totalen te doen kloppen') ''
+
 [void][IO.Directory]::Delete($base, $true)
 if ($fail -gt 0) { "$fail failed"; exit 1 }
 'all passed'
