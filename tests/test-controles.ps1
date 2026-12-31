@@ -239,9 +239,15 @@ $r = Invoke-Werkmap 'correctie' @('-Tabel', 'posten', '-Rij', [string]$s1.id, '-
 Test-That 'DB-06 a Fout of another Document is refused' ($r.code -eq 1 -and @((Get-Post $fpS 'S.1').correcties).Count -eq 0) (Show $r)
 # TASK-79: only a Correctie that a Document confirmed (staat bevestigd) lets an Expert close its Fout without a document
 # fact; an open Correctie (the user's value, not yet confirmed) does not.
+# TASK-89: the Fout is closed 'gecorrigeerd' by the correctie verb, so the close is refused for that reason first; to reach the rule of
+# TASK-79 the row is opened again in the database (no verb does it for a close of the script's own kind), then the refusal must be the one
+# about the missing document fact, and the Fout must stay open.
+$dbPath = Join-Path $w 'assistent.db'
+[void](& $env:ASSISTENT_SQLITE3 $dbPath "UPDATE fouten SET afhandeling = NULL WHERE id = $([string]$open.id);")
 $r = Invoke-Werkmap 'afhandeling' @('-Fout', [string]$open.id, '-Afhandeling', 'gecorrigeerd: minwerk -25,00 zoals afgesproken')
-Test-That 'TASK-79 an Expert close of a Fout with an open Correctie is refused without a document fact; the Afhandeling stays' ($r.code -eq 1 -and
-    @(Get-Fouten | Where-Object { $_.id -eq $open.id })[0].afhandeling -eq 'gecorrigeerd') (Show $r)
+Test-That 'TASK-79 an Expert close of a Fout with an open Correctie is refused without a document fact (the message names the fact); the Fout stays open' ($r.code -eq 1 -and
+    $r.out -match 'alleen op een feit uit een Document' -and $r.out -notmatch 'al gesloten' -and $null -eq @(Get-Fouten | Where-Object { $_.id -eq $open.id })[0].afhandeling) (Show $r)
+[void](& $env:ASSISTENT_SQLITE3 $dbPath "UPDATE fouten SET afhandeling = 'gecorrigeerd' WHERE id = $([string]$open.id);")
 
 # ---- DB-05: a replacing Document confirms a Correctie or gives one question
 # The newer version: 1.2 now says 45,00 (the user's value), 3.1 says -28,00 (the user said -25,00).
@@ -265,8 +271,13 @@ $c12 = @((Get-Post $fpA '1.2').correcties)[0]
 Test-That 'DB-05 the same value closes the Correctie as bevestigd by the new Document' ($c12.staat -eq 'bevestigd' -and $c12.bevestigd_door -eq $fpB) ($c12 | ConvertTo-Json -Compress)
 $c21 = @((Get-Post $fpA '2.1').correcties)[0]
 $r = Invoke-Werkmap 'afhandeling' @('-Fout', [string]$f1[0].id, '-Afhandeling', 'gecorrigeerd: de korting van 10% staat in de nieuwe versie')
-Test-That 'TASK-79 an Expert close of a Fout whose Correctie a Document confirmed (bevestigd) passes without a document fact' ($c21.staat -eq 'bevestigd' -and $c21.fout_id -eq $f1[0].id -and
-    $r.code -eq 0 -and @(Get-Fouten | Where-Object { $_.id -eq $f1[0].id })[0].afhandeling -ceq 'gecorrigeerd: de korting van 10% staat in de nieuwe versie') "$(Show $r) $($c21 | ConvertTo-Json -Compress)"
+Test-That 'TASK-89 AC2 the close of the Expert does not overwrite the Afhandeling the user gave (also when a Document confirmed the Correctie)' ($r.code -eq 1 -and @(Get-Fouten | Where-Object { $_.id -eq $f1[0].id })[0].afhandeling -ceq "Antwoord van de gebruiker: besproken, ok caf$e") (Show $r)
+# TASK-89: the old exception (an Expert close of a Fout whose Correctie a Document confirmed needs no document fact) is removed: the correctie verb closes
+# such a Fout as gecorrigeerd already, so no verb reaches it. Even when the row is opened in the database, the close needs a document fact now.
+[void](& $env:ASSISTENT_SQLITE3 (Join-Path $w "assistent.db") "UPDATE fouten SET afhandeling = NULL WHERE id = $([string]$f1[0].id);")
+$r = Invoke-Werkmap 'afhandeling' @('-Fout', [string]$f1[0].id, '-Afhandeling', 'gecorrigeerd: de korting van 10% staat in de nieuwe versie')
+Test-That 'TASK-89 TASK-79 the exception for a Correctie that a Document confirmed is gone: the Expert close needs a document fact, the Fout stays open' ($c21.staat -eq 'bevestigd' -and $r.code -eq 1 -and $r.out -match 'alleen op een feit uit een Document' -and $null -eq @(Get-Fouten | Where-Object { $_.id -eq $f1[0].id })[0].afhandeling) (Show $r)
+[void](& $env:ASSISTENT_SQLITE3 (Join-Path $w "assistent.db") "UPDATE fouten SET afhandeling = 'gecorrigeerd' WHERE id = $([string]$f1[0].id);")
 $other = @(ConvertFrom-JsonList (Invoke-Werkmap 'vragen' @('-Project', 'TS15-PRO')).out | Where-Object { $_.soort -eq 'andere waarde' })
 Test-That 'DB-05 another value gives one question with both values and their sources' ($other.Count -eq 1 -and $other[0].correctie_id -eq $pc.id -and $other[0].gegevens.eigen_waarde -eq 2500 -and $other[0].gegevens.datum -eq $today -and $other[0].gegevens.nieuwe_waarde -eq 2800 -and $other[0].document -eq $fpB -and $other[0].vraag) ($other | ConvertTo-Json -Compress -Depth 6)
 Test-That 'DB-05 until the answer, the user value still wins' (@((Get-Post $fpA '3.1').correcties)[0].staat -eq 'open' -and (Get-Post $fpA '3.1').prijs_cent -eq 2500) ''
@@ -399,8 +410,15 @@ $r = Invoke-Werkmap 'beantwoord' @('-Vraag', [string]$cqs[0].id, '-Antwoord', 'w
 Test-That 'DB-09 a Correctie question does not close with only an answer text' ($cqs.Count -ge 1 -and $r.code -eq 1 -and @(Get-TweeVragen | Where-Object { $_.id -eq $cqs[0].id }).Count -eq 1) (Show $r)
 $r = Invoke-Werkmap 'beantwoord' @('-Vraag', [string]$cqs[0].id, '-Antwoord', 'die regel', '-Rij', [string](Get-Post $fpG '7.1').id)
 Test-That 'DB-09 the answer -Rij must name a line of the same Project' ($r.code -eq 1 -and @(Get-TweeVragen | Where-Object { $_.id -eq $cqs[0].id }).Count -eq 1) (Show $r)
+# TASK-89: withdrawing a Correctie (-Keuze document) opens the Fout it closed as gecorrigeerd again; a Fout with another close stays as it is.
+$dbPath = Join-Path $w 'assistent.db'
+$cidW = (& $env:ASSISTENT_SQLITE3 $dbPath "SELECT correctie_id FROM vragen WHERE id = $([string]$cqs[0].id);" | Out-String).Trim()
+$fW = [regex]::Match((Invoke-Werkmap 'fout' @('-Vingerafdruk', $fp1, '-WatErStaat', 'prijs hoger dan afgesproken', '-Bedrag', '100', '-Waarom', 'x')).out, 'Fout (\d+)').Groups[1].Value
+[void](& $env:ASSISTENT_SQLITE3 $dbPath "UPDATE correcties SET fout_id = $fW WHERE id = $cidW; UPDATE fouten SET afhandeling = 'gecorrigeerd' WHERE id = $fW;")
 $r = Invoke-Werkmap 'beantwoord' @('-Vraag', [string]$cqs[0].id, '-Antwoord', 'laat maar', '-Keuze', 'document')
 Test-That 'DB-09 -Keuze document closes a Correctie question' ($r.code -eq 0 -and @(Get-TweeVragen | Where-Object { $_.id -eq $cqs[0].id }).Count -eq 0) (Show $r)
+$afW = (& $env:ASSISTENT_SQLITE3 $dbPath "SELECT coalesce(afhandeling, 'LEEG') FROM fouten WHERE id = $fW;" | Out-String).Trim()
+Test-That 'TASK-89 withdrawing a Correctie opens the Fout it closed as gecorrigeerd again' ($fW -and $cidW -and $afW -eq 'LEEG') "fout=$fW correctie=$cidW afhandeling=$afW"
 
 # ---- EXP-06, LZR-03, XLS-05: a Niet meegeteld Vorderingsregel is left out of the add-up and the check before Excel
 # Offerte: Post 5.1 Dakgoot 400,00 and 5.2 Lood 150,00. Vordering 3 prints Dakgoot 100% (400,00) and Lood 50% (75,00), but its total

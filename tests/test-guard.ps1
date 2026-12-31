@@ -23,6 +23,8 @@ Set-Content -LiteralPath (Join-Path $werk 'CLAUDE.md') -Value '# Afspraken'
 # A folder outside the work folder plays the Hoofdmap.
 New-Item -ItemType Directory -Path $buiten -Force | Out-Null
 Set-Content -LiteralPath (Join-Path $buiten 'offerte.pdf') -Value 'origineel'
+# TASK-63 (b): a second name for an original, inside the work folder (a hard link: no reparse point, so only the link count shows it).
+New-Item -ItemType HardLink -Path (Join-Path $werk 'harde-koppeling.pdf') -Target (Join-Path $buiten 'offerte.pdf') | Out-Null
 # Junctions: one inside the work folder to the Hoofdmap, one that is a second name for the work folder.
 New-Item -ItemType Junction -Path $koppeling -Value $buiten | Out-Null
 New-Item -ItemType Junction -Path $werkLink -Value $werk | Out-Null
@@ -522,6 +524,15 @@ $cases += @(
     @{ n='file tool: edit an existing copy passes'; t='Edit'; i=@{ file_path="$werk\a.pdf"; old_string='a'; new_string='b' }; want='none' }
     @{ n='file tool: write over an existing file asks'; t='Write'; i=@{ file_path="$werk\a.pdf"; content='x' }; want='ask' }
     @{ n='file tool: the database file asks';  t='Edit'; i=@{ file_path="$werk\assistent.db"; old_string='a'; new_string='b' }; want='ask' }
+    # TASK-63 (a): the side files of the database steer Claude as the database does
+    @{ n='file tool: the database -journal asks'; t='Edit'; i=@{ file_path="$werk\assistent.db-journal"; old_string='a'; new_string='b' }; want='ask' }
+    @{ n='file tool: the database -wal asks';     t='Edit'; i=@{ file_path="$werk\assistent.db-wal"; old_string='a'; new_string='b' }; want='ask' }
+    @{ n='file tool: the database -shm asks';     t='Edit'; i=@{ file_path="$werk\assistent.db-shm"; old_string='a'; new_string='b' }; want='ask' }
+    @{ n='file tool: -WAL in capitals asks';      t='Edit'; i=@{ file_path="$werk\Assistent.DB-WAL"; old_string='a'; new_string='b' }; want='ask' }
+    @{ n='expertise: -Bestand the database -wal asks'; t='PowerShell'; i=@{ command="$x tel -Bestand '$werk\assistent.db-wal' $w" }; want='ask' }
+    # TASK-63 (b): a hard link in the work folder is a second name for a file outside it (Get-StoreScript refuses it too)
+    @{ n='file tool: edit a hard-linked file asks'; t='Edit'; i=@{ file_path="$werk\harde-koppeling.pdf"; old_string='a'; new_string='b' }; want='ask' }
+    @{ n='expertise: -Bestand a hard link asks';    t='PowerShell'; i=@{ command="$x tel -Bestand '$werk\harde-koppeling.pdf' $w" }; want='ask' }
     @{ n='file tool: forward slashes inside'; t='Edit'; i=@{ file_path=(($werk -replace '\\', '/') + '/sub/x.md'); old_string='a'; new_string='b' }; want='none' }
     @{ n='file tool: notebook inside';   t='NotebookEdit'; i=@{ notebook_path="$werk\sub\n.ipynb"; new_source='x' }; want='none' }
     @{ n='file tool: edit an original';  t='Edit'; i=@{ file_path="$buiten\offerte.pdf"; old_string='a'; new_string='b' }; want='ask' }

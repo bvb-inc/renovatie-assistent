@@ -926,6 +926,26 @@ $r110 = Invoke-Excel $code110
 $after110 = @(Get-Regel $code110 'Btw-tarief wijkt af van de Post'); $aj110 = $after110 | ConvertTo-Json -Compress
 Test-That 'TASK-110.15 fix 2 the old Zeker btw row is one Vermoeden with the question and the amount read now (150,00 more = 15000 cent) after the next excel, no second row, no Zeker left' (
     $r110.code -eq 0 -and $after110.Count -eq 1 -and $after110[0].zekerheid -eq 'vermoeden' -and $after110[0].vraag -match 'Is 21% hier juist\?$' -and $after110[0].bedrag_cent -eq 15000 -and -not $after110[0].afhandeling) "$aj110 $(Show $r110)"
+# ---- TASK-90 (EXP-05, EXP-18): the 25700088 shape. A Factuur of three lines, all linked to their Offerte Post at 6%; only Werfgebonden kosten
+# is printed at 21%. The sums fit, so no sum check can see it: Get-BtwAfwijkingen (TASK-103) must give one Vermoeden on that Factuur and page,
+# 1.000,00 x 15% = 150,00 more, and none for the two lines at 6%. (Covered since TASK-103/110.15; the replay of t67-r3 is not needed, no paid run.)
+$f90o = 'a9b0' * 16; $f90f = 'aab0' * 16; $code90 = 'TS90-PRO'
+[void](Invoke-Werkmap 'project' @('-Klant', $k, '-Naam', 'Btw factuur 25700088', '-Code', $code90))
+[void](Invoke-Werkmap 'document' @('-Project', $code90, '-Vingerafdruk', $f90o, '-Kopie', 'Offertes\offerte-werf.pdf', '-Datum', '2026-01-10'))
+[void](Invoke-Werkmap 'document' @('-Project', $code90, '-Vingerafdruk', $f90f, '-Kopie', 'Facturen\2026-03-05 - Factuur 25700088 - Vordering 1.pdf', '-Datum', '2026-03-05'))
+[void](Save-Lezing "{ `"vingerafdruk`": `"$f90o`", `"posten`": [ { `"pagina`": 1, `"nummer`": `"1`", `"tekst`": `"Werfgebonden kosten`", `"prijs_cent`": 100000, `"btw_bp`": 600 }, { `"pagina`": 1, `"nummer`": `"2`", `"tekst`": `"Ruwbouw`", `"prijs_cent`": 500000, `"btw_bp`": 600 }, { `"pagina`": 1, `"nummer`": `"3`", `"tekst`": `"Afwerking`", `"prijs_cent`": 300000, `"btw_bp`": 600 } ] }" @('-TeltNietOp'))
+[void](Save-Lezing "{ `"vingerafdruk`": `"$f90f`", `"posten`": [ { `"pagina`": 2, `"tekst`": `"Werfgebonden kosten`", `"prijs_cent`": 100000, `"btw_bp`": 2100 }, { `"pagina`": 2, `"tekst`": `"Ruwbouw`", `"prijs_cent`": 500000, `"btw_bp`": 600 }, { `"pagina`": 2, `"tekst`": `"Afwerking`", `"prijs_cent`": 300000, `"btw_bp`": 600 } ] }" @('-TeltNietOp'))
+$w90 = Get-Waarden $code90
+$posts90 = @{}
+foreach ($p in @($w90.documenten | Where-Object { $_.vingerafdruk -eq $f90o } | ForEach-Object { @($_.posten) })) { $posts90[[string]$p.tekst] = $p.id }
+$rk90 = 0
+foreach ($p in @($w90.documenten | Where-Object { $_.vingerafdruk -eq $f90f } | ForEach-Object { @($_.posten) })) {
+    $rk90 += (Invoke-Werkmap 'koppel' @('-Tabel', 'posten', '-Rij', [string]$p.id, '-Post', [string]$posts90[[string]$p.tekst], '-Door', 'Claude')).code
+}
+$r90 = Invoke-Excel $code90
+$b90 = @(Get-Regel $code90 'Btw-tarief wijkt af van de Post'); $bj90 = $b90 | ConvertTo-Json -Compress
+Test-That 'TASK-90 AC1+AC2 a Factuur line (Werfgebonden kosten, 21%) linked to its Offerte Post at 6%: one Vermoeden on that Factuur and page with the btw difference 150,00 and the question; the two lines at 6% raise nothing' (
+    ($rk90 + $r90.code) -eq 0 -and $b90.Count -eq 1 -and $b90[0].zekerheid -eq 'vermoeden' -and $b90[0].bedrag_cent -eq 15000 -and $b90[0].pagina -eq 2 -and $b90[0].vraag -match 'Is 21% hier juist\?$' -and $b90[0].waarom -match 'Factuur 25700088' -and $b90[0].waarom -match 'Werfgebonden kosten' -and $b90[0].waarom -notmatch 'Ruwbouw|Afwerking') "$bj90 $rk90 $(Show $r90)"
 # ---- TASK-105 (EXP-21, EXP-05, EXP-10): quantity x unit price of each Post against its amount
 # Margin (EXP-21) = quantity x 0,5 ct + 1 ct, plus unit price x half of the last printed digit when the quantity is printed with decimals ("10,00": 0,005); a whole number ("3") adds nothing.
 # Offerte Posten (all counted): Poort 1,00 x 1.990,00 printed 1.895,00 (95,00 less, margin 9,96 + 0,5: Vermoeden); Tegel 3,33 x 12,34 = 41,09 printed 41,10
@@ -1069,6 +1089,114 @@ $rb1120 = Invoke-Werkmap 'beantwoord' @('-Fout', [string]$kvo1120.id, '-Antwoord
 $kvo1120b = @(Get-Fouten $code1120 | Where-Object { $_.id -eq $kvo1120.id })[0]
 Test-That 'TASK-110.20 fix 2 (EXP-21) a ja through the verb on a korting question stores no amount: never a Zeker Fout of the whole Post amount (200,00)' (
     $rb1120.code -eq 0 -and $kvo1120b.zekerheid -eq 'zeker' -and $null -eq $kvo1120b.bedrag_cent) "$(Show $rb1120) $($kvo1120b | ConvertTo-Json -Compress)"
+# ---- TASK-111 (EXP-10, EXP-18): a Document with a korting on a line is checked for a Post outside the printed total too, never a silent skip.
+# Offerte Kort weg: Werk 1.000,00 (korting 10%: 900,00), Plaat 500,00, Kast 300,00; printed Totaal excl. 1.400,00 = 900 + 500, so Kast is left out:
+# a Vermoeden of 300,00. Offerte Kort niet af: Werk 1.000,00 (korting 10%), Plaat 500,00; printed 1.500,00 = the lines with the korting NOT taken
+# off: a question (vraag) with the korting amount 100,00. Offerte Kort goed: the same lines, printed 1.400,00 (korting taken off): nothing.
+$fk1 = 'c4d1' * 16; $fk2 = 'c4d2' * 16; $fk3 = 'c4d3' * 16; $code111 = 'TS111-PRO'
+[void](Invoke-Werkmap 'project' @('-Klant', $k, '-Naam', 'Korting en totaal', '-Code', $code111))
+$fk4 = 'c4d4' * 16; $fk5 = 'c4d5' * 16; $fk6 = 'c4d6' * 16; $fk7 = 'c4d7' * 16; $fk8 = 'c4d8' * 16
+foreach ($pair in @(@($fk1, 'offerte-kort-weg'), @($fk2, 'offerte-kort-niet-af'), @($fk3, 'offerte-kort-goed'), @($fk4, 'offerte-kort-twee-totalen'), @($fk5, 'offerte-kort-korting-totaal'), @($fk6, 'offerte-kort-dubbel'), @($fk7, 'offerte-kort-slecht'), @($fk8, 'offerte-kort-beide'))) {
+    [void](Invoke-Werkmap 'document' @('-Project', $code111, '-Vingerafdruk', $pair[0], '-Kopie', "Offertes\$($pair[1]).pdf", '-Datum', '2026-01-10'))
+}
+$s111a = Save-Lezing "{ `"vingerafdruk`": `"$fk1`", `"posten`": [ { `"pagina`": 1, `"nummer`": `"1`", `"tekst`": `"Werk`", `"prijs_cent`": 100000, `"korting_bp`": 1000, `"btw_bp`": 600 }, { `"pagina`": 1, `"nummer`": `"2`", `"tekst`": `"Plaat`", `"prijs_cent`": 50000, `"btw_bp`": 600 }, { `"pagina`": 1, `"nummer`": `"3`", `"tekst`": `"Kast`", `"prijs_cent`": 30000, `"btw_bp`": 600 } ], `"totalen`": [ { `"pagina`": 1, `"label`": `"Totaal excl. BTW`", `"gedrukt_cent`": 140000 } ] }" @('-TeltNietOp')
+$s111b = Save-Lezing "{ `"vingerafdruk`": `"$fk2`", `"posten`": [ { `"pagina`": 1, `"nummer`": `"1`", `"tekst`": `"Werk`", `"prijs_cent`": 100000, `"korting_bp`": 1000, `"btw_bp`": 600 }, { `"pagina`": 1, `"nummer`": `"2`", `"tekst`": `"Plaat`", `"prijs_cent`": 50000, `"btw_bp`": 600 } ], `"totalen`": [ { `"pagina`": 1, `"label`": `"Totaal excl. BTW`", `"gedrukt_cent`": 150000 } ] }" @('-TeltNietOp')
+$s111c = Save-Lezing "{ `"vingerafdruk`": `"$fk3`", `"posten`": [ { `"pagina`": 1, `"nummer`": `"1`", `"tekst`": `"Werk`", `"prijs_cent`": 100000, `"korting_bp`": 1000, `"btw_bp`": 600 }, { `"pagina`": 1, `"nummer`": `"2`", `"tekst`": `"Plaat`", `"prijs_cent`": 50000, `"btw_bp`": 600 } ], `"totalen`": [ { `"pagina`": 1, `"label`": `"Totaal excl. BTW`", `"gedrukt_cent`": 140000 } ] }" @('-TeltNietOp')
+function Save-Kort($fp, $posten, $totalen) { Save-Lezing "{ `"vingerafdruk`": `"$fp`", `"posten`": [ $posten ], `"totalen`": [ $totalen ] }" @('-TeltNietOp') }
+$kw = '{ "pagina": 1, "nummer": "1", "tekst": "Werk", "prijs_cent": 100000, "korting_bp": 1000, "btw_bp": 600 }'
+$kp = '{ "pagina": 1, "nummer": "2", "tekst": "Plaat", "prijs_cent": 50000, "btw_bp": 600 }'
+$kd = '{ "pagina": 1, "nummer": "3", "tekst": "Deur", "prijs_cent": 20000, "korting_bp": 500, "btw_bp": 600 }'
+# the total printed before and after the korting; a printed Korting total of the korting amount; the gross total printed twice with two korting Posten;
+# a korting of 100% (no reading); a left-out line that fits both readings (before and after the korting).
+$s111d = Save-Kort $fk4 "$kw, $kp" '{ "pagina": 1, "label": "Totaal excl. BTW", "gedrukt_cent": 150000 }, { "pagina": 1, "label": "Totaal excl. BTW na korting", "gedrukt_cent": 140000 }'
+$s111e = Save-Kort $fk5 "$kw, $kp" '{ "pagina": 1, "label": "Totaal excl. BTW", "gedrukt_cent": 150000 }, { "pagina": 1, "label": "Korting", "gedrukt_cent": -10000 }'
+$s111f = Save-Kort $fk6 "$kw, $kd, $kp" '{ "pagina": 1, "label": "Totaal excl. BTW", "gedrukt_cent": 170000 }, { "pagina": 2, "label": "Totaal excl. BTW", "gedrukt_cent": 170000 }'
+$s111g = Save-Kort $fk7 '{ "pagina": 1, "nummer": "1", "tekst": "Werk", "prijs_cent": 100000, "korting_bp": 10000, "btw_bp": 600 }, { "pagina": 1, "nummer": "2", "tekst": "Plaat", "prijs_cent": 50000, "btw_bp": 600 }' '{ "pagina": 1, "label": "Totaal excl. BTW", "gedrukt_cent": 150000 }'
+$s111h = Save-Kort $fk8 "$kw, $kp" '{ "pagina": 1, "label": "Totaal excl. BTW", "gedrukt_cent": 50000 }'
+$r111 = Invoke-Excel $code111
+$w111 = @(Get-Regel $code111 'Post zit niet in het gedrukte totaal'); $wj111 = $w111 | ConvertTo-Json -Compress
+$kq111 = @(Get-Regel $code111 'Korting niet van het totaal af'); $kqj111 = $kq111 | ConvertTo-Json -Compress
+Test-That 'setup TASK-111: eight Offertes with a korting are stored and the excel step runs' (($s111a.code + $s111b.code + $s111c.code + $s111d.code + $s111e.code + $s111f.code + $s111g.code + $s111h.code + $r111.code) -eq 0) "$(Show $r111)"
+$wa111 = @($w111 | Where-Object { $_.wat_er_staat -match 'Kast' })
+Test-That 'TASK-111 AC1 a korting Document with a Post outside the printed total (Kast 300,00) gives a Vermoeden of 300,00 with the question, never a skip' (
+    $wa111.Count -eq 1 -and $wa111[0].zekerheid -eq 'vermoeden' -and $wa111[0].bedrag_cent -eq 30000 -and $wa111[0].vraag -match '1400,00' -and $wa111[0].vraag -match 'optie') $wj111
+$wb111 = @($kq111 | Where-Object { $_.kopie -match 'kort-niet-af' })
+Test-That 'TASK-111 AC1 a printed total that equals the lines with the korting NOT taken off is a question (vraag) with its own label and the korting amount 100,00, never accepted silently' (
+    $wb111.Count -eq 1 -and $wb111[0].zekerheid -eq 'vraag' -and $wb111[0].bedrag_cent -eq 10000 -and $wb111[0].vraag -match 'Moest de korting van 100,00 van dit totaal af\?' -and $wb111[0].vraag -match 'Werk') $kqj111
+Test-That 'TASK-111 AC1 a korting Document whose printed total has the korting taken off raises nothing' (@(($w111 + $kq111) | Where-Object { $_.kopie -match 'kort-goed' }).Count -eq 0) "$wj111 $kqj111"
+Test-That 'TASK-111 fix 1 a Document that prints the total before AND after the korting, or prints the korting itself, is correct: no question' (
+    @($kq111 | Where-Object { $_.kopie -match 'twee-totalen|korting-totaal' }).Count -eq 0 -and @($w111 | Where-Object { $_.kopie -match 'twee-totalen|korting-totaal' }).Count -eq 0) "$wj111 $kqj111"
+$wf111 = @($kq111 | Where-Object { $_.kopie -match 'kort-dubbel' })
+Test-That 'TASK-111 fix 1+4 the gross total printed twice gives ONE question per Document; with two korting Posten (Werk 10%, Deur 5%) it names both and asks the sum 110,00' (
+    $wf111.Count -eq 1 -and $wf111[0].bedrag_cent -eq 11000 -and $wf111[0].vraag -match 'Werk' -and $wf111[0].vraag -match 'Deur') $kqj111
+Test-That 'TASK-111 fix 2 a korting of 100% is no reading: no korting question (and the total that is the plain sum raises nothing)' (
+    @(($w111 + $kq111) | Where-Object { $_.kopie -match 'kort-slecht' }).Count -eq 0) "$wj111 $kqj111"
+$wh111 = @($w111 | Where-Object { $_.kopie -match 'kort-beide' })
+Test-That 'TASK-111 fix 3 a left-out line that fits before and after the korting is one Vermoeden with the amount after the korting (900,00), the amount the Document bills' (
+    $wh111.Count -eq 1 -and $wh111[0].zekerheid -eq 'vermoeden' -and $wh111[0].bedrag_cent -eq 90000 -and $wh111[0].wat_er_staat -match 'Werk') $wj111
+$rb111 = Invoke-Werkmap 'beantwoord' @('-Fout', [string]$wb111[0].id, '-Antwoord', 'ja')
+$wb111b = @(Get-Fouten $code111 | Where-Object { $_.id -eq $wb111[0].id })[0]
+Test-That 'TASK-111 fix 6 a ja through beantwoord on the korting question is a Zeker Fout of the korting amount 100,00' (
+    $rb111.code -eq 0 -and $wb111b.zekerheid -eq 'zeker' -and $wb111b.bedrag_cent -eq 10000) "$(Show $rb111) $($wb111b | ConvertTo-Json -Compress)"
+# ---- TASK-112 (EXP-05, EXP-18): the 25700088 shape left UNLINKED. A counted Factuur line with no Post is never skipped silently:
+# the gate "regels zonder post" (also for Vordering lines) names it, so the Factuur cannot be closed with nagekeken and the sheet Niet nagekeken lists it.
+$f112o = 'a1b2' * 16; $f112f = 'a1b3' * 16; $code112 = 'TS112-PRO'
+[void](Invoke-Werkmap 'project' @('-Klant', $k, '-Naam', 'Factuur zonder post', '-Code', $code112))
+[void](Invoke-Werkmap 'document' @('-Project', $code112, '-Vingerafdruk', $f112o, '-Kopie', 'Offertes\offerte-werf.pdf', '-Datum', '2026-01-10'))
+[void](Invoke-Werkmap 'document' @('-Project', $code112, '-Vingerafdruk', $f112f, '-Kopie', 'Facturen\2026-03-05 - Factuur 25700088 - Vordering 1.pdf', '-Datum', '2026-03-05'))
+[void](Save-Lezing "{ `"vingerafdruk`": `"$f112o`", `"posten`": [ { `"pagina`": 1, `"nummer`": `"1`", `"tekst`": `"Werfgebonden kosten`", `"prijs_cent`": 100000, `"btw_bp`": 600 }, { `"pagina`": 1, `"nummer`": `"2`", `"tekst`": `"Ruwbouw`", `"prijs_cent`": 500000, `"btw_bp`": 600 } ] }" @('-TeltNietOp'))
+[void](Save-Lezing "{ `"vingerafdruk`": `"$f112f`", `"posten`": [ { `"pagina`": 2, `"tekst`": `"Werfgebonden kosten`", `"prijs_cent`": 100000, `"btw_bp`": 2100 }, { `"pagina`": 2, `"tekst`": `"Ruwbouw`", `"prijs_cent`": 500000, `"btw_bp`": 600 }, { `"pagina`": 2, `"tekst`": `"Onverwacht werk`", `"prijs_cent`": 20000, `"btw_bp`": 600 } ] }" @('-TeltNietOp'))
+$w112 = Get-Waarden $code112
+$posts112 = @{}
+foreach ($p in @($w112.documenten | Where-Object { $_.vingerafdruk -eq $f112o } | ForEach-Object { @($_.posten) })) { $posts112[[string]$p.tekst] = $p.id }
+$fl112 = @($w112.documenten | Where-Object { $_.vingerafdruk -eq $f112f } | ForEach-Object { @($_.posten) })
+$n112 = Invoke-Werkmap 'nagekeken' @('-Vingerafdruk', $f112f)
+Test-That 'TASK-112 AC1+AC2 a Factuur with three unlinked counted lines (the 25700088 shape, plus one with no look-alike): nagekeken refuses and names all three and that they have no Post' (
+    $fl112.Count -eq 3 -and $n112.code -ne 0 -and $n112.out -match 'niet af te sluiten' -and $n112.out -match 'regel\(s\) niet aan een Post gekoppeld' -and $n112.out -match '3 regel\(s\) niet aan een Post gekoppeld' -and $n112.out -match 'pagina 2, Werfgebonden kosten' -and $n112.out -match 'pagina 2, Ruwbouw' -and $n112.out -match 'pagina 2, Onverwacht werk') (Show $n112)
+$rk112 = (Invoke-Werkmap 'koppel' @('-Tabel', 'posten', '-Rij', [string]$fl112[0].id, '-Post', [string]$posts112[[string]$fl112[0].tekst], '-Door', 'Claude')).code
+$n112b = Invoke-Werkmap 'nagekeken' @('-Vingerafdruk', $f112f)
+Test-That 'TASK-112 AC1 linking a line takes it off the list: 2 left, the linked one not named by the gate' (
+    $rk112 -eq 0 -and $n112b.code -ne 0 -and $n112b.out -match '2 regel\(s\) niet aan een Post gekoppeld' -and $n112b.out -notmatch 'pagina 2, Werfgebonden kosten' -and $n112b.out -match 'pagina 2, Ruwbouw' -and $n112b.out -match 'pagina 2, Onverwacht werk') (Show $n112b)
+$rk112b = (Invoke-Werkmap 'koppel' @('-Tabel', 'posten', '-Rij', [string]$fl112[1].id, '-Post', [string]$posts112[[string]$fl112[1].tekst], '-Door', 'Claude')).code
+$n112c = Invoke-Werkmap 'nagekeken' @('-Vingerafdruk', $f112f)
+Test-That 'TASK-112 AC1 with the two look-alike lines linked only the unmatched line is named' ($rk112b -eq 0 -and $n112c.out -match '1 regel\(s\) niet aan een Post gekoppeld' -and $n112c.out -match 'Onverwacht werk') (Show $n112c)
+# TASK-112 fix round 1: the gate asks only for links that can be made.
+# (a) a Factuur Post that a Vordering line counts as (TASK-95 path: koppel refuses to link it) is not asked about;
+# (b) a Project with no counted Offerte Post to link to (only Facturen) has no gate; (c) an open question and a tied Fout cover a Factuur line.
+$f112a = 'a2b2' * 16; $f112b = 'a2b3' * 16; $f112v = 'a2b4' * 16; $code112b = 'TS112B-PRO'
+[void](Invoke-Werkmap 'project' @('-Klant', $k, '-Naam', 'Factuur gedekt', '-Code', $code112b))
+[void](Invoke-Werkmap 'document' @('-Project', $code112b, '-Vingerafdruk', $f112a, '-Kopie', 'Offertes\offerte-b.pdf', '-Datum', '2026-01-10'))
+[void](Invoke-Werkmap 'document' @('-Project', $code112b, '-Vingerafdruk', $f112b, '-Kopie', 'Facturen\2026-03-05 - Factuur 25700099 - Vordering 1.pdf', '-Datum', '2026-03-05'))
+[void](Invoke-Werkmap 'document' @('-Project', $code112b, '-Vingerafdruk', $f112v, '-Kopie', 'Vorderingen\vordering-1.pdf', '-Datum', '2026-03-01'))
+[void](Save-Lezing "{ `"vingerafdruk`": `"$f112a`", `"posten`": [ { `"pagina`": 1, `"nummer`": `"1`", `"tekst`": `"Dakwerk`", `"prijs_cent`": 300000, `"btw_bp`": 600 } ] }" @('-TeltNietOp'))
+[void](Save-Lezing "{ `"vingerafdruk`": `"$f112b`", `"posten`": [ { `"pagina`": 1, `"tekst`": `"Gedekte regel`", `"prijs_cent`": 111100, `"btw_bp`": 600 }, { `"pagina`": 1, `"tekst`": `"Gevraagde regel`", `"prijs_cent`": 222200, `"btw_bp`": 600 }, { `"pagina`": 1, `"tekst`": `"Fout regel`", `"prijs_cent`": 333300, `"btw_bp`": 600 }, { `"pagina`": 1, `"tekst`": `"Open regel`", `"prijs_cent`": 444400, `"btw_bp`": 600 } ] }" @('-TeltNietOp'))
+[void](Save-Lezing "{ `"vingerafdruk`": `"$f112v`", `"vordering`": { `"project`": `"$code112b`", `"nummer`": 1, `"datum`": `"2026-03-01`", `"regels`": [ { `"pagina`": 1, `"nummer`": `"1`", `"tekst`": `"Gedekte vorderregel`", `"aandeel_bp`": 10000, `"bedrag_cent`": 111100, `"btw_bp`": 600 } ] } }" @('-TeltNietOp'))
+$wb112 = Get-Waarden $code112b
+$fb112 = @($wb112.documenten | Where-Object { $_.vingerafdruk -eq $f112b } | ForEach-Object { @($_.posten) })
+$id112 = @{}; foreach ($p in $fb112) { $id112[[string]$p.tekst] = [string]$p.id }
+$vr112 = [string](@($wb112.documenten | Where-Object { $_.vingerafdruk -eq $f112v } | ForEach-Object { @($_.vordering.regels) })[0].id)
+$nb0 = Invoke-Werkmap 'nagekeken' @('-Vingerafdruk', $f112b)
+Test-That 'TASK-112 fix 1 setup: before anything covers them all four Factuur lines are named by the gate' ($nb0.code -ne 0 -and $nb0.out -match '4 regel\(s\) niet aan een Post gekoppeld') (Show $nb0)
+# (a) the Vordering line counts as the Factuur Post: koppel on that Factuur Post is refused, so the gate does not name it
+$rkv = Invoke-Werkmap 'koppel' @('-Tabel', 'vorderingsregels', '-Rij', $vr112, '-Post', $id112['Gedekte regel'], '-Door', 'Claude')
+$rkf = Invoke-Werkmap 'koppel' @('-Tabel', 'posten', '-Rij', $id112['Gedekte regel'], '-Post', [string](@(@($wb112.documenten | Where-Object { $_.vingerafdruk -eq $f112a })[0].posten)[0].id), '-Door', 'Claude')
+$nb1 = Invoke-Werkmap 'nagekeken' @('-Vingerafdruk', $f112b)
+Test-That 'TASK-112 fix 1 a Factuur Post that a Vordering line counts as cannot be linked (koppel refuses) and is not named by the gate' (
+    $rkv.code -eq 0 -and $rkf.code -ne 0 -and $rkf.out -match 'andere regels tellen al' -and $nb1.out -match '3 regel\(s\) niet aan een Post gekoppeld' -and $nb1.out -notmatch 'pagina 1, Gedekte regel') "$(Show $rkv) $(Show $rkf) $(Show $nb1)"
+# (c) an open question on a Factuur line covers it
+$qf = Invoke-Werkmap 'vraag' @('-Vingerafdruk', $f112b, '-Tekst', 'Bij welke post hoort Gevraagde regel: Dakwerk (3.000,00), een nieuwe post, of weet je het niet?', '-Tabel', 'posten', '-Rij', $id112['Gevraagde regel'])
+# (c) a Fout of the same Document, page and amount covers a Factuur line
+$ff = Invoke-Werkmap 'fout' @('-Vingerafdruk', $f112b, '-Pagina', '1', '-WatErStaat', 'Fout regel is niet besteld', '-Bedrag', '333300', '-Waarom', 'x', '-Zekerheid', 'vermoeden', '-Tekst', 'Is dit besteld?')
+$nb2 = Invoke-Werkmap 'nagekeken' @('-Vingerafdruk', $f112b)
+Test-That 'TASK-112 fix 4 an open question on a Factuur line and a Fout tied to it (same Document, page, amount) take those lines off the gate: only Open regel is named' (
+    $qf.code -eq 0 -and $ff.code -eq 0 -and $nb2.out -match '1 regel\(s\) niet aan een Post gekoppeld' -and $nb2.out -match 'pagina 1, Open regel' -and $nb2.out -notmatch 'pagina 1, (Gevraagde|Fout) regel') "$(Show $qf) $(Show $ff) $(Show $nb2)"
+# (b) a Project with only a Factuur (a voorschot, or an invoice of a third party): no Offerte Post to link to, so no gate
+$f112c = 'a2b5' * 16; $code112c = 'TS112C-PRO'
+[void](Invoke-Werkmap 'project' @('-Klant', $k, '-Naam', 'Alleen factuur', '-Code', $code112c))
+[void](Invoke-Werkmap 'document' @('-Project', $code112c, '-Vingerafdruk', $f112c, '-Kopie', 'Facturen\2026-03-05 - Factuur 25700100 - Voorschot.pdf', '-Datum', '2026-03-05'))
+[void](Save-Lezing "{ `"vingerafdruk`": `"$f112c`", `"posten`": [ { `"pagina`": 1, `"tekst`": `"Voorschot`", `"prijs_cent`": 100000, `"btw_bp`": 600 } ] }" @('-TeltNietOp'))
+$nc = Invoke-Werkmap 'nagekeken' @('-Vingerafdruk', $f112c)
+Test-That 'TASK-112 fix 2 a Project with only a Factuur (nothing to link to) has no "niet aan een Post gekoppeld" gate' ($nc.out -notmatch 'niet aan een Post gekoppeld') (Show $nc)
 # ---- AC4: what only the model can see is in the Expert text, and the Expert text says what the script stores by itself
 $skill = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\plugins\assistent-expertise\skills\expert\SKILL.md'), [Text.Encoding]::UTF8)
 Test-That 'TASK-47 AC4 the Expert text says the excel step stores the line checks itself as Vermoeden (amount against its Post, meerwerk without a Post, a Post left out of a printed total) and the Expert stores none of them again' (

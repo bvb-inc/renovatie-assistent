@@ -94,6 +94,24 @@ try {
     $s = [IO.File]::ReadAllText((Join-Path $w '.claude\settings.json')) | ConvertFrom-Json
     Test-That 'INS-02: both modules on for the work folder' ($s.enabledPlugins.'assistent-basis@renovatie-assistent' -eq $true -and
         $s.enabledPlugins.'assistent-expertise@renovatie-assistent' -eq $true)
+    # INS-10 (TASK-64 c): a work folder given with a closing backslash must not break the self-test (the backslash
+    # would escape the closing quote of the argument), so a correct install still ends with Klaar.
+    $wb = (Join-Path $root 'home\Slash') + '\'
+    $r = Invoke-Script $install (Get-InstallArgs $wb 'utilities+expertise')
+    Test-That 'INS-10: -Werkmap ending in a backslash passes the self-test and ends with Klaar' ($r.code -eq 0 -and
+        $r.out -match 'Klaar' -and -not ($r.out -match 'Controle|mislukt')) $r.out
+    $wbTrim = $wb.TrimEnd('\')
+    $iconSlash = [IO.File]::ReadAllText((Join-Path $desk 'Proef.url'))
+    Test-That 'INS-10: with a closing backslash the settings and the icon use the trimmed folder' ((Test-Path -LiteralPath (Join-Path $wbTrim '.claude\settings.json')) -and
+        (Test-Path -LiteralPath (Join-Path $wbTrim '.claude\settings.local.json')) -and
+        $iconSlash -ceq ("[InternetShortcut]`r`nURL=claude://code/new?folder=" + [Uri]::EscapeDataString($wbTrim) + "`r`n")) $iconSlash
+    # The trim never goes below the root: C:\\ and C:\/ stay C:\ (a bare C: would mean the current folder of the drive).
+    $ast = [Management.Automation.Language.Parser]::ParseFile($install, [ref]$null, [ref]$null)
+    $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-TrimmedWerkmap' }, $true)
+    . ([scriptblock]::Create($fn.Extent.Text))
+    Test-That 'INS-10: a drive root with extra separators stays the root, a folder loses its closing separators' (
+        (Get-TrimmedWerkmap 'C:\\') -ceq 'C:\' -and (Get-TrimmedWerkmap 'C:\/') -ceq 'C:\' -and (Get-TrimmedWerkmap 'C:\') -ceq 'C:\' -and
+        (Get-TrimmedWerkmap 'C:\a\b\\') -ceq 'C:\a\b' -and (Get-TrimmedWerkmap 'C:\a\b') -ceq 'C:\a\b')
     $exe = Join-Path $w '.claude\sqlite3.exe'
     Test-That 'INS-06: sqlite3.exe in the work folder, with the pinned fingerprint' ((Test-Path -LiteralPath $exe) -and
         (Get-FileHash -LiteralPath $exe).Hash -eq $pin.exe_sha256)

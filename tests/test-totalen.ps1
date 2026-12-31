@@ -375,7 +375,7 @@ Test-That 'TASK-44 fix 1 the same gap back after a re-read reopens: no script Af
 Test-That 'TASK-44 fix 1 an Afhandeling of the user is never touched by a returning gap' (@(Get-End6)[0].afhandeling -eq 'Antwoord van de gebruiker: De klant rekent het na') ''
 
 # 2. An overall total, a carry-over or a VAT label is never a group: a total that does not add up stays a gap.
-$labels = @('Totaal offerte', 'Totaal werken', 'Totaalprijs', 'Totaal vordering', 'Algemeen totaal', 'Total HTVA', 'Totaal na korting', 'Transport', 'Totaal excl. btw', 'Overdracht')
+$labels = @('Totaal offerte', 'Totaal werken', 'Totaalprijs', 'Totaal vordering', 'Algemeen totaal', 'Total HTVA', 'Totaal na korting', 'Transport', 'Totaal excl. btw', 'Overdracht', 'Totaal te factureren', 'Totaal nu te factureren')
 $i = 0
 foreach ($lab in $labels) {
     $i++
@@ -523,6 +523,14 @@ Test-That 'EXP-16 EXP-18 TASK-48 AC3 the script row for the same finding is clos
 [void](Invoke-Werkmap 'afhandeling' @('-Fout', [string]$yx[0].id, '-Afhandeling', 'De klant rekent het na', '-Door', 'gebruiker'))
 [void](Invoke-Werkmap 'excel' @('-Project', $p48, '-Bestand', $xl48))
 Test-That 'EXP-18 TASK-48 AC3 when the Expert Fout is closed the script row opens again (a gap is never left hidden behind a closed Fout)' (@(Get-ScriptRow $fpY)[0].afhandeling -eq $null) ((Get-ScriptRow $fpY) | ConvertTo-Json -Compress)
+# TASK-66 (TASK-49 note): only an open Fout of the Expert covers a total gap. An open row of another check of the script (here a line
+# check row that names the same total, on the same page, with the same amount) is not the Expert: the gap stays open.
+$fpZ = 'ea' * 32; New-Doc $fpZ $p48
+[void](Save-Lezing (New-Gap48 $fpZ 20000) @('-TeltNietOp'))
+[void](Invoke-Bulk "INSERT INTO fouten (document_id, pagina, wat_er_staat, bedrag_cent, waarom, zekerheid, vraag) SELECT id, 1, 'Post zit niet in het gedrukte totaal: TOTAAL VLOEREN', 5000, 'x', 'vermoeden', 'Vraag?' FROM documenten WHERE vingerafdruk = '$fpZ';")
+[void](Invoke-Werkmap 'excel' @('-Project', $p48, '-Bestand', $xl48))
+$zRows = @(Get-ScriptRow $fpZ)
+Test-That 'EXP-18 TASK-66 a row of the line check is no Expert Fout: the total gap on the same page and amount stays open, not closed as the same finding' ($zRows.Count -eq 1 -and -not $zRows[0].afhandeling) ($zRows | ConvertTo-Json -Compress)
 # Not about a total: "prijs te hoog" of 50,00 on the same page and amount is another finding: both stay open.
 $fpY2 = 'e6' * 32; New-Doc $fpY2 $p48
 [void](Save-Lezing (New-Gap48 $fpY2 20000) @('-TeltNietOp'))

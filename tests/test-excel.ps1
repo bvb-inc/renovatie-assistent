@@ -318,6 +318,7 @@ $first = [IO.File]::ReadAllBytes($xlsx)
 [void](Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx))
 $second = [IO.File]::ReadAllBytes($xlsx)
 Test-That 'XLS-01 a rebuild gives the same file, byte for byte' ([Convert]::ToBase64String($first) -eq [Convert]::ToBase64String($second)) "$($first.Length) vs $($second.Length) bytes"
+[void](Invoke-Db "UPDATE fouten SET afhandeling = NULL WHERE id = $foutId;")  # TASK-89: a close never overwrites one, so the test reopens the row first
 [void](Invoke-Werkmap 'afhandeling' @('-Fout', $foutId, '-Afhandeling', 'terugbetaald', '-Door', 'gebruiker'))
 [void](Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx))
 $fRows = Get-Rows (Read-Cells $xlsx) 'Fouten' 'Nr'
@@ -418,6 +419,7 @@ Test-That 'XLS-05 a failed check shows at the top of Overzicht, with the same li
 Test-That 'XLS-05 the failure lines are red' ((Get-FontColor $xlsx 1 'A3') -eq 'FFC00000' -and (Get-FontColor $xlsx 1 'A4') -eq 'FFC00000')
 
 # ---- XLS-03: with the file open, excel returns bezet and writes nothing
+[void](Invoke-Db "UPDATE fouten SET afhandeling = NULL WHERE id = $foutId;")  # TASK-89: a close never overwrites one, so the test reopens the row first
 [void](Invoke-Werkmap 'afhandeling' @('-Fout', $foutId, '-Afhandeling', 'nog te bespreken', '-Door', 'gebruiker'))
 $before = [IO.File]::ReadAllBytes($xlsx)
 $open = [IO.File]::Open($xlsx, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
@@ -430,6 +432,7 @@ $r = Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx)
 Test-That 'XLS-03 after the file is closed, excel writes it with the change' ($r.code -eq 0 -and (Get-Rows (Read-Cells $xlsx) 'Fouten' 'Nr')[0]['Afhandeling'] -eq 'Antwoord van de gebruiker: nog te bespreken') (Show $r)
 Test-That 'XLS-03 a written file leaves no temp file' (@([IO.Directory]::GetFiles($w) | Where-Object { $_ -match '\.tmp$' }).Count -eq 0) (([IO.Directory]::GetFiles($w)) -join ', ')
 # A read-only file is not open: it is no "bezet", but a refusal that names the reason; it stays as it was.
+[void](Invoke-Db "UPDATE fouten SET afhandeling = NULL WHERE id = $foutId;")  # TASK-89: a close never overwrites one, so the test reopens the row first
 [void](Invoke-Werkmap 'afhandeling' @('-Fout', $foutId, '-Afhandeling', 'na de werf', '-Door', 'gebruiker'))
 [IO.File]::SetAttributes($xlsx, [IO.FileAttributes]::ReadOnly)
 $before = [IO.File]::ReadAllBytes($xlsx)
@@ -472,6 +475,27 @@ $zip.Dispose()
 $otherBytes = [IO.File]::ReadAllBytes($other)
 $r = Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $other)
 Test-That 'excel does not overwrite a workbook made by someone else' ($r.code -eq 1 -and $r.out -match 'geen rapport' -and [Convert]::ToBase64String($otherBytes) -eq [Convert]::ToBase64String([IO.File]::ReadAllBytes($other))) (Show $r)
+# TASK-66: the size of core.xml is what the zip really holds, not what its header says. Here the creator is ours, but the part
+# is 2 MB and the header of the zip says 500 bytes: it is no report of ours, and the file stays as it was.
+$big = Join-Path $w 'groot.xlsx'
+[IO.File]::Copy($xlsx, $big)
+$zip = [IO.Compression.ZipFile]::Open($big, [IO.Compression.ZipArchiveMode]::Update)
+$zip.GetEntry('docProps/core.xml').Delete()
+$sw = New-Object IO.StreamWriter ($zip.CreateEntry('docProps/core.xml').Open())
+$sw.Write('<?xml version="1.0"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>Renovatie-assistent</dc:creator><!--' + ('x' * 2097152) + '--></cp:coreProperties>')
+$sw.Dispose(); $zip.Dispose()
+$bigBytes = [IO.File]::ReadAllBytes($big)
+$patched = 0
+for ($i = 0; $i -lt $bigBytes.Length - 63; $i++) {
+    if ($bigBytes[$i] -eq 0x50 -and $bigBytes[$i + 1] -eq 0x4b -and $bigBytes[$i + 2] -eq 1 -and $bigBytes[$i + 3] -eq 2 -and [Text.Encoding]::ASCII.GetString($bigBytes, $i + 46, 17) -ceq 'docProps/core.xml') {
+        $bigBytes[$i + 24] = 0xF4; $bigBytes[$i + 25] = 0x01; $bigBytes[$i + 26] = 0; $bigBytes[$i + 27] = 0; $patched++
+    }
+}
+[IO.File]::WriteAllBytes($big, $bigBytes)
+$zip = [IO.Compression.ZipFile]::OpenRead($big); $headerSize = $zip.GetEntry('docProps/core.xml').Length; $zip.Dispose()
+Test-That 'TASK-66 setup: core.xml of ours, 2 MB, with a header that says 500 bytes' ($patched -eq 1 -and $headerSize -eq 500) "patched=$patched header=$headerSize"
+$r = Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $big)
+Test-That 'TASK-66 XLS-01 a part of 2 MB behind a header that says 500 bytes is no report of ours: not overwritten' ($r.code -eq 1 -and $r.out -match 'geen rapport' -and [Convert]::ToBase64String($bigBytes) -eq [Convert]::ToBase64String([IO.File]::ReadAllBytes($big))) (Show $r)
 $r = Invoke-Werkmap 'excel' @('-Project', 'TS17-PRO', '-Bestand', $xlsx)
 Test-That 'excel rebuilds a report of its own' ($r.code -eq 0) (Show $r)
 

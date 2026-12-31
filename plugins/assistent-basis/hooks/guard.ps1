@@ -33,7 +33,9 @@ $askMail = 'Bewaking: Claude wil je mail lezen of doorzoeken. Mag dat?'
 $denySendMessage = 'Bewaking: een helper verder laten werken met SendMessage loopt op de achtergrond, en dan stopt je beurt midden in het werk. Start de helper opnieuw, niet op de achtergrond, met de hele opdracht, en wacht op zijn antwoord.'
 $packageRoot = Split-Path -Parent $PSScriptRoot
 # Names of files and folders that steer Claude: settings, tools, instructions (GRD-04).
-$steering = @('.claude', '.git', '.mcp.json', 'claude.md', 'claude.local.md', 'agents.md', 'assistent.db')
+$steering = @('.claude', '.git', '.mcp.json', 'claude.md', 'claude.local.md', 'agents.md', 'assistent.db',
+    # TASK-63: the side files SQLite keeps next to the database; Claude must not plant or change them either.
+    'assistent.db-journal', 'assistent.db-wal', 'assistent.db-shm')
 
 # Drives that hold commands, variables or settings instead of files.
 $otherDrives = '(?i)^\s*(alias|function|variable|env|hk\w*|cert|wsman)\s*:|(alias|function|variable|environment|registry|certificate|wsman)::'
@@ -168,6 +170,12 @@ function Test-WriteArguments($list) {
 # besides -Werkmap, go on without a question; they only read the database (the first call may upgrade its layout
 # without data loss, DB-11). Every other verb asks: they store, change or delete. start asks too: it makes the folder
 # _te_verwijderen, writes a list file in .claude\onderhoud and deletes older list files.
+# TASK-63 (c): "only read the database" does not mean "writes no file". A reading verb whose result is too long for the
+# screen (Claude Code cuts it, TASK-45/46) saves it in full as 'Uitvoer <verb> <time>-<process>.txt|.json' in the work
+# folder (Save-Uitvoer in assistent.ps1), and prints that path, so the result is read in pieces. That is kept on
+# purpose, with no question: without it a long controle or waarden is cut off and the user gets a wrong answer. The write is
+# safe because the file name is new every run (never overwrites), it holds only the verb's own output, Get-WorkProblem
+# lets it land only in the work folder (no link on the way, no steering name), and the guard does not read it as code.
 $storeReads = @{
     'zoek' = @('soort', 'naam'); 'zoeklijst' = @('soort', 'bestand', 'lijst'); 'waarden' = @('project'); 'totalen' = @('project')
     'controle' = @('project'); 'fouten' = @('project'); 'vragen' = @('project')
@@ -267,7 +275,7 @@ function Test-LinkOnPath([string]$path) {
 }
 
 # What Windows itself says about a file or folder, without opening its content: the final path (after junctions,
-# links and subst drives) and the number of names (hard links) of a file. Loaded only for a call of the store script.
+# links and subst drives) and the number of names (hard links) of a file. Loaded for a call of the store script and for an existing file named in the work folder (Test-HardLink).
 $fileFacts = @'
 using System;
 using System.ComponentModel;
@@ -340,7 +348,7 @@ function Find-StoreScript {
         $script = $p.installPath + '\scripts\assistent.ps1'
         if (-not (Test-FullPath $script) -or (Test-LinkOnPath $script)) { continue }
         if ([GuardFileFacts]::FinalPath($script).StartsWith($work + '\', [StringComparison]::OrdinalIgnoreCase)) { continue }
-        if ([GuardFileFacts]::Links($script) -ne 1) { continue }
+        if (Test-HardLink $script) { continue }
         return $script
     }
     return $null
@@ -448,6 +456,14 @@ function Test-FullPath([string]$path) {
     return $true
 }
 
+# True when the file has more than one name (a hard link), or when Windows cannot say (then it counts as one).
+function Test-HardLink([string]$path) {
+    try {
+        if (-not ('GuardFileFacts' -as [type])) { Add-Type -TypeDefinition $fileFacts }
+        return [GuardFileFacts]::Links($path) -ne 1
+    } catch { return $true }
+}
+
 function Test-Link([string]$path) {
     try { return [bool]((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) } catch { return $true }
 }
@@ -465,6 +481,8 @@ function Test-WorkPath([string]$path) {
         if (-not (Test-Path -LiteralPath $walk)) { break }
         if (Test-Link $walk) { return $false }
     }
+    # TASK-63: an existing file with a second name (a hard link) is no file of this folder: the same check as for the store script.
+    if (Test-Path -LiteralPath $walk -PathType Leaf) { if (Test-HardLink $walk) { return $false } }
     return $true
 }
 

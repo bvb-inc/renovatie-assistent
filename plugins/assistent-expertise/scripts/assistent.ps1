@@ -105,7 +105,7 @@ $usage = "Gebruik: assistent.ps1 <opdracht> -Werkmap '<werkmap>' ...; opdrachten
     "projectgegevens -Code; documenten -Project <code>; coordinatiefee -Code -Aandeel <honderdsten %> -Telt <wat telt mee>; " +
     "document -Project <code> -Vingerafdruk [-Origineel] [-Kopie] [-Datum jjjj-mm-dd]; " +
     "rol -Project <code> -Firma <nummer> -Rol 'eigen bedrijf'|onderaannemer|derde; documentfirma -Vingerafdruk -Firma <nummer>; " +
-    "factuur -Vingerafdruk <factuurdocument> -Nummer <factuurnummer> [-NieuwNummer <juist nummer>] [-Vordering <7 of 7.1>] [-Bedrag <excl. btw, cent>] [-Btw <cent>] [-TeltMee ja|nee]; " +
+    "factuur -Vingerafdruk <factuurdocument> -Nummer <factuurnummer> [-NieuwNummer <juist nummer>] [-Vordering <7 of 7.1> | -Geen] [-Bedrag <excl. btw, cent>] [-Btw <cent>] [-TeltMee ja|nee]; " +
     "akkoord -Rij <meerwerk- of minwerkpost> -Vingerafdruk <Akkoord-document> | -Geen; " +
     "opslaan -Bestand <lezing.json> [-TeltNietOp] [-GeenBedragen -Reden <wat het is>] (een lege lezing alleen voor een Document zonder enig bedrag, nooit over bestaande regels); lezing -Vingerafdruk; waarden -Project; " +
     "fase -Project <code> -Nummer <vordering: 7 of 7.1> -Fase verstuurd|goedgekeurd|gefactureerd; " +
@@ -175,11 +175,20 @@ function Test-Link([string]$path) {
     } catch { return $true }
 }
 
+# TASK-66: a link in any part of a full path, also higher up (Test-Link looks at the last part only). The path is a full path (Test-FullPath).
+function Test-LinkOnWay([string]$path) {
+    $walk = $path.Substring(0, 2)
+    foreach ($part in $path.Substring(3).Split('\')) { $walk += '\' + $part; if (Test-Link $walk) { return $true } }
+    return $false
+}
+
 # The rule of Get-WorkProblem in schrijf.ps1 (GRD-04, GRD-08, GRD-11), kept here as well: that script sits in the
 # basis plugin, and each plugin is installed in a folder of its own, so this script cannot load it (the same holds for
 # Test-FullPath and Test-Link above). $null when $path lies inside the work folder, names no file or folder that
 # steers Claude or makes Windows contact a server, and has no link on the way; else the Dutch reason.
-$steering = @('.claude', '.git', '.mcp.json', 'claude.md', 'claude.local.md', 'agents.md', 'assistent.db')
+$steering = @('.claude', '.git', '.mcp.json', 'claude.md', 'claude.local.md', 'agents.md', 'assistent.db',
+    # TASK-63: the side files SQLite keeps next to the database
+    'assistent.db-journal', 'assistent.db-wal', 'assistent.db-shm')
 $contactFiles = '(?i)\.(url|lnk|scf|library-ms|searchconnector-ms|website)$|^desktop\.ini$'
 function Get-WorkProblem([string]$path) {
     if (-not (Test-FullPath $path)) { return 'dit is geen volledig pad zonder vreemde tekens' }
@@ -1132,7 +1141,9 @@ function Get-OverslagDelen {
 # EXP-19: what has not been checked in a Project, as a list of parts: doc (id), fp, naam, soort, tekst (the reason), items (one
 # line each: page and text). Each Document that is not read; a reading that does not add up; a total gap that no Fout or Vermoeden
 # covers; a Document with amounts (a line, a printed total, a Vordering or a Factuur) that nobody closed with nagekeken; a counted
-# Vordering line with no Post, no Fout and no question; a look-alike pair nobody decided (listed at both Documents).
+# Vordering line with no Post, no Fout and no question; a counted Factuur line with no Post, no Fout and no question, only when the line can be
+# linked (TASK-112: the Project has a counted Post of an Offerte or meetstaat, and no other line counts as this Factuur line); a look-alike
+# pair nobody decided (listed at both Documents).
 function Get-OpenDelen([long]$projectId) {
     $w = Get-WaardenJson $projectId | ConvertFrom-Json
     $checks = @{}; foreach ($c in (Get-DocChecks $projectId)) { $checks[[long]$c.id] = $c }
@@ -1145,6 +1156,15 @@ function Get-OpenDelen([long]$projectId) {
 SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('tabel', q.gegevens ->> '$.tabel', 'rij', q.gegevens ->> '$.rij') AS x
   FROM vragen q JOIN documenten d ON d.id = q.document_id WHERE q.soort = 'expert' AND d.project_id = $projectId);
 "@).Trim() | ConvertFrom-Json | ForEach-Object { $_ })) { if ($null -ne $q.rij) { $asked["$($q.tabel)|$($q.rij)"] = $true } }
+    # TASK-112: a Factuur line is asked about only when a link can be made: a counted Post of an Offerte or meetstaat in this Project to link to,
+    # and no other line that counts as this line (koppel refuses a Post that other lines count as).
+    $canLink = @($w.documenten | Where-Object { $_ -and $_.staat -ne 'vervangen' -and -not $_.vordering -and -not (Test-FactuurNaam $_) } |
+        ForEach-Object { @($_.posten) } | Where-Object { $_ -and $_.meegeteld -and $null -eq $_.post_id }).Count -gt 0
+    $countedAs = @{}
+    foreach ($cd in @($w.documenten | Where-Object { $_ })) {
+        foreach ($cp in @($cd.posten | Where-Object { $_ -and $null -ne $_.post_id })) { $countedAs[[long]$cp.post_id] = $true }
+        if ($cd.vordering) { foreach ($cr in @($cd.vordering.regels | Where-Object { $_ -and $null -ne $_.post_id })) { $countedAs[[long]$cr.post_id] = $true } }
+    }
     $invoiceDocs = @{}
     foreach ($i in @((Invoke-Change "SELECT coalesce(json_group_array(f.document_id), '[]') FROM facturen f JOIN documenten d ON d.id = f.document_id WHERE d.project_id = $projectId;").Trim() | ConvertFrom-Json | ForEach-Object { $_ })) { $invoiceDocs[[long]$i] = $true }
     $closed = @{}
@@ -1202,13 +1222,19 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('tabel
         $hasAmounts = (@($d.posten | Where-Object { $_ }).Count -gt 0) -or (@($d.totalen | Where-Object { $_ }).Count -gt 0) -or $d.vordering -or $invoiceDocs.ContainsKey([long]$d.id)
         $isClosed = $closed.ContainsKey($d.vingerafdruk)
         if ($hasAmounts -and -not $isClosed) { & $add $d 'niet afgesloten' 'de Expert heeft dit Document niet afgesloten (nagekeken)' @() }
-        if ($d.vordering) {
+        # TASK-112: a counted Factuur line with no Post is the same open part as a Vordering line (the btw and line checks need the link
+        # and skip it otherwise). Its Posten carry the line fields, so one loop covers both: Vordering lines and Factuur lines.
+        $looseLines = @()
+        if ($d.vordering) { $looseLines = @($d.vordering.regels | Where-Object { $_ -and $_.meegeteld -and $null -eq $_.post_id } | ForEach-Object { [pscustomobject]@{ r = $_; tabel = 'vorderingsregels'; bedrag = $_.bedrag_cent } }) }
+        elseif ($canLink -and (Test-FactuurNaam $d)) { $looseLines = @($d.posten | Where-Object { $_ -and $_.meegeteld -and $null -eq $_.post_id -and -not $countedAs.ContainsKey([long]$_.id) } | ForEach-Object { [pscustomobject]@{ r = $_; tabel = 'posten'; bedrag = $_.prijs_cent } }) }
+        if ($looseLines.Count -gt 0) {
             $loose = @()
-            foreach ($r in @($d.vordering.regels | Where-Object { $_ -and $_.meegeteld -and $null -eq $_.post_id })) {
-                if ($asked.ContainsKey("vorderingsregels|$($r.id)")) { continue }
+            foreach ($l in $looseLines) {
+                $r = $l.r
+                if ($asked.ContainsKey("$($l.tabel)|$($r.id)")) { continue }
                 # A Fout is tied to this line only by its Document, page and amount, and handles one line at most.
-                $tied = @($fouten | Where-Object { -not $usedFout.ContainsKey([long]$_.id) -and ($_.document -eq $d.vingerafdruk -or (([string]$_.waarom).Contains($kopieMerk) -and ([string]$_.waarom).Contains("Document $($d.vingerafdruk.Substring(0, 12))"))) -and $null -ne $r.bedrag_cent -and $null -ne $_.bedrag_cent -and
-                    [long]$_.bedrag_cent -eq [long]$r.bedrag_cent -and $null -ne $_.pagina -and $null -ne $r.pagina -and [long]$_.pagina -eq [long]$r.pagina } | Select-Object -First 1)
+                $tied = @($fouten | Where-Object { -not $usedFout.ContainsKey([long]$_.id) -and ($_.document -eq $d.vingerafdruk -or (([string]$_.waarom).Contains($kopieMerk) -and ([string]$_.waarom).Contains("Document $($d.vingerafdruk.Substring(0, 12))"))) -and $null -ne $l.bedrag -and $null -ne $_.bedrag_cent -and
+                    [long]$_.bedrag_cent -eq [long]$l.bedrag -and $null -ne $_.pagina -and $null -ne $r.pagina -and [long]$_.pagina -eq [long]$r.pagina } | Select-Object -First 1)
                 if ($tied.Count -gt 0) { $usedFout[[long]$tied[0].id] = $true; continue }
                 $loose += "pagina $($r.pagina), $(("$($r.nummer) $($r.tekst)").Trim())"
             }
@@ -1493,7 +1519,7 @@ function Test-GroepLabel([string]$label) {
     $rest = ([string]$label).ToLowerInvariant()
     # A VAT line ("Btw 6,0% (MVH 18.875,12)") is no group.
     if ($rest -match '^\s*(btw|tva|vat)\b') { return $false }
-    $rest = [regex]::Replace($rest, '\b(totaal|subtotaal|eindtotaal|som|excl|exclusief|incl|inclusief|btw|tva|tvac|htva|htv|vat|ttc|te|betalen|voldoen|voldaan|betaling|betaald|bedrag|zonder|met|korting|voorschot|pagina|bladzijde|saldo|afronding|netto|bruto|rest|grondslag|mvh|van|het|de|op|volledig|project|verschil|totaalprijs|prijs|offerte|offertes|werk|werken|werkzaamheden|vordering|vorderingen|algemeen|general|total|na|voor|transport|overdracht|overgedragen|vervoer|tussentotaal|totalen|kosten|aanneming|contract|factuur|vorige|vorig|huidige|nu|tot|en|of)\b', '')
+    $rest = [regex]::Replace($rest, '\b(totaal|subtotaal|eindtotaal|som|excl|exclusief|incl|inclusief|btw|tva|tvac|htva|htv|vat|ttc|te|betalen|voldoen|voldaan|betaling|betaald|bedrag|zonder|met|korting|voorschot|pagina|bladzijde|saldo|afronding|netto|bruto|rest|grondslag|mvh|van|het|de|op|volledig|project|verschil|totaalprijs|prijs|offerte|offertes|werk|werken|werkzaamheden|vordering|vorderingen|algemeen|general|total|na|voor|transport|overdracht|overgedragen|vervoer|tussentotaal|totalen|kosten|aanneming|contract|factuur|vorige|vorig|huidige|nu|tot|en|of|factureren)\b', '')
     $rest = [regex]::Replace($rest, '[\p{P}\p{S}\p{N}\s]', '')
     return $rest.Length -gt 0
 }
@@ -2828,8 +2854,18 @@ function Test-OwnReport([string]$path) {
             $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit; $settings.XmlResolver = $null
             $doc = New-Object Xml.XmlDocument
             $doc.XmlResolver = $null
+            # TASK-66: the size in the zip header is the writer's word; read at most 1 MB of what the part really holds.
             $part = $entry.Open()
-            try { $doc.Load([Xml.XmlReader]::Create($part, $settings)) } finally { $part.Dispose() }
+            $held = New-Object IO.MemoryStream
+            try {
+                $buffer = New-Object byte[] 65536
+                while (($n = $part.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    $held.Write($buffer, 0, $n)
+                    if ($held.Length -gt 1MB) { return $false }
+                }
+            } finally { $part.Dispose() }
+            $held.Position = 0
+            $doc.Load([Xml.XmlReader]::Create($held, $settings))
             $creator = $doc.GetElementsByTagName('creator', 'http://purl.org/dc/elements/1.1/')
             return ($creator.Count -eq 1 -and $creator[0].InnerText -ceq $xlCreator)
         } finally { $stream.Dispose() }
@@ -3148,14 +3184,16 @@ function Get-NooitLijst($w, $book, $doc, [datetime]$signedOn, $questions = @()) 
     return [pscustomobject]$result
 }
 
-# TASK-97, EXP-18: the open koppeling questions of a Project: a question of the Expert (soort expert) on a Vordering line, no answer yet,
-# whose line still has no link, on a Vordering that is not Vervangen. Answered, or the line linked since: the question is closed and gives no cover.
+# TASK-97, EXP-18: the open koppeling questions of a Project: a question of the Expert (soort expert) on a Vordering line or a Factuur line
+# (TASK-112), no answer yet, whose line still has no link, on a Document that is not Vervangen. Answered, or the line linked since: the question is closed and gives no cover.
 function Get-OpenKoppelVragen([long]$projectId) {
     $json = (Invoke-Change @"
 SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', q.id, 'vraag', q.gegevens ->> '$.vraag') AS x
-  FROM vragen q JOIN documenten d ON d.id = q.document_id JOIN vorderingsregels r ON r.id = CAST(q.gegevens ->> '$.rij' AS INTEGER)
-  WHERE q.soort = 'expert' AND q.antwoord IS NULL AND (q.gegevens ->> '$.tabel') = 'vorderingsregels' AND r.post_id IS NULL
-    AND d.project_id = $projectId AND d.staat <> 'vervangen' ORDER BY q.id);
+  FROM vragen q JOIN documenten d ON d.id = q.document_id
+  WHERE q.soort = 'expert' AND q.antwoord IS NULL AND d.project_id = $projectId AND d.staat <> 'vervangen'
+    AND (((q.gegevens ->> '$.tabel') = 'vorderingsregels' AND EXISTS (SELECT 1 FROM vorderingsregels r WHERE r.id = CAST(q.gegevens ->> '$.rij' AS INTEGER) AND r.post_id IS NULL))
+      OR ((q.gegevens ->> '$.tabel') = 'posten' AND EXISTS (SELECT 1 FROM posten f WHERE f.id = CAST(q.gegevens ->> '$.rij' AS INTEGER) AND f.post_id IS NULL)))
+  ORDER BY q.id);
 "@).Trim()
     return @($json | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_ -and $_.vraag })
 }
@@ -3737,8 +3775,9 @@ function Get-EigenRegels([string[]]$prefixes) {
 # TASK-48, TASK-47: the one rule for "the Expert already holds this finding", for every check that stores Vermoeden by script. The open
 # Fouten of the Expert on a Document: no answer, no Afhandeling, and not a row of the script (the text does not start with one of
 # $ownPrefixes followed by ':', matched exactly, nor with 'Nooit aangerekend:'). A closed Fout, a Fout of the script and a Nooit row give no cover.
+# TASK-66: a row of any check of the script is no Expert Fout (the total checks and the line checks both), not only the rows of the check that asks.
 function Get-ExpertFouten([long]$docId, [string[]]$ownPrefixes) {
-    $own = Get-EigenRegels (@($ownPrefixes) + 'Nooit aangerekend' + $kopiePrefix + $overslagPrefix)
+    $own = Get-EigenRegels (@($ownPrefixes) + $totaalPrefixes + $regelPrefixes + 'Nooit aangerekend' + $kopiePrefix + $overslagPrefix)
     $out = @()
     foreach ($line in @((Invoke-Change ("SELECT id || '|' || coalesce(pagina, 'NULL') || '|' || coalesce(abs(bedrag_cent), 'NULL') || '|' || coalesce(wat_er_staat, '') FROM fouten WHERE document_id = $docId " +
             "AND afhandeling IS NULL AND antwoord IS NULL AND NOT ($own) AND substr(coalesce(wat_er_staat, ''), 1, $($herlezingPrefix.Length)) <> '$herlezingPrefix';")) -split "`r?`n" | Where-Object { $_ })) {
@@ -3916,7 +3955,7 @@ $prijsPrefix = 'Nieuwe offerteversie wijzigt de prijs'
 # TASK-68: the closing prefixes are a list of their own (no position in another list): the rows of a Document that is not Vervangen, which
 # the script closes when they no longer hold. The price change (prijsPrefix) is on a Vervangen Document and is closed on its own, only when
 # its price is no longer the one of the chain (see Save-RegelVermoedens): a newer price that fits is no answer of the user (EXP-18).
-$regelSluitPrefixes = @('Aangerekend bedrag wijkt af van de Post', 'Meerwerk zonder Post', 'Post zit niet in het gedrukte totaal', $overPrefix, 'Post met prijs telt niet mee', 'Btw-tarief wijkt af van de Post', 'Hoeveelheid maal eenheidsprijs wijkt af')
+$regelSluitPrefixes = @('Aangerekend bedrag wijkt af van de Post', 'Meerwerk zonder Post', 'Post zit niet in het gedrukte totaal', $overPrefix, 'Post met prijs telt niet mee', 'Btw-tarief wijkt af van de Post', 'Hoeveelheid maal eenheidsprijs wijkt af', 'Korting niet van het totaal af')
 $regelPrefixes = @($regelSluitPrefixes) + $prijsPrefix
 # TASK-110.20: the end of the text of a korting question of S34 (a Post with a korting that the script cannot work out): a ja on it never makes the
 # whole Post amount a Zeker Fout (beantwoord keeps no amount; the page answer goes to Claude), see Read-Antwoorden and the verb beantwoord.
@@ -4355,29 +4394,69 @@ function Get-MeerwerkZonderPost($w, $book, $byName) {
 
 # A Document whose printed Totaal excl. btw is no sum of its counted lines (the gap shows in Get-Gaps), but is exactly that sum minus
 # one line: that line is likely left out of the total (an option never marked, or a line forgotten in the total). At most 3 lines
-# fit before the check says nothing (then it is no sign of one line). A Document with a Korting on a line is left alone: the
-# sums there are not plain. Vorderingen are not checked here.
+# fit before the check says nothing (then it is no sign of one line). TASK-111: a Document with a Korting on a line is checked too, against
+# the lines before and after the korting; a printed total that is the lines with the korting not taken off is a question to the user
+# (vraag, the korting amount), never a silent pass. Vorderingen are not checked here.
 function Get-PostBuitenTotaal($w) {
     $items = @()
     foreach ($d in @($w.documenten | Where-Object { $_ -and $_.staat -ne 'vervangen' -and -not $_.vordering })) {
         $posts = @($d.posten | Where-Object { $_ -and $_.meegeteld -and $null -ne $_.prijs_cent })
-        if ($posts.Count -lt 2 -or @($posts | Where-Object { $_.korting_bp }).Count -gt 0) { continue }
-        $lines = @($posts | ForEach-Object { New-Line $_.pagina $_.prijs_cent $_.btw_bp $null ($_.soort -eq 'minwerk') $_.postgroep })
-        $sum = [long]0; foreach ($l in $lines) { $sum += [long]$l.bedrag }
+        if ($posts.Count -lt 2) { continue }
+        # TASK-111: a korting rate that is no share between 0% and 100% (as $kortBad of S34) is no reading: the lines are held as printed only.
+        $lines = @($posts | ForEach-Object { New-Line $_.pagina $_.prijs_cent $_.btw_bp $(if ($_.korting_bp -and [long]$_.korting_bp -gt 0 -and [long]$_.korting_bp -lt 10000) { $_.korting_bp } else { $null }) ($_.soort -eq 'minwerk') $_.postgroep })
+        # With a korting the check holds both readings (the lines before and after the korting; Get-Sums), never a skip.
+        $gross = [long]0; $net = [long]0; $netLines = @()
+        foreach ($l in $lines) {
+            $off = if ($l.korting_bp) { Get-Rounded ([long]$l.bedrag * [decimal]$l.korting_bp / 10000) } else { [long]0 }
+            $gross += [long]$l.bedrag; $net += [long]$l.bedrag - $off; $netLines += ([long]$l.bedrag - $off)
+        }
+        $kortingEffect = $gross - $net
+        $kortingPosts = @(0..($posts.Count - 1) | Where-Object { $lines[$_].korting_bp })
+        $totalen = @($d.totalen | Where-Object { $_ -and $null -ne $_.gedrukt_cent -and -not ([string]$_.postgroep).Trim() })
         $ends = @($d.totalen | Where-Object { $_ -and $null -ne $_.gedrukt_cent -and -not ([string]$_.postgroep).Trim() -and ([string]$_.label) -notmatch '%' -and
                 ([string]$_.label) -match '^(?i)\s*(totaal\s*)?\(?\s*excl(usief)?\b' })
+        $asked = $false
         foreach ($end in $ends) {
             $printed = [long]$end.gedrukt_cent
+            # TASK-111: the total equals the lines with the korting NOT taken off (and not the lines after it): the script cannot tell which the
+            # Document means, so it is a question to the user with the korting amount, never accepted silently. No question when the Document
+            # prints the total after the korting too (another total without Postgroep equals the net sum), or prints the korting itself (a
+            # Korting total of that amount): then the Document shows it was taken off. At most one question per Document.
+            if ($kortingEffect -ne 0 -and [Math]::Abs($printed - $gross) -le $roundingCents -and [Math]::Abs($printed - $net) -gt $roundingCents) {
+                $shown = @($totalen | Where-Object { $_ -ne $end -and (-not (Test-KortingLabel $_.label)) -and [Math]::Abs([long]$_.gedrukt_cent - $net) -le $roundingCents }).Count -gt 0 -or
+                    @($totalen | Where-Object { (Test-KortingLabel $_.label) -and [Math]::Abs([Math]::Abs([long]$_.gedrukt_cent) - [Math]::Abs($kortingEffect)) -le $roundingCents }).Count -gt 0
+                if (-not $shown -and -not $asked) {
+                    $asked = $true
+                    $kAmount = [Math]::Abs($kortingEffect)
+                    $kNames = (@($kortingPosts | ForEach-Object { $q = $posts[$_]; "$(([string]$q.nummer + ' ' + [string]$q.tekst).Trim()) ($(([string]([decimal]$q.korting_bp / 100)).Replace('.', ',')) procent)" }) -join '; ')
+                    $kWords = @($kortingPosts | ForEach-Object { Get-RegelNamen $posts[$_].tekst @('totaal') })
+                    $item = New-RegelItem $d $end.pagina "$($regelSluitPrefixes[7]): '$($end.label)' $(Format-Euro $printed)" $kAmount `
+                        "Het gedrukte '$($end.label)' is $(Format-Euro $printed): dat zijn de regels zonder korting ($(Format-Euro $gross)); met de korting eraf zijn het $(Format-Euro $net)." `
+                        "Het gedrukte '$($end.label)' is $(Format-Euro $printed). De regels tellen $(Format-Euro $gross) zonder en $(Format-Euro $net) met de korting van $(Format-Euro $kAmount) ($kNames). Moest de korting van $(Format-Euro $kAmount) van dit totaal af? Ja: het wordt een Fout van $(Format-Euro $kAmount). Nee: de prijzen zijn al na de korting en de vraag sluit. Antwoord met: beantwoord -Fout <dit nummer> -Antwoord ja of nee." $kWords
+                    $item.vraag = $true
+                    $items += $item
+                }
+                continue
+            }
             if (@(Get-Gaps $lines @([pscustomobject]@{ pagina = $end.pagina; label = $end.label; gedrukt = $printed; postgroep = '' }) | Where-Object { -not $_.telt }).Count -eq 0) { continue }
-            $fit = @(0..($posts.Count - 1) | Where-Object { $lines[$_].bedrag -ne 0 -and [Math]::Abs($printed - ($sum - [long]$lines[$_].bedrag)) -le $roundingCents })
+            # One reading per line: the lines as printed, or (with a korting) the lines after it; each shown with its own sum.
+            # The reading with the korting taken off comes first: that is the amount the Document bills.
+            $readings = @(, @($gross, @($lines | ForEach-Object { [long]$_.bedrag })))
+            if ($kortingEffect -ne 0) { $readings = @(, @($net, $netLines)) + $readings }
+            $fit = @()
+            foreach ($rd in $readings) {
+                foreach ($i in @(0..($posts.Count - 1) | Where-Object { $rd[1][$_] -ne 0 -and [Math]::Abs($printed - ($rd[0] - [long]$rd[1][$_])) -le $roundingCents })) {
+                    if (-not @($fit | Where-Object { $_.i -eq $i }).Count) { $fit += [pscustomobject]@{ i = $i; sum = $rd[0]; amount = [long]$rd[1][$i] } }
+                }
+            }
             if ($fit.Count -eq 0 -or $fit.Count -gt 3) { continue }
-            foreach ($i in $fit) {
-                $p = $posts[$i]
+            foreach ($f in $fit) {
+                $i = $f.i; $p = $posts[$i]
                 $line = "$(([string]$p.nummer + ' ' + [string]$p.tekst).Trim())"
-                $amount = [Math]::Abs([long]$lines[$i].bedrag)
-                $items += New-RegelItem $d $p.pagina "$($regelPrefixes[2]): $line $(Format-Euro ([long]$lines[$i].bedrag))" $amount `
-                    "Het gedrukte '$($end.label)' is $(Format-Euro $printed), maar de regels tellen samen $(Format-Euro $sum); zonder '$line' ($(Format-Euro ([long]$lines[$i].bedrag))) is dat precies het gedrukte totaal." `
-                    "Het gedrukte '$($end.label)' is $(Format-Euro $printed) en de regels tellen samen $(Format-Euro $sum). Zonder '$line' ($(Format-Euro ([long]$lines[$i].bedrag))) klopt het totaal precies: is dit een optie, alternatief of variant die buiten het totaal blijft, of is de regel vergeten in het totaal?" (Get-RegelNamen $p.tekst @('totaal'))
+                $amount = [Math]::Abs($f.amount)
+                $items += New-RegelItem $d $p.pagina "$($regelPrefixes[2]): $line $(Format-Euro $f.amount)" $amount `
+                    "Het gedrukte '$($end.label)' is $(Format-Euro $printed), maar de regels tellen samen $(Format-Euro $f.sum); zonder '$line' ($(Format-Euro $f.amount)) is dat precies het gedrukte totaal." `
+                    "Het gedrukte '$($end.label)' is $(Format-Euro $printed) en de regels tellen samen $(Format-Euro $f.sum). Zonder '$line' ($(Format-Euro $f.amount)) klopt het totaal precies: is dit een optie, alternatief of variant die buiten het totaal blijft, of is de regel vergeten in het totaal?" (Get-RegelNamen $p.tekst @('totaal'))
             }
         }
     }
@@ -6595,7 +6674,7 @@ function Write-Controle($found, $notes) {
 # ---- the work folder and the database
 # In the start check every refusal from here on is one line for the user (Stop-Assistent), never the usage text.
 $script:startcontrole = $Verb -ceq 'start'
-if (-not $Werkmap -or -not (Test-FullPath $Werkmap) -or -not [IO.Directory]::Exists($Werkmap) -or (Test-Link $Werkmap)) {
+if (-not $Werkmap -or -not (Test-FullPath $Werkmap) -or -not [IO.Directory]::Exists($Werkmap) -or (Test-LinkOnWay $Werkmap)) {
     Stop-Assistent ("Niet gedaan: de werkmap '$Werkmap' is geen bestaande, gewone map." + $(if ($script:startcontrole) { '' } else { " $usage" }))
 }
 $script:db = Join-Path $Werkmap 'assistent.db'
@@ -6675,6 +6754,8 @@ switch ($Verb) {
         # that reads as an address.
         if (-not $Code) { $Code = Get-Projectcode @($Adres, $(if (Test-Adres $Naam) { $Naam })) }
         if (-not $Code) { Stop-Assistent "Niet gedaan: uit '$Naam' $(if ($Adres) { "en '$Adres' " })kan ik geen Projectcode maken: straat, huisnummer en gemeente nodig. Geef -Adres uit het eerste Document. $usage" }
+        # TASK-66: the code is part of a file name (Rapport <code>.xlsx): no \ / : * ? " < > | ~ and no dot or space at the end.
+        if ($Code -cne (ConvertTo-Bestandsnaam $Code)) { Stop-Assistent "Niet gedaan: de Projectcode '$Code' kan niet: ze is deel van een bestandsnaam (geen \ / : * ? `" < > | ~ en geen punt of spatie aan het einde). Laat de code weg; ik maak ze uit het adres." }
         $id = New-Ding 'project' ("INSERT INTO projecten (klant_id, naam, code, adres, coordinatiefee_bp, coordinatiefee_telt) VALUES ($klantId, " +
             (ConvertTo-SqlText $Naam) + ', ' + (ConvertTo-SqlText $Code) + ', ' + (ConvertTo-SqlText $(if ($Adres) { $Adres })) +
             ", $fee);") @($Naam, $Code)
@@ -6830,6 +6911,8 @@ COMMIT;
         if ($rename -and (-not $NieuwNummer -or -not $NieuwNummer.Trim())) { Stop-Assistent "Niet gedaan: geef het nieuwe Factuurnummer met -NieuwNummer (letters of cijfers). $usage" }
         $newNumber = if ($rename) { $NieuwNummer.Trim() } else { $null }
         if ($Vordering -and $Vordering -cnotmatch $vorderingnummer) { Stop-Assistent "Niet gedaan: Vordering '$Vordering' is geen Vorderingnummer; geef het zoals het staat opgeslagen (7, 7.1)." }
+        # TASK-110.12: -Geen clears the Vordering link (as akkoord -Geen removes a link); a wrong Factuur itself is marked -TeltMee nee.
+        if ($Geen -and $Vordering) { Stop-Assistent "Niet gedaan: geef -Vordering of -Geen, niet beide. $usage" }
         $excl = if ($Bedrag) { [string](ConvertTo-Whole $Bedrag 'Bedrag (excl. btw, in hele cent)') } else { $null }
         $vat = if ($Btw) { [string](ConvertTo-Whole $Btw 'Btw (in hele cent)') } else { $null }
         $counts = switch -CaseSensitive ([string]$TeltMee) { '' { $null } 'ja' { '1' } 'nee' { '0' } default { Stop-Assistent "Niet gedaan: -TeltMee '$TeltMee' kan niet; kies ja of nee." } }
@@ -6839,7 +6922,7 @@ COMMIT;
         $old = "(SELECT min(id) FROM facturen WHERE document_id = $doc AND nummer = $numSql)"
         $claim = "(SELECT v.id FROM vorderingen v JOIN documenten d ON d.project_id = v.project_id WHERE d.vingerafdruk = $fp AND v.nummer = $(ConvertTo-SqlText $Vordering))"
         # The values after this call: a given option, else the stored value, else the default of a new Factuur.
-        $claimAfter = if ($Vordering) { $claim } else { "(SELECT vordering_id FROM facturen WHERE id = $old)" }
+        $claimAfter = if ($Geen) { 'NULL' } elseif ($Vordering) { $claim } else { "(SELECT vordering_id FROM facturen WHERE id = $old)" }
         $countsAfter = if ($null -ne $counts) { $counts } else { "coalesce((SELECT telt_mee FROM facturen WHERE id = $old), 1)" }
         $twice = "(SELECT coalesce('Vordering ' || v.nummer, 'Een Factuur zonder Vordering') || ' heeft al een Factuur die meetelt: ''' || f.nummer || '''; zet een van beide op -TeltMee nee, of vervang het oude Document (vervangen)' " +
             "FROM facturen f LEFT JOIN vorderingen v ON v.id = f.vordering_id JOIN documenten fd ON fd.id = f.document_id " +
@@ -6853,6 +6936,7 @@ COMMIT;
         $said = @()
         if ($rename) { $set += "nummer = $(ConvertTo-SqlText $newNumber)"; $said += "nummer nu '$newNumber'" }
         if ($Vordering) { $set += "vordering_id = $claim"; $said += "Vordering $Vordering" }
+        if ($Geen) { $set += 'vordering_id = NULL'; $said += 'zonder Vordering' }
         if ($null -ne $excl) { $set += "excl_btw_cent = $excl"; $said += "bedrag excl. btw $(Format-Euro $excl)" }
         if ($null -ne $vat) { $set += "btw_cent = $vat"; $said += "btw $(Format-Euro $vat)" }
         if ($null -ne $counts) { $set += "telt_mee = $counts"; $said += "telt mee: $(if ($counts -eq '1') { 'ja' } else { 'nee' })" }
@@ -7101,10 +7185,12 @@ COMMIT;
         }
         # One statement checks and changes; the reason of a refusal is read after it.
         $changed = (Invoke-Change ("UPDATE fouten SET zekerheid = 'zeker', antwoord = $(ConvertTo-SqlText $Antwoord.Trim()), " +
-            "juiste_waarde = coalesce($(ConvertTo-SqlText $(if ($Juist) { $Juist })), juiste_waarde), bedrag_cent = coalesce($amount, bedrag_cent) WHERE id = $foutId AND zekerheid = 'vermoeden'; SELECT changes();")).Trim()
+            "juiste_waarde = coalesce($(ConvertTo-SqlText $(if ($Juist) { $Juist })), juiste_waarde), bedrag_cent = coalesce($amount, bedrag_cent) WHERE id = $foutId AND zekerheid = 'vermoeden' AND afhandeling IS NULL; SELECT changes();")).Trim()
         if ($changed -ne '1') {
             $level = (Invoke-Change "SELECT zekerheid FROM fouten WHERE id = $foutId;").Trim()
             if (-not $level) { Stop-Assistent "Niet gedaan: er is geen Fout $foutId." }
+            # TASK-89: a Vermoeden that is closed (his decision, the Expert's or the script's) is never made Zeker over its Afhandeling; a Zeker Fout falls through to "al Zeker".
+            if ($level -eq 'vermoeden' -and (Invoke-Change "SELECT count(*) FROM fouten WHERE id = $foutId AND afhandeling IS NOT NULL;").Trim() -eq '1') { Stop-Assistent "Niet gedaan: Fout $foutId is gesloten; een antwoord overschrijft een eerdere Afhandeling nooit. Vraag het de gebruiker en bewaar zijn antwoord met afhandeling -Fout $foutId -Afhandeling '<zijn woorden>' -Door 'gebruiker'. Er is niets veranderd." }
             # TASK-100 round 2: a question to the user (level vraag) is answered by beantwoord -Fout (ja or nee, one guarded statement); bevestig takes any text and would make a nee a Zeker.
             if ($level -eq 'vraag') { Stop-Assistent "Niet gedaan: Fout $foutId is een vraag aan de gebruiker met ja of nee; beantwoord haar met: beantwoord -Fout $foutId -Antwoord ja of nee. Er is niets veranderd." }
             Stop-Assistent "Niet gedaan: Fout $foutId is al Zeker. Er is niets veranderd."
@@ -7137,6 +7223,24 @@ COMMIT;
         $marked = $text.StartsWith($userMark, [StringComparison]::OrdinalIgnoreCase)
         if ($by -ne 'gebruiker' -and $marked) { Stop-Assistent "Niet gedaan: een Afhandeling die begint met '$userMark' is het antwoord van de gebruiker: geef dan -Door 'gebruiker'. Fout $foutId blijft open als $open." }
         if ($by -eq 'gebruiker' -and -not $marked) { $text = "$userMark $text" }
+        # TASK-89 (EXP-18, DB-09): a close of the Expert never overwrites an earlier Afhandeling, nor a Fout that holds the answer of the
+        # user. The user decides: his close (-Door gebruiker) may replace any earlier close, his own too; the earlier text stays visible,
+        # appended as "(eerdere sluiting: ...)" to his Afhandeling. A close of the script opens again by itself when the Fout is found
+        # again (fout); no verb reopens a decision.
+        $earlier = (Invoke-Change "SELECT replace(replace(coalesce(afhandeling, ''), char(13), ' '), char(10), ' ') FROM fouten WHERE id = $foutId;").Trim()
+        $heldAnswer = (Invoke-Change "SELECT replace(replace(coalesce(antwoord, ''), char(13), ' '), char(10), ' ') FROM fouten WHERE id = $foutId;").Trim()
+        $askUser = "Vraag het de gebruiker en bewaar zijn antwoord met afhandeling -Fout $foutId -Afhandeling '<zijn woorden>' -Door 'gebruiker'. Er is niets veranderd."
+        if ($by -ne 'gebruiker' -and $earlier) {
+            $short = if ($earlier.Length -gt 150) { $earlier.Substring(0, 147) + '...' } else { $earlier }
+            $who = if ($earlier.StartsWith($userMark, [StringComparison]::OrdinalIgnoreCase)) { "de gebruiker besliste: '$short'" }
+                elseif ($earlier.StartsWith('gesloten door het script', [StringComparison]::OrdinalIgnoreCase)) { "het script sloot haar: '$short'; vindt een lezing de Fout weer (fout), dan gaat ze zelf weer open" }
+                else { "ze is al gesloten: '$short'" }
+            Stop-Assistent "Niet gedaan: Fout $foutId is al gesloten; $who. Een sluiting van jou overschrijft nooit een eerdere Afhandeling. $askUser"
+        }
+        if ($by -ne 'gebruiker' -and $heldAnswer) {
+            $shortAnswer = if ($heldAnswer.Length -gt 150) { $heldAnswer.Substring(0, 147) + '...' } else { $heldAnswer }
+            Stop-Assistent "Niet gedaan: Fout $foutId heeft het antwoord van de gebruiker ('$shortAnswer'); een sluiting van jou verandert zijn antwoord niet. $askUser"
+        }
         # TASK-83 (EXP-18): the version question of the never-charged check is answered only by vervangen (yes) or by the user's no.
         # The check lifts its skip on that no alone, so any other close would hide the rows without a word: refused, with the way on.
         if ((Invoke-Change "SELECT count(*) FROM fouten WHERE id = $foutId AND wat_er_staat LIKE 'Nooit aangerekend: Offerte %' AND wat_er_staat LIKE '%is mogelijk een oudere versie van%';").Trim() -eq '1') {
@@ -7156,14 +7260,22 @@ COMMIT;
                         "AND d.project_id = $projectOf AND f.afhandeling IS NULL AND f.bedrag_cent = $([long]$amountOf);")).Trim()
                 }
             }
-            $settled = (Invoke-Change "SELECT count(*) FROM correcties WHERE fout_id = $foutId AND staat = 'bevestigd';").Trim()
-            if ($kept -eq '0' -and $settled -eq '0') {
+            # TASK-89: the old exception for a Fout whose Correctie a Document confirmed is gone: such a Fout is closed gecorrigeerd already
+            # (the correctie verb closes it), so an Expert close of it is refused as a second close, and no verb reaches that branch.
+            if ($kept -eq '0') {
                 Stop-Assistent ("Niet gedaan: jouw Afhandeling sluit Fout $foutId alleen op een feit uit een Document, met welke woorden ook (ook 'geen gat'): geef het Document met -Vingerafdruk en zijn pagina met -Pagina, en schrijf het feit in -Afhandeling. " +
                     "Is het de beslissing van de gebruiker: -Door 'gebruiker'. Zonder zo een feit blijft Fout $foutId open als $open; een gok is geen feit.")
             }
         }
-        $changed = (Invoke-Change "UPDATE fouten SET afhandeling = $(ConvertTo-SqlText $text) WHERE id = $foutId; SELECT changes();").Trim()
-        if ($changed -ne '1') { Stop-Assistent "Niet gedaan: er is geen Fout $foutId." }
+        # One statement checks and changes. The Expert's close needs a Fout still open and unanswered (a close or answer that came in
+        # between is never overwritten); the user's close keeps the Afhandeling it replaces in its text.
+        $set = ConvertTo-SqlText $text
+        $changed = if ($by -eq 'gebruiker') {
+            (Invoke-Change "UPDATE fouten SET afhandeling = CASE WHEN afhandeling IS NULL THEN $set ELSE $set || ' (eerdere sluiting: ' || afhandeling || ')' END WHERE id = $foutId; SELECT changes();").Trim()
+        } else {
+            (Invoke-Change "UPDATE fouten SET afhandeling = $set WHERE id = $foutId AND afhandeling IS NULL AND antwoord IS NULL; SELECT changes();").Trim()
+        }
+        if ($changed -ne '1') { Stop-Assistent "Niet gedaan: Fout $foutId is intussen gesloten of beantwoord, of bestaat niet; een sluiting van jou overschrijft nooit een eerdere Afhandeling. Er is niets veranderd." }
         [Console]::Out.WriteLine("Afhandeling van Fout $($foutId): $text")
     }
     'fouten' {
@@ -7295,7 +7407,10 @@ COMMIT;
             $change = "UPDATE correcties SET rij_id = $row, documentwaarde = (SELECT CAST($field AS TEXT) FROM $table WHERE id = $row) WHERE id = $cid;"
         } elseif ($Keuze -eq 'document') {
             if ($cid -eq '0') { Stop-Assistent "Niet gedaan: vraag $question gaat niet over een Correctie." }
-            $change = "UPDATE correcties SET staat = 'ingetrokken' WHERE id = $cid;"
+            # TASK-89: the Fout that this Correctie closed as gecorrigeerd opens again (the money is no longer handled), unless another Correctie of it stands.
+            $change = "UPDATE fouten SET afhandeling = NULL WHERE afhandeling = 'gecorrigeerd' AND id = (SELECT fout_id FROM correcties WHERE id = $cid) " +
+                "AND NOT EXISTS (SELECT 1 FROM correcties o WHERE o.fout_id = fouten.id AND o.id <> $cid AND o.staat <> 'ingetrokken');`n" +
+                "UPDATE correcties SET staat = 'ingetrokken' WHERE id = $cid;"
         } elseif ($Keuze -eq 'eigen') {
             if ($soort -ne 'andere waarde') { Stop-Assistent "Niet gedaan: -Keuze eigen past alleen bij een vraag over een andere waarde." }
             $exists = (Invoke-Change "SELECT count(*) FROM $table WHERE id = $newRow;").Trim()
@@ -7334,6 +7449,10 @@ COMMIT;
                 else { "SELECT v.document_id FROM vorderingsregels r JOIN vorderingen v ON v.id = r.vordering_id WHERE r.id = $row" }
             $fits = (Invoke-Change "SELECT count(*) FROM fouten WHERE id = $foutId AND document_id = ($rowDoc);").Trim()
             if ($fits -ne '1') { Stop-Assistent "Niet gedaan: Fout $foutId bestaat niet, of hoort niet bij het Document van $Tabel rij $row. Er is niets veranderd." }
+            # TASK-91 (EXP-18): gecorrigeerd is not a nee; on the version question it would hide the rows. Same refusal as bevestig.
+            if ((Invoke-Change "SELECT count(*) FROM fouten WHERE id = $foutId AND wat_er_staat LIKE 'Nooit aangerekend: Offerte %' AND wat_er_staat LIKE '%is mogelijk een oudere versie van%';").Trim() -eq '1') {
+                Stop-Assistent "Niet gedaan: Fout $foutId is de vraag of een Offerte een oudere versie is van een andere; een Correctie beantwoordt haar niet. Vraag het de gebruiker. Is het een oudere versie, gebruik vervangen (-Vingerafdruk <oude Offerte> -Nieuw <nieuwe Offerte>); zegt hij nee, gebruik afhandeling -Door 'gebruiker' met een tekst die begint met 'nee: '. Er is niets veranderd."
+            }
             $link = "UPDATE correcties SET fout_id = $foutId WHERE $same;`n" +
                 "UPDATE fouten SET afhandeling = 'gecorrigeerd' WHERE id = $foutId AND afhandeling IS NULL AND EXISTS (SELECT 1 FROM correcties WHERE $same);"
         }

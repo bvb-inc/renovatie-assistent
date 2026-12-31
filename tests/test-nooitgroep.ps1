@@ -284,6 +284,15 @@ Test-That 'EXP-18 TASK-83 an older "nee" with no prefix, and a prefix with extra
 Reset-Eta
 [void](Invoke-Bulk "UPDATE fouten SET afhandeling = 'Antwoord van de gebruiker: neem aan dat het klopt' WHERE id = $eid;")
 Test-That 'EXP-18 TASK-83 a word that only starts with nee ("neem") does not lift the skip' (Test-EtaSkip (Get-EtaState)) ''
+Reset-Eta
+
+# TASK-91 (EXP-18): correctie -Fout on the version question would close it with 'gecorrigeerd' (not a nee): refused with the way on, no Correctie stored.
+$etaPost = Get-PostId $fpEo 'Eta een'
+$rco = Invoke-Werkmap 'correctie' @('-Tabel', 'posten', '-Rij', $etaPost, '-Veld', 'prijs_cent', '-Waarde', '12000', '-Reden', 'de gebruiker zegt 120', '-Fout', $eid)
+$e8 = Get-EtaState
+$cor = Invoke-Bulk "SELECT count(*) FROM correcties WHERE eigen_waarde = '12000';"
+Test-That 'EXP-18 TASK-91 correctie on the version question is refused with the way on (ask the user; nee or vervangen); the question stays open and the skip stays' (
+    $rco.code -ne 0 -and $rco.out -match 'gebruiker' -and $rco.out -match 'nee' -and $rco.out -match 'vervangen' -and (Test-EtaSkip $e8) -and -not $e8[0].afhandeling -and $cor -eq '0') "$(Show $rco) cor=$cor skip=$(Test-EtaSkip $e8) afh=$($e8[0].afhandeling)"
 
 
 # ---- fix 1: a chain whose newest member is a Meetstaat hides nothing
@@ -559,6 +568,29 @@ Test-That 'TASK-97 an answered question hides nothing: the group Staal is raised
 $rest2 = @(Get-Row97 'Nooit aangerekend: groep Rest')
 Test-That 'TASK-97 a question whose line is linked since is closed: the Post it named is raised again (group Rest 91,38)' (
     $rest2.Count -eq 1 -and $rest2[0].id -eq $rest[0].id -and $rest2[0].bedrag_cent -eq 9138 -and $rest2[0].vraag -match 'Membraanlaag vocht') ($rest2 | ConvertTo-Json -Compress)
+
+# ---- TASK-112 (EXP-18): an open koppeling question on a FACTUUR line holds back the Post it offers, like one on a Vordering line
+# Offerte Facturen (own Project): Vloerplaat and Dakplaat (charged by Vordering 1, linked: half of the Posten, so the check runs), Profielstaal balk 4.369,19 and Goot zink 75,00 (never charged).
+# The Factuur has one line, Staalwerk ligger 4.369,19, with no Post. Before the question: Profielstaal balk is raised. With the open question
+# on the Factuur line that offers Profielstaal balk (4.369,19): its row is closed by the script and names the question; Goot zink stays raised.
+$pc = 'TS112-PRO'
+[void](Invoke-Werkmap 'project' @('-Klant', $k, '-Naam', 'Factuurvraag', '-Code', $pc))
+$fpO112 = 'd3' * 32; $fpV112 = 'd4' * 32; $fpF112 = 'd5' * 32
+[void](New-Offerte $fpO112 'Offertes\2024-01-10 - Offerte Facturen.pdf' '2024-01-10' @((New-PostJson 'Vloerplaat' 10000), (New-PostJson 'Dakplaat' 20000), (New-PostJson 'Profielstaal balk' 436919), (New-PostJson 'Goot zink' 7500)))
+[void](New-Vordering $fpV112 1 '2026-03-01' @('Vloerplaat lijn', 'Dakplaat lijn'))
+[void](Link-Regel $fpV112 'Vloerplaat lijn' $fpO112 'Vloerplaat')
+[void](Link-Regel $fpV112 'Dakplaat lijn' $fpO112 'Dakplaat')
+[void](Invoke-Werkmap 'document' @('-Project', $pc, '-Vingerafdruk', $fpF112, '-Kopie', 'Facturen\2026-03-05 - Factuur 25700088 - Vordering 1.pdf', '-Datum', '2026-03-05'))
+$sf112 = (Save-Lezing "{ `"vingerafdruk`": `"$fpF112`", `"posten`": [ { `"pagina`": 1, `"tekst`": `"Staalwerk ligger`", `"prijs_cent`": 436919, `"btw_bp`": 600 } ] }")
+[void](Invoke-Excel)
+$before112 = @(Get-Nooit $fpO112 | Where-Object { $_.wat_er_staat -eq 'Nooit aangerekend: Profielstaal balk' })
+Test-That 'TASK-112 setup: with no question the Post Profielstaal balk is raised as never charged' ($before112.Count -eq 1 -and -not $before112[0].afhandeling) "$(Show $sf112) $($before112 | ConvertTo-Json -Compress) $((Get-Nooit $fpO112 | ForEach-Object { $_.wat_er_staat }) -join ' | ')"
+$qf112 = Invoke-Werkmap 'vraag' @('-Vingerafdruk', $fpF112, '-Tekst', 'Factuur 25700088 rekent Staalwerk ligger 4.369,19 aan. Bij welke post hoort dat: Profielstaal balk (4.369,19), een nieuwe post, of weet je het niet?', '-Tabel', 'posten', '-Rij', (Invoke-Bulk "SELECT p.id FROM posten p JOIN documenten d ON d.id = p.document_id WHERE d.vingerafdruk = '$fpF112';"))
+[void](Invoke-Excel)
+$after112 = @(Get-Nooit $fpO112 | Where-Object { $_.wat_er_staat -match 'Profielstaal balk' })
+$goot112 = @(Get-Nooit $fpO112 | Where-Object { $_.wat_er_staat -eq 'Nooit aangerekend: Goot zink' })
+Test-That 'TASK-112 an open koppeling question on a Factuur line holds back the Post it offers (row closed by the script, names the question); another Post stays raised' (
+    $qf112.code -eq 0 -and $after112.Count -eq 1 -and $after112[0].afhandeling -match '^gesloten door het script' -and $after112[0].afhandeling -match 'vraag' -and $goot112.Count -eq 1 -and -not $goot112[0].afhandeling) "$(Show $qf112) $($after112 | ConvertTo-Json -Compress)"
 
 "----"
 if ($fail -gt 0) { "$fail FAILED"; exit 1 }

@@ -12,7 +12,9 @@ param(
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
 # Names of files and folders that steer Claude: settings, tools, instructions (GRD-04).
-$steering = @('.claude', '.git', '.mcp.json', 'claude.md', 'claude.local.md', 'agents.md', 'assistent.db')
+$steering = @('.claude', '.git', '.mcp.json', 'claude.md', 'claude.local.md', 'agents.md', 'assistent.db',
+    # TASK-63: the side files SQLite keeps next to the database
+    'assistent.db-journal', 'assistent.db-wal', 'assistent.db-shm')
 # Files that make Windows contact a server by itself through an icon or link path (GRD-11).
 $contactFiles = '(?i)\.(url|lnk|scf|library-ms|searchconnector-ms|website)$|^desktop\.ini$'
 $usage = "Gebruik: schrijf.ps1 -Werkmap '<werkmap>' en dan stappen: kopieer '<bestand>' '<nieuw bestand>', " +

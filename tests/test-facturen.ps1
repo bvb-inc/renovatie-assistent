@@ -276,6 +276,26 @@ Test-That 'AC4 a Vervangen Document as Akkoord is refused with one Dutch line, n
 $r = Invoke-Werkmap 'akkoord' @('-Rij', $kleiner, '-Vingerafdruk', $fpA4, '-Geen')
 Test-That 'AC4 akkoord with both a Document and -Geen is refused' ($r.code -eq 1 -and $r.out -match '^Niet gedaan' -and (Get-AllRows) -ceq $before) (Show $r)
 
+# ---- TASK-110.12: a wrong Factuur blocks the real one; its Vordering link can be cleared (-Geen) or it can be marked not counted (-TeltMee nee)
+$fpW1 = 'd1' * 32; $fpW2 = 'd2' * 32; $fpW3 = 'd3' * 32
+foreach ($d in @(@($fpW1, 'Facturen\fout.pdf'), @($fpW2, 'Facturen\echt.pdf'), @($fpW3, 'Facturen\nog-een.pdf'))) { [void](Invoke-Werkmap 'document' @('-Project', 'TS26-PRO', '-Vingerafdruk', $d[0], '-Kopie', $d[1])) }
+[void](Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpW1, '-Nummer', 'W-1', '-Vordering', '1', '-Bedrag', '100'))
+$before = Get-AllRows
+$r = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpW2, '-Nummer', 'W-2', '-Vordering', '1', '-Bedrag', '60000')
+Test-That 'TASK-110.12 setup: the wrong Factuur on Vordering 1 blocks the real one' ($r.code -eq 1 -and $r.out -match 'W-1' -and (Get-AllRows) -ceq $before) (Show $r)
+$r = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpW1, '-Nummer', 'W-1', '-Geen', '-Vordering', '1')
+Test-That 'TASK-110.12 AC1 -Geen together with -Vordering is refused with one Dutch line, nothing changed' ($r.code -eq 1 -and $r.out -match '^Niet gedaan: ' -and @($r.out -split "`r?`n" | Where-Object { $_ }).Count -eq 1 -and (Get-AllRows) -ceq $before) (Show $r)
+$r = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpW1, '-Nummer', 'W-1', '-Geen')
+$w1 = Get-Factuur 'W-1'
+Test-That 'TASK-110.12 AC1 factuur -Geen clears the Vordering link and keeps amount and telt mee, the reply says so' ($r.code -eq 0 -and $r.out -match 'zonder Vordering' -and $w1.Count -eq 1 -and $w1[0]['Vordering'] -eq 'geen' -and
+    $w1[0]['Factuur excl. btw'] -eq '1.00' -and $w1[0]['Telt mee'] -eq 'ja') "$(Show $r) $($w1 | ConvertTo-Json -Compress)"
+$r = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpW2, '-Nummer', 'W-2', '-Vordering', '1', '-Bedrag', '60000')
+Test-That 'TASK-110.12 AC1 after the link is cleared the real Factuur is stored on Vordering 1' ($r.code -eq 0 -and (Get-Factuur 'W-2')[0]['Vordering'] -eq 'Vordering 1') (Show $r)
+# Not counted: a wrong Factuur marked telt mee nee frees its Vordering, and the row stays (reversible).
+$r = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpW2, '-Nummer', 'W-2', '-TeltMee', 'nee')
+$r2 = Invoke-Werkmap 'factuur' @('-Vingerafdruk', $fpW3, '-Nummer', 'W-3', '-Vordering', '1', '-Bedrag', '60000')
+Test-That 'TASK-110.12 AC2 a wrong Factuur marked not counted no longer blocks the real one, and its row stays' ($r.code -eq 0 -and $r2.code -eq 0 -and (Get-Factuur 'W-2')[0]['Telt mee'] -eq 'nee' -and (Get-Factuur 'W-3')[0]['Vordering'] -eq 'Vordering 1') "$(Show $r) $(Show $r2)"
+
 # ---- AC4: wrong input is refused with one Dutch line and changes nothing
 $unknownFp = '9' * 64
 $wrong = @(

@@ -163,11 +163,14 @@ Test-That 'TASK-79 a user close with a Document of another Project is refused: a
 $r = Invoke-Werkmap 'afhandeling' @('-Fout', $b, '-Afhandeling', 'Geen fout', '-Door', 'gebruiker', '-Vingerafdruk', $fpO, '-Pagina', '1')
 Test-That 'TASK-79 a user close with a source stores it: his answer and the Document and page' ($r.code -eq 0 -and
     (Get-Fout $b).afhandeling -ceq 'Antwoord van de gebruiker: Geen fout (bron: offerte-a.pdf, pagina 1)') (Show $r)
-$r = Invoke-Werkmap 'afhandeling' @('-Fout', $b, '-Afhandeling', 'Geen fout: rechtstreeks besteld', '-Door', 'gebruiker')
+# TASK-89: a close never overwrites an earlier one, so each of the next two closes has its own open Vermoeden.
+$b2 = Get-FoutId (Invoke-Werkmap 'fout' @('-Vingerafdruk', $fpV, '-Pagina', '6', '-WatErStaat', 'korting twee keer op pagina 6', '-Bedrag', '8800', '-Waarom', 'de Offerte geeft de korting al', '-Zekerheid', 'vermoeden', '-Tekst', 'Zit de korting al in de Offerteprijs?'))
+$b3 = Get-FoutId (Invoke-Werkmap 'fout' @('-Vingerafdruk', $fpV, '-Pagina', '7', '-WatErStaat', 'korting twee keer op pagina 7', '-Bedrag', '8800', '-Waarom', 'de Offerte geeft de korting al', '-Zekerheid', 'vermoeden', '-Tekst', 'Zit de korting al in de Offerteprijs?'))
+$r = Invoke-Werkmap 'afhandeling' @('-Fout', $b2, '-Afhandeling', 'Geen fout: rechtstreeks besteld', '-Door', 'gebruiker')
 Test-That 'TASK-79 RPL-02 the user close (-Door gebruiker) passes without a document fact; the Afhandeling says it was his answer' ($r.code -eq 0 -and
-    (Get-Fout $b).afhandeling -ceq 'Antwoord van de gebruiker: Geen fout: rechtstreeks besteld') (Show $r)
-$r = Invoke-Werkmap 'afhandeling' @('-Fout', $b, '-Afhandeling', 'geen Fout: de korting zit al in de Offerteprijs', '-Vingerafdruk', $fpO.ToUpperInvariant(), '-Pagina', '2')
-$f = Get-Fout $b
+    (Get-Fout $b2).afhandeling -ceq 'Antwoord van de gebruiker: Geen fout: rechtstreeks besteld') (Show $r)
+$r = Invoke-Werkmap 'afhandeling' @('-Fout', $b3, '-Afhandeling', 'geen Fout: de korting zit al in de Offerteprijs', '-Vingerafdruk', $fpO.ToUpperInvariant(), '-Pagina', '2')
+$f = Get-Fout $b3
 Test-That 'EXP-16 TASK-79 an Expert close on a document fact closes a Vermoeden: it keeps its level and question, and the Afhandeling names the Document and page' (
     $r.code -eq 0 -and $f.zekerheid -eq 'vermoeden' -and $f.vraag -match 'korting' -and
     $f.afhandeling -ceq 'geen Fout: de korting zit al in de Offerteprijs (bron: offerte-a.pdf, pagina 2)') "$(Show $r) $($f.afhandeling)"
@@ -352,14 +355,14 @@ $vermLine = @($overzicht.Keys | Where-Object { $_ -match '^A' -and $overzicht[$_
 # 1.350,00) are not in the Vermoeden amount, so it is 0,00.
 Test-That 'XLS-01 EXP-16 Overzicht counts Zeker and Vermoeden apart; a Vermoeden closed with an Afhandeling adds no amount' (
     $zekerLine -and $vermLine -and $overzicht[$zekerLine].waarde -eq 'Fouten Zeker: 4, waarvan 4 zonder Afhandeling (zie Fouten)' -and $overzicht["B$($zekerLine.Substring(1))"].waarde -eq '2447.50' -and
-    $overzicht[$vermLine].waarde -match '^Fouten Vermoeden: 1, waarvan 0 open en 1 gesloten met Afhandeling' -and $overzicht["B$($vermLine.Substring(1))"].waarde -eq '0.00') "$($overzicht[$zekerLine].waarde) | $($overzicht[$vermLine].waarde)"
+    $overzicht[$vermLine].waarde -match '^Fouten Vermoeden: 3, waarvan 0 open en 3 gesloten met Afhandeling' -and $overzicht["B$($vermLine.Substring(1))"].waarde -eq '0.00') "$($overzicht[$zekerLine].waarde) | $($overzicht[$vermLine].waarde)"
 [void](Invoke-Werkmap 'fout' @('-Vingerafdruk', $fpV, '-Pagina', '6', '-WatErStaat', 'open vraag aan de gebruiker', '-Bedrag', '5000', '-Waarom', 'weinig zeker', '-Zekerheid', 'vermoeden', '-Tekst', 'Hoort deze regel bij Post 4.2?'))
 [void](Invoke-Werkmap 'excel' @('-Project', 'TS31-PRO', '-Bestand', $xlsx))
 $cellList = (Invoke-Ps $Lees @($xlsx, '-Json')).out | ConvertFrom-Json
 $vermCell = @($cellList | Where-Object { $_.blad -eq 'Overzicht' -and $_.waarde -match '^Fouten Vermoeden: ' })[0]
 $vermAmount = @($cellList | Where-Object { $_.blad -eq 'Overzicht' -and $_.cel -eq ('B' + $vermCell.cel.Substring(1)) })[0]
 $text = (Invoke-Ps $Lees @($xlsx, '-MaxTekens', '200000')).out
-Test-That 'XLS-01 EXP-16 Overzicht lists the question of an open Vermoeden with its amount' ($vermCell.waarde -match '^Fouten Vermoeden: 2, waarvan 1 open en 1 gesloten' -and $vermAmount.waarde -eq '50.00' -and $text -match 'Hoort deze regel bij Post 4\.2\?') $text
+Test-That 'XLS-01 EXP-16 Overzicht lists the question of an open Vermoeden with its amount' ($vermCell.waarde -match '^Fouten Vermoeden: 4, waarvan 1 open en 3 gesloten' -and $vermAmount.waarde -eq '50.00' -and $text -match 'Hoort deze regel bij Post 4\.2\?') $text
 
 # ---- EXP-14: a Post that is charged later closes its open never-charged Vermoeden at the next nooitbewaar run
 $fpO2 = 'a2' * 32; $fpV2 = 'b2' * 32
@@ -486,6 +489,66 @@ $wv = Get-Json (Invoke-Werkmap 'waarden' @('-Project', $p35))
 [void](Invoke-Werkmap 'koppel' @('-Tabel', 'vorderingsregels', '-Rij', (Get-Id $fpVU '1'), '-Post', (Get-Id $fpSu '1'), '-Door', 'Claude'))
 $r = Invoke-Werkmap 'excel' @('-Project', $p35, '-Bestand', $xlsx35)
 Test-That 'EXP-14 an undated Offerte that a lump covers is still named as undated, and stores nothing' ($r.code -eq 0 -and $r.out -match 'zonder datum' -and $r.out -match 'Offerte Verwarming' -and @(Get-Nooit35 | Where-Object { $_.wat_er_staat -match 'Radiator|Leiding' }).Count -eq 0) (Show $r)
+
+# ---- TASK-89 (EXP-18, DB-09): a close never overwrites an earlier Afhandeling. The user's decision stays whoever closes next
+# (the Expert, the user again, a duplicate close, a page answer); a close of the script itself reopens through fout, as before.
+$add89 = { param($p, $amount) Get-FoutId (Invoke-Werkmap 'fout' @('-Vingerafdruk', $fp79, '-Pagina', $p, '-WatErStaat', "regel op pagina $p dubbel", '-Bedrag', $amount, '-Waarom', 'x', '-Zekerheid', 'vermoeden', '-Tekst', 'Klopt het?')) }
+$d89 = Join-Path $w 'assistent.db'
+$u89 = & $add89 '91' '5100'
+[void](Invoke-Werkmap 'afhandeling' @('-Fout', $u89, '-Afhandeling', 'geen fout, zo afgesproken', '-Door', 'gebruiker'))
+$user89 = 'Antwoord van de gebruiker: geen fout, zo afgesproken'
+$r = Invoke-Werkmap 'afhandeling' @('-Fout', $u89, '-Afhandeling', 'toch een fout: dubbel', '-Vingerafdruk', $fp79, '-Pagina', '91')
+Test-That 'TASK-89 AC1 AC2 an Expert close of a Fout the user closed is refused; his decision stays; the way on is the user with afhandeling -Door gebruiker, no hint to fout' ($r.code -eq 1 -and (Get-Fout79 $u89).afhandeling -ceq $user89 -and $r.out -match 'Niet gedaan' -and $r.out -match 'besliste' -and $r.out -match "afhandeling -Fout $u89 -Afhandeling '<zijn woorden>' -Door 'gebruiker'" -and $r.out -notmatch 'bewaar je met fout') (Show $r)
+$r = Invoke-Werkmap 'afhandeling' @('-Fout', $u89, '-Afhandeling', 'geen fout, zo afgesproken', '-Vingerafdruk', $fp79, '-Pagina', '91')
+Test-That 'TASK-89 AC1 a duplicate close by the Expert (the same words again) is refused too' ($r.code -eq 1 -and (Get-Fout79 $u89).afhandeling -ceq $user89) (Show $r)
+$e89 = & $add89 '92' '5200'
+[void](Invoke-Werkmap 'afhandeling' @('-Fout', $e89, '-Afhandeling', 'geen fout: de regel staat er een keer', '-Vingerafdruk', $fp79, '-Pagina', '92'))
+$exp89 = (Get-Fout79 $e89).afhandeling
+$r = Invoke-Werkmap 'afhandeling' @('-Fout', $e89, '-Afhandeling', 'een andere sluiting', '-Vingerafdruk', $fp79, '-Pagina', '92')
+Test-That 'TASK-89 AC1 a second Expert close is refused: the first stays, and the message names it' ($r.code -eq 1 -and $exp89 -match '^geen fout' -and (Get-Fout79 $e89).afhandeling -ceq $exp89 -and $r.out -match 'al gesloten') (Show $r)
+$r = Invoke-Werkmap 'afhandeling' @('-Fout', $e89, '-Afhandeling', 'Nee, ik wil het toch anders', '-Door', 'gebruiker')
+Test-That 'TASK-89 the user decides: his close replaces an Expert close, and the earlier text stays visible in his Afhandeling' ($r.code -eq 0 -and (Get-Fout79 $e89).afhandeling -ceq "Antwoord van de gebruiker: Nee, ik wil het toch anders (eerdere sluiting: $exp89)") (Show $r)
+# A page answer "nee" on a row that is closed already changes nothing (the page check and the verb guard agree).
+$r = Invoke-Werkmap 'vragen-lezen' @('-Project', 'TS79-PRO', '-Tekst', "F$u89 nee, toch niet")
+Test-That 'TASK-89 AC2 a page answer on a Fout the user closed does not overwrite it' ((Get-Fout79 $u89).afhandeling -ceq $user89 -and $r.out -match 'al beantwoord of gesloten') (Show $r)
+# A question to the user (vraag) that he answered nee: a later Expert close or answer does not replace it.
+$v89 = Get-FoutId (Invoke-Werkmap 'fout' @('-Vingerafdruk', $fp79, '-Pagina', '93', '-WatErStaat', 'korting dubbel op pagina 93', '-Bedrag', '5300', '-Waarom', 'x', '-Zekerheid', 'vermoeden', '-Tekst', 'Zit de korting erin?'))
+[void](& $env:ASSISTENT_SQLITE3 $d89 "UPDATE fouten SET zekerheid = 'vraag' WHERE id = $v89;")
+[void](Invoke-Werkmap 'beantwoord' @('-Fout', $v89, '-Antwoord', 'nee, zit erin'))
+$ans89 = (Get-Fout79 $v89).afhandeling
+$r = Invoke-Werkmap 'afhandeling' @('-Fout', $v89, '-Afhandeling', 'wel een fout', '-Vingerafdruk', $fp79, '-Pagina', '93')
+$r2 = Invoke-Werkmap 'beantwoord' @('-Fout', $v89, '-Antwoord', 'ja')
+Test-That 'TASK-89 AC2 a Fout the user answered nee with beantwoord is neither closed again by the Expert nor answered again' ($ans89 -ceq 'Antwoord van de gebruiker: nee, zit erin' -and $r.code -eq 1 -and $r2.code -eq 1 -and (Get-Fout79 $v89).afhandeling -ceq $ans89 -and (Get-Fout79 $v89).zekerheid -eq 'vraag') "$(Show $r) $(Show $r2)"
+# The script's own close is no decision: found again, the row opens (as before), and then a close works (reopen first, then close).
+$s89 = & $add89 '94' '5400'
+[void](& $env:ASSISTENT_SQLITE3 $d89 "UPDATE fouten SET afhandeling = 'gesloten door het script: test' WHERE id = $s89;")
+$r = Invoke-Werkmap 'afhandeling' @('-Fout', $s89, '-Afhandeling', 'geen fout: de regel staat er een keer', '-Vingerafdruk', $fp79, '-Pagina', '94')
+Test-That 'TASK-89 AC1 a close of a Fout that the script closed is refused too, with the way on (the script reopens it itself)' ($r.code -eq 1 -and (Get-Fout79 $s89).afhandeling -ceq 'gesloten door het script: test' -and $r.out -match 'gesloten door het script') (Show $r)
+[void](Invoke-Werkmap 'fout' @('-Vingerafdruk', $fp79, '-Pagina', '94', '-WatErStaat', "regel op pagina 94 dubbel", '-Bedrag', '5400', '-Waarom', 'x', '-Zekerheid', 'vermoeden', '-Tekst', 'Klopt het?'))
+$r = Invoke-Werkmap 'afhandeling' @('-Fout', $s89, '-Afhandeling', 'geen fout: de regel staat er een keer', '-Vingerafdruk', $fp79, '-Pagina', '94')
+Test-That 'TASK-89 a legit reopen (the Fout found again) and then a close still works' ($r.code -eq 0 -and (Get-Fout79 $s89).afhandeling -match '^geen fout: de regel staat er een keer') (Show $r)
+# The learning step: his decision stays through a re-read of the same Fout; found again it is not reopened.
+[void](Invoke-Werkmap 'fout' @('-Vingerafdruk', $fp79, '-Pagina', '91', '-WatErStaat', "regel op pagina 91 dubbel", '-Bedrag', '5100', '-Waarom', 'x', '-Zekerheid', 'vermoeden', '-Tekst', 'Klopt het?'))
+Test-That 'TASK-89 DB-09 the Fout found again keeps the decision of the user' ((Get-Fout79 $u89).afhandeling -ceq $user89) ''
+$r = Invoke-Werkmap 'bevestig' @('-Fout', $u89, '-Antwoord', 'ja, toch een fout')
+Test-That 'TASK-89 AC2 bevestig on a Vermoeden the user closed is refused: it stays closed and not Zeker' ($r.code -eq 1 -and (Get-Fout79 $u89).afhandeling -ceq $user89 -and (Get-Fout79 $u89).zekerheid -eq 'vermoeden' -and $null -eq (Get-Fout79 $u89).antwoord -and $r.out -match 'gesloten') (Show $r)
+Test-That 'TASK-89 bevestig on a closed Vermoeden names the way on: the user with afhandeling -Door gebruiker, not "open again"' ($r.out -match "afhandeling -Fout $u89 -Afhandeling '<zijn woorden>' -Door 'gebruiker'" -and $r.out -notmatch 'open moet') (Show $r)
+# The user decides: his second close (also the same words) replaces his earlier one, which stays visible.
+$r = Invoke-Werkmap 'afhandeling' @('-Fout', $u89, '-Afhandeling', 'iets anders', '-Door', 'gebruiker')
+Test-That 'TASK-89 the user close replaces his own earlier close; the earlier text stays in the Afhandeling' ($r.code -eq 0 -and (Get-Fout79 $u89).afhandeling -ceq "Antwoord van de gebruiker: iets anders (eerdere sluiting: $user89)") (Show $r)
+# A Zeker Fout that holds the answer of the user (antwoord, no close): an Expert close is refused; the user's own close works.
+$z89 = & $add89 '96' '5600'
+[void](Invoke-Werkmap 'bevestig' @('-Fout', $z89, '-Antwoord', 'ja, het klopt'))
+$r = Invoke-Werkmap 'afhandeling' @('-Fout', $z89, '-Afhandeling', 'geen fout: de regel staat er een keer', '-Vingerafdruk', $fp79, '-Pagina', '96')
+Test-That 'TASK-89 an Expert close of a Zeker Fout that holds the answer of the user is refused with the way on; his answer stays' ($r.code -eq 1 -and $null -eq (Get-Fout79 $z89).afhandeling -and (Get-Fout79 $z89).antwoord -ceq 'ja, het klopt' -and $r.out -match 'antwoord van de gebruiker' -and $r.out -match "-Door 'gebruiker'") (Show $r)
+$r = Invoke-Werkmap 'afhandeling' @('-Fout', $z89, '-Afhandeling', 'toch geen fout', '-Door', 'gebruiker')
+Test-That 'TASK-89 the user may close a Fout he answered himself' ($r.code -eq 0 -and (Get-Fout79 $z89).afhandeling -ceq 'Antwoord van de gebruiker: toch geen fout') (Show $r)
+# bevestig on a Zeker Fout with a close still says "al Zeker" (the closed check is for Vermoeden rows only).
+$r = Invoke-Werkmap 'bevestig' @('-Fout', $z89, '-Antwoord', 'nog eens')
+Test-That 'TASK-89 bevestig on a Zeker Fout that has a close still says it is already Zeker' ($r.code -eq 1 -and $r.out -match 'al Zeker') (Show $r)
+$n89 = & $add89 '95' '5500'
+$r = Invoke-Werkmap 'afhandeling' @('-Fout', $n89, '-Afhandeling', 'geen fout: eerste keer', '-Door', 'gebruiker')
+Test-That 'TASK-89 a first close of an open Fout still works' ($r.code -eq 0 -and (Get-Fout79 $n89).afhandeling -ceq 'Antwoord van de gebruiker: geen fout: eerste keer') (Show $r)
 
 # ---- AC: the texts. In the repository the requirements, glossary and decision are checked too; the public package has only package\.
 $repo = Join-Path $PSScriptRoot '..\..'

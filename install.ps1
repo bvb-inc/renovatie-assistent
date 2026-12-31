@@ -11,6 +11,15 @@ param(
     [string]$Modules = 'utilities'
 )
 $ErrorActionPreference = 'Stop'
+# A closing backslash would escape the closing quote when the path is passed on to another PowerShell (self-test,
+# database): drop it, but keep a drive root such as C:\ as it is.
+function Get-TrimmedWerkmap([string]$path) {
+    $root = [IO.Path]::GetPathRoot($path)
+    $trimmed = $path.TrimEnd('\', '/')
+    if ($trimmed.Length -lt $root.Length) { return $root }
+    return $trimmed
+}
+$Werkmap = Get-TrimmedWerkmap $Werkmap
 $plugin = 'assistent-basis@renovatie-assistent'
 $pluginX = 'assistent-expertise@renovatie-assistent'
 function Stop-Install([string]$message) { Write-Output $message; exit 1 }

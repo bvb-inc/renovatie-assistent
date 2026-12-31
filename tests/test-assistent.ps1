@@ -522,6 +522,27 @@ finally { try { [Console]::InputEncoding = $before } catch { } }
 Test-That 'the test could set a UTF-8 console' $consoleSet
 Test-That 'the script works on a UTF-8 console' ($consoleSet -and $r.code -eq 0 -and $r2.code -eq 0) "code=$($r.code) out=$($r.out) / $($r2.out)"
 
+# ---- TASK-66: a Projectcode that is no file name; a work folder with a link higher up
+# The default report is named 'Rapport <Projectcode>.xlsx', so a code with a slash or backslash is refused at the start.
+Reset-Werkmap
+[void](Invoke-Werkmap 'aanmaken')
+$kc = New-Klant 'Codeklant'
+foreach ($badCode in @('A\B', 'A/B', 'A:B')) {
+    $r = Invoke-Werkmap 'project' @('-Klant', $kc, '-Naam', 'Slechte code', '-Code', $badCode)
+    Test-That "TASK-66 DB-02 a Projectcode '$badCode' is refused with a Dutch line" ($r.code -eq 1 -and $r.out -match '^Niet gedaan: .*Projectcode') "code=$($r.code) out=$($r.out)"
+}
+$r = Invoke-Werkmap 'project' @('-Klant', $kc, '-Naam', 'Goede code', '-Code', 'TS66-ABC')
+Test-That 'TASK-66 DB-02 a plain Projectcode is still fine' ($r.code -eq 0) "code=$($r.code) out=$($r.out) err=$($r.err)"
+# A junction higher up in the path of the work folder is a link too (Test-Link looks only at the last part).
+Reset-Werkmap
+$echt = Join-Path $base 'echt'
+[void][IO.Directory]::CreateDirectory((Join-Path $echt 'werk'))
+$hoog = Join-Path $base 'hoog'
+[void](New-Item -ItemType Junction -Path $hoog -Target $echt)
+$r = Invoke-Assistent @('aanmaken', '-Werkmap', (Join-Path $hoog 'werk'))
+Test-That 'TASK-66 GRD-04 a work folder under a junction is refused, and no database is made' ($r.code -eq 1 -and $r.out -match '^Niet gedaan' -and -not [IO.File]::Exists((Join-Path $echt 'werk\assistent.db'))) "code=$($r.code) out=$($r.out)"
+[IO.Directory]::Delete($hoog)
+
 if ([IO.Directory]::Exists($base)) { [IO.Directory]::Delete($base, $true) }
 "$fail failed"
 if ($fail) { exit 1 }

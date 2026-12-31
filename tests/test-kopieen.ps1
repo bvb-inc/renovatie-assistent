@@ -85,6 +85,11 @@ foreach ($nr in @('7', '7.1', '7.2', '8')) {
 Test-That 'setup: the Offerte is stored' ($ro.code -eq 0) (Show $ro)
 $r = Invoke-Excel $pc
 Test-That 'setup: excel runs' ($r.code -eq 0) (Show $r)
+# TASK-63 (a): a copy path never names the database or one of its side files (Get-WorkProblem steering list)
+foreach ($side in @('assistent.db', 'assistent.db-journal', 'assistent.db-wal', 'assistent.db-shm')) {
+    $r = Invoke-Werkmap 'document' @('-Project', $pc, '-Vingerafdruk', ('ab' * 32), '-Kopie', $side)
+    Test-That "TASK-63: a copy named $side is refused (Claude steers it)" ($r.code -eq 1 -and $r.out -match 'die Claude stuurt') (Show $r)
+}
 
 # ---- EXP-10 / EXP-14: one row per fact across the copies, naming every copy
 $kim = @(Get-Fouten $pc | Where-Object { $_.wat_er_staat -like 'Aangerekend bedrag wijkt af van de Post: Kimblokken*' })

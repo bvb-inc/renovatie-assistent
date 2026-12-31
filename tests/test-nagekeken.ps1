@@ -111,7 +111,8 @@ Test-That 'TASK-55 EXP-19 AC2 the answer of the user to a Vermoeden (bevestig, w
 [void](Invoke-Db "UPDATE fouten SET bedrag_cent = 380000 WHERE id = $fid;")
 $r = Close-Doc $fpR
 Test-That 'setup: with the amount of the gap the Fout covers it again and the Document closes' ($r.code -eq 0 -and (Test-Marked $fpR)) (Show $r)
-$r = Invoke-Werkmap 'afhandeling' @('-Fout', $fid, '-Afhandeling', 'De Expert trekt dit in: het totaal is juist', '-Vingerafdruk', $fpR, '-Pagina', '1')
+# TASK-66: the Fout holds the answer of the user (bevestig above), so only the user closes it (TASK-89: a close of the Expert never replaces his answer).
+$r = Invoke-Werkmap 'afhandeling' @('-Fout', $fid, '-Afhandeling', 'De gebruiker trekt dit in: het totaal is juist', '-Door', 'gebruiker')
 Test-That 'TASK-55 EXP-19 AC2 a Fout that is withdrawn or handled (afhandeling) reopens its Document' ($r.code -eq 0 -and -not (Test-Marked $fpR) -and -not (Test-Marked $fpO) -and (Test-Marked $fpB)) (Show $r)
 [void](Invoke-Db "UPDATE fouten SET afhandeling = NULL WHERE id = $fid;")
 $r = Close-Doc $fpR

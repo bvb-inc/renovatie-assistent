@@ -51,7 +51,10 @@ $cases = @(
     @{ n='copy to a .lnk file';         a=@('kopieer', "$h\offerte.pdf", "$w\sub\x.lnk"); code=1; check={ -not [IO.File]::Exists("$w\sub\x.lnk") } }
     @{ n='rename to desktop.ini';       a=@('hernoem', "$w\a.pdf", 'Desktop.ini'); code=1; check={ [IO.File]::Exists("$w\a.pdf") } }
     @{ n='copy to the database name';      a=@('kopieer', "$h\offerte.pdf", "$w\sub\assistent.db"); code=1; check={ -not [IO.File]::Exists("$w\sub\assistent.db") } }
-    @{ n='copy to a .website file';     a=@('kopieer', "$h\offerte.pdf", "$w\sub\x.WEBSITE"); code=1; check={ -not [IO.File]::Exists("$w\sub\x.WEBSITE") } }
+    @{ n='copy to the database -journal name'; a=@('kopieer', "$h\offerte.pdf", "$w\sub\assistent.db-journal"); code=1; check={ -not [IO.File]::Exists("$w\sub\assistent.db-journal") } }
+    @{ n='copy to the database -wal name';     a=@('kopieer', "$h\offerte.pdf", "$w\sub\assistent.db-wal"); code=1; check={ -not [IO.File]::Exists("$w\sub\assistent.db-wal") } }
+    @{ n='copy to the database -shm name';     a=@('kopieer', "$h\offerte.pdf", "$w\sub\assistent.db-shm"); code=1; check={ -not [IO.File]::Exists("$w\sub\assistent.db-shm") } }
+    @{ n='copy to a .website file';    a=@('kopieer', "$h\offerte.pdf", "$w\sub\x.WEBSITE"); code=1; check={ -not [IO.File]::Exists("$w\sub\x.WEBSITE") } }
     @{ n='stops at the first refused step'; a=@('kopieer', "$h\offerte.pdf", "$w\a.pdf", 'map', "$w\later"); code=1; check={ -not [IO.Directory]::Exists("$w\later") -and (Get-Text "$w\a.pdf") -eq 'kopie-a' } }
     # Never overwrite
     @{ n='copy onto an existing file';  a=@('kopieer', "$h\offerte.pdf", "$w\a.pdf"); code=1; check={ (Get-Text "$w\a.pdf") -eq 'kopie-a' } }
@@ -107,6 +110,17 @@ Test-That 'work folder that does not exist' ($r.code -eq 1 -and -not [IO.Directo
 $r = Invoke-Schrijf @('map', "$w\x")
 Test-That 'no work folder given' ($r.code -eq 1 -and -not [IO.Directory]::Exists("$w\x"))
 
+# TASK-66 (TASK-17 note): assistent.ps1 keeps its own copy of the rule of this script (the plugins install apart). The parts of the
+# rule that are plain text must stay the same in both: the names that steer Claude, the files that make Windows contact a server,
+# and what counts as a full path. A change to one that does not reach the other fails here.
+$other = Join-Path $PSScriptRoot '..\plugins\assistent-expertise\scripts\assistent.ps1'
+$mine = [IO.File]::ReadAllText($Script); $theirs = [IO.File]::ReadAllText($other)
+function Get-RulePart([string]$text, [string]$pattern) { $m = [regex]::Match($text, $pattern); if ($m.Success) { return $m.Value.Trim() } else { return $null } }
+foreach ($part in @(@('the names that steer Claude', '(?m)^\$steering = .*$'), @('the files that make Windows contact a server', '(?m)^\$contactFiles = .*$'),
+        @('Test-FullPath', '(?s)function Test-FullPath\(.*?\r?\n\}'))) {
+    $a = Get-RulePart $mine $part[1]; $b = Get-RulePart $theirs $part[1]
+    Test-That "TASK-66 GRD-04 $($part[0]) is the same in schrijf.ps1 and assistent.ps1" ($a -and $a -ceq $b)
+}
 foreach ($j in @("$w\koppeling", "$w\p\link", "$base\werkmap-link", "$w\q\link")) { if ([IO.Directory]::Exists($j)) { [IO.Directory]::Delete($j) } }
 [IO.Directory]::Delete($base, $true)
 "$fail failed"
