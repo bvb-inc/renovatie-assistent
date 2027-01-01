@@ -247,6 +247,42 @@ $r = Save-Lezing (Lez $fpW @((LnV 'Wc' 50000), (LnV 'Douche' 30000))) @('-TeltNi
 $r = Save-Lezing (Lez $fpW @((LnV 'Douche' 30000), (LnV 'Afvoer wc-pot en Wc-borstel' 50000))) @('-TeltNietOp')
 $her = @(Get-Her $fpW)
 Test-That 'TASK-76 EXP-18 a text that holds the old one only inside its words is not the same line: regel weg' ($her.Count -eq 1 -and $her[0] -eq 'Herlezing: regel weg: Wc') ($her -join "`n")
+
+# TASK-116: a re-read that writes "group: text" (colon) is the same line too, in both directions; a real dropped line stays a Vermoeden.
+$fpC = New-Doc
+$r = Save-Lezing (Lez $fpC @((LnV 'Schilderwerk Muren' 120000), (LnV 'Kelder: Plafonds' 150000), (LnV 'Deuren' 70000))) @('-TeltNietOp')
+$r = Save-Lezing (Lez $fpC @((LnV 'Kelder: Schilderwerk Muren' 120000), (LnV 'Plafonds' 150000), (LnV 'Deuren' 70000))) @('-TeltNietOp')
+Test-That 'TASK-116 AC1 a re-read that moves the group into the line text with a colon (and one that drops it) raises no Vermoeden' ($r.code -eq 0 -and (Get-HerOpen $fpC) -eq 0) "$(Show $r) / $((Get-Her $fpC) -join "`n")"
+$r = Save-Lezing (Lez $fpC @((LnV 'Kelder: Schilderwerk Muren' 120000), (LnV 'Plafonds' 150000))) @('-TeltNietOp')
+$her = @(Get-Her $fpC)
+Test-That 'TASK-116 AC2 a really dropped line in the same Document still gives its regel weg Vermoeden' ($her.Count -eq 1 -and $her[0] -eq 'Herlezing: regel weg: Deuren') ($her -join "`n")
+$fpD = New-Doc
+$r = Save-Lezing (Lez $fpD @((LnV 'Wc' 50000))) @('-TeltNietOp')
+$r = Save-Lezing (Lez $fpD @((LnV 'Afvoer: Wc' 50000 '2100'))) @('-TeltNietOp')
+$her = @(Get-Her $fpD)
+Test-That 'TASK-116 EXP-18 a line regrouped with a colon keeps its row, so the field check runs: one regel gewijzigd, not regel weg' ($her.Count -eq 1 -and $her[0] -match '^Herlezing: regel gewijzigd \(oud btw 6,00%.*; nu btw 21,00%\)') ($her -join "`n")
+# Review round 1, point 1: a prefix with an option word never pairs, in both directions.
+$fpO1 = New-Doc
+$r = Save-Lezing (Lez $fpO1 @((LnV 'Optie: Deuren' 70000))) @('-TeltNietOp')
+$r = Save-Lezing (Lez $fpO1 @((LnV 'Deuren' 70000))) @('-TeltNietOp')
+$her = @(Get-Her $fpO1)
+Test-That 'TASK-116 EXP-18 a line read again without its option prefix is a dropped line: regel weg' ($her.Count -eq 1 -and $her[0] -eq 'Herlezing: regel weg: Optie: Deuren') ($her -join "`n")
+$fpO2 = New-Doc
+$r = Save-Lezing (Lez $fpO2 @((LnV 'Deuren' 70000))) @('-TeltNietOp')
+$r = Save-Lezing (Lez $fpO2 @((LnV 'Alternatief: Deuren' 70000))) @('-TeltNietOp')
+$her = @(Get-Her $fpO2)
+Test-That 'TASK-116 EXP-18 a line read again with an option prefix is another line: regel weg' ($her.Count -eq 1 -and $her[0] -eq 'Herlezing: regel weg: Deuren') ($her -join "`n")
+# Point 2: a total whose group name moved from the label to the postgroep with a colon is the same total; an option prefix is not.
+$fpK1 = New-Doc
+$r = Save-Lezing (LezT $fpK1 @((LnG 'Werk' 50000 'A')) @((TotG 'Vloeren: Gelijkvloers' 651786))) @('-TeltNietOp')
+$r = Save-Lezing (LezT $fpK1 @((LnG 'Werk' 50000 'A')) @((TotG 'Gelijkvloers' 651786 'Vloeren: Gelijkvloers'))) @('-TeltNietOp')
+$her = @(Get-Her $fpK1)
+Test-That 'TASK-116 EXP-18 a total whose group name moved from label to postgroep with a colon raises no row totaal weg' ($her.Count -eq 0) ($her -join "`n")
+$fpK2 = New-Doc
+$r = Save-Lezing (LezT $fpK2 @((LnG 'Werk' 50000 'A')) @((TotG 'Optie: Gelijkvloers' 651786))) @('-TeltNietOp')
+$r = Save-Lezing (LezT $fpK2 @((LnG 'Werk' 50000 'A')) @((TotG 'Gelijkvloers' 651786 'Optie: Gelijkvloers'))) @('-TeltNietOp')
+$her = @(Get-Her $fpK2)
+Test-That 'TASK-116 EXP-18 a total with an option prefix in its postgroep is not the same total: row totaal weg' ($her.Count -eq 1 -and $her[0] -match '^Herlezing: totaal weg: ') ($her -join "`n")
 $fpP = New-Doc
 $r = Save-Lezing (Lez $fpP @((LnV 'Schilderwerk - Plafonds' 150000))) @('-TeltNietOp')
 $r = Save-Lezing (Lez $fpP @((LnV 'Ramen' 10000))) @('-TeltNietOp')

@@ -114,7 +114,7 @@ Test-That 'TASK-100 AC1 excel says how many questions it stored' ($r.out -match 
 $ov = Read-Overzicht
 Test-That 'TASK-100 AC1 the Excel Overzicht lists each open question with its text and the number of its Fout, and counts them apart' (
     $ov -match 'Open vraag: Vordering 1[^<]*Minder werk[^<]*beantwoord -Fout \d+ ' -and $ov -match 'Open vraag: Vordering 1[^<]*Klein werk' -and $ov -match 'Open vraag: Vordering 1[^<]*Derde werk' -and
-    $ov -match 'Vragen aan de gebruiker[^<]*: 3, waarvan 3 open') ''
+    $ov -match 'Vragen: 3, waarvan 3 open' -and $ov -notmatch 'Vragen aan de gebruiker') ''
 $ids = ($low | ForEach-Object { $_.id } | Sort-Object) -join ','
 $r = Invoke-Excel $pc
 $low2 = @(Get-Row $pc 'Aangerekend bedrag wijkt af van de Post:*' | Where-Object { $_.wat_er_staat -match 'Minder werk|Klein werk|Derde werk' })
@@ -146,7 +146,7 @@ $rtwice = Invoke-Werkmap 'beantwoord' @('-Fout', $fMin, '-Antwoord', 'nee')
 Test-That 'TASK-100 AC4 an answered question cannot be answered again, and a Zeker Fout is never changed by it' (
     $rtwice.code -ne 0 -and @(Get-Fouten $pc | Where-Object { [string]$_.id -eq [string]$fMin })[0].zekerheid -eq 'zeker') (Show $rtwice)
 $ov = Read-Overzicht
-Test-That 'TASK-100 AC4 the Excel still shows the answered and the closed question (Fouten sheet) and counts the open ones only' ($ov -match 'Vragen aan de gebruiker[^<]*: 2, waarvan 1 open' -and $ov -match 'Open vraag: Vordering 1[^<]*Derde werk' -and $ov -notmatch 'Open vraag: Vordering 1[^<]*Klein werk') ''
+Test-That 'TASK-100 AC4 the Excel still shows the answered and the closed question (Fouten sheet) and counts the open ones only' ($ov -match 'Vragen: 2, waarvan 1 open' -and $ov -match 'Open vraag: Vordering 1[^<]*Derde werk' -and $ov -notmatch 'Open vraag: Vordering 1[^<]*Klein werk') ''
 
 # ---- the line is right again: the open question closes by itself; wrong again, the same row opens again
 $pc2 = 'TS100-CLS'

@@ -880,6 +880,34 @@ $r = Invoke-Werkmap 'controle' @('-Project', 'TS97-RP')
 $rp = @(Get-Script97 'TS97-RP')
 Test-That 'TASK-97 round 1 a price comparison keeps its reading problem (group total with no lines under its postgroep) but gets no end total or plain total gap' (
     $r.out -match 'leesprobleem' -and $r.out -notmatch 'eindtotaal klopt niet' -and $r.out -notmatch 'telt niet op' -and $rp.Count -eq 1 -and $rp[0].wat_er_staat -match '^Groepstotaal') "$(Show $r) $($rp | ConvertTo-Json -Compress)"
+
+# TASK-115 AC3 (LZR-01, LZR-03, EXP-18): a group total is held against the lines of its own postgroep only, matched on the
+# whole name (case and outer spaces aside). A re-read in release run 31 Dec printed 'Vloeren - Gelijkvloers' (with a dash) but
+# stored the group total as 'Vloeren Gelijkvloers' (no dash) and its lines under 'Vloeren' only. The two spellings are not the
+# same postgroep: the lines count 0,00. Made-up amounts: two floor lines of 100,00 and 50,00, their group total 150,00.
+$p115 = 'TS115-STR'
+[void](Invoke-Werkmap 'project' @('-Klant', $k, '-Naam', 'Streepje', '-Code', $p115))
+function New-Dash115([string]$fp, [string]$linesGroup, [string]$totalGroup) {
+    return "{ `"vingerafdruk`": `"$fp`", `"posten`": [ { `"pagina`": 1, `"nummer`": `"1`", `"tekst`": `"Tegels`", `"prijs_cent`": 10000, `"btw_bp`": 600, `"postgroep`": `"$linesGroup`" },
+      { `"pagina`": 1, `"nummer`": `"2`", `"tekst`": `"Plint`", `"prijs_cent`": 5000, `"btw_bp`": 600, `"postgroep`": `"$linesGroup`" } ],
+      `"totalen`": [ { `"pagina`": 1, `"label`": `"Vloeren - Gelijkvloers`", `"postgroep`": `"$totalGroup`", `"gedrukt_cent`": 15000 }, { `"pagina`": 1, `"label`": `"Excl. btw`", `"gedrukt_cent`": 15000 } ] }"
+}
+$fpD1 = 'a115' * 16; New-Doc $fpD1 $p115
+$r = Save-Lezing (New-Dash115 $fpD1 'Vloeren - Gelijkvloers' 'vloeren - gelijkvloers ')
+Test-That 'TASK-115 AC3 control: the same postgroep in another case and with a trailing space matches its lines (150,00): stored, telt op' ($r.code -eq 0 -and $r.out -match 'telt op') (Show $r)
+$fpD2 = 'b115' * 16; New-Doc $fpD2 $p115
+$r = Save-Lezing (New-Dash115 $fpD2 'Vloeren - Gelijkvloers' 'Vloeren Gelijkvloers')
+Test-That 'TASK-115 AC3 the group total check does NOT match the postgroep without the dash to its lines with the dash: refused, the lines count 0' (
+    $r.code -eq 1 -and $r.out -match "Niet opgeslagen: telt niet op\. pagina 1, 'Vloeren - Gelijkvloers': gedrukt 15000, regels 0, verschil 15000") (Show $r)
+$fpD3 = 'c115' * 16; New-Doc $fpD3 $p115
+$r = Save-Lezing (New-Dash115 $fpD3 'Vloeren' 'Vloeren Gelijkvloers')
+Test-That 'TASK-115 AC3 the run shape (lines under the head group Vloeren, total without the dash) is refused the same way: no spelling rule can match it' (
+    $r.code -eq 1 -and $r.out -match "'Vloeren - Gelijkvloers': gedrukt 15000, regels 0, verschil 15000") (Show $r)
+[void](Save-Lezing (New-Dash115 $fpD3 'Vloeren' 'Vloeren Gelijkvloers') @('-TeltNietOp'))
+[void](Invoke-Werkmap 'excel' @('-Project', $p115, '-Bestand', (Join-Path $w 'Rapport115.xlsx')))
+$g115 = @(Get-Fouten $p115 | Where-Object { $_.document -eq $fpD3 -and $_.wat_er_staat -match '^Groepstotaal klopt niet met zijn regels: Vloeren - Gelijkvloers 150,00' })
+Test-That 'TASK-115 AC3 stored with the mark, excel raises one open Vermoeden of 150,00 that asks to read again (as in the run)' (
+    $g115.Count -eq 1 -and $g115[0].zekerheid -eq 'vermoeden' -and $g115[0].bedrag_cent -eq 15000 -and -not $g115[0].afhandeling -and $g115[0].vraag -match 'Lees het Document eerst opnieuw') ($g115 | ConvertTo-Json -Compress)
 if ([IO.Directory]::Exists($base)) { [IO.Directory]::Delete($base, $true) }
 "$fail failed"
 if ($fail) { exit 1 }

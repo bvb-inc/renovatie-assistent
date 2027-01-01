@@ -1301,10 +1301,18 @@ INSERT INTO temp.herlezing_nieuw (pagina, wat, bedrag, juiste, waarom, vraag)
 }
 # TASK-76, EXP-18: a new reading often regroups (run t67-r2: "Schilderwerk - Muren" read again as "Kelder - Schilderwerk - Muren", the
 # group name moved into the text, same page and amount). Two texts are the same line when they are equal or one is the other with
-# whole parts in front of it ("<part> - <text>"); a text inside another word ("Wc" in "Wc-borstel") is not. Get-PairSql pairs them
+# whole parts in front of it ("<part> - <text>" or, TASK-116, "<part>: <text>"); a text inside another word ("Wc" in "Wc-borstel") is not. Get-PairSql pairs them
 # (same page and amount, in their order), so the line keeps its row and the field check runs; any other change stays a Vermoeden.
 function Get-SameLineSql([string]$a, [string]$b) {
-    return "($a <> '' AND $b <> '' AND ($a = $b OR substr($b, -length($a) - 3) = ' - ' || $a OR substr($a, -length($b) - 3) = ' - ' || $b))"
+    return "($a <> '' AND $b <> '' AND ($a = $b OR substr($b, -length($a) - 3) = ' - ' || $a OR substr($a, -length($b) - 3) = ' - ' || $b OR $(Get-ColonTailSql $b $a) OR $(Get-ColonTailSql $a $b)))"
+}
+# TASK-116: the one list of option words (also the Regelcontrole check, $optieWoorden). The SQL form is for sqlite3's regexp: the same
+# words, lower case, with a non-letter before and after.
+$optieKern = 'opties?|optione(el|le)|alternatie(f|ven)|variant(e|en)?|var\.?|niet inbegrepen|pro memorie|p\.\s?m\.'
+$optieSqlRegex = '(^|[^a-z0-9])(' + $optieKern + ')([^a-z0-9]|$)'
+# TASK-116, EXP-18: $long is "<prefix>: <short>" and the prefix holds no option word ("Optie: Deuren" is another line than "Deuren").
+function Get-ColonTailSql([string]$long, [string]$short) {
+    return "(substr($long, -length($short) - 2) = ': ' || $short AND lower(substr($long, 1, length($long) - length($short) - 2)) NOT REGEXP '$optieSqlRegex')"
 }
 # TASK-60, EXP-18, EXP-19: a line that still pairs but has another VAT, discount, share, meegeteld or soort is one Vermoeden too, with all
 # its old values and the changed new ones: "Herlezing: regel gewijzigd (oud btw 21,00%, korting geen, meegeteld ja, soort offerte; nu btw 6,00%): 9.1 Dakwerk".
@@ -1389,7 +1397,7 @@ INSERT INTO temp.herlezing_nieuw (pagina, wat, bedrag, waarom, vraag)
 # TASK-84, EXP-18: the name key of a printed total (alias $a). A re-read may move the group name from the label ("Vloeren - Gelijkvloers")
 # to the postgroep (label "Gelijkvloers", postgroep "Vloeren - Gelijkvloers"): when the label is a whole " - " tail of the postgroep, the key
 # (or equal to it, the t67-r3 old form) is the postgroep, else the label; such a total has no group key. Counted on page + amount + name (+ group).
-function Get-TotalMovedSql([string]$a) { return "($a.label <> '' AND coalesce($a.postgroep, '') <> '' AND ($a.postgroep = $a.label OR substr($a.postgroep, -length($a.label) - 3) = ' - ' || $a.label))" }
+function Get-TotalMovedSql([string]$a) { return "($a.label <> '' AND coalesce($a.postgroep, '') <> '' AND ($a.postgroep = $a.label OR substr($a.postgroep, -length($a.label) - 3) = ' - ' || $a.label OR $(Get-ColonTailSql "$a.postgroep" "$a.label")))" }
 function Get-TotalNameSql([string]$a) { return "(CASE WHEN $(Get-TotalMovedSql $a) THEN $a.postgroep ELSE $a.label END)" }
 function Get-TotalGroupSql([string]$a) { return "(CASE WHEN $(Get-TotalMovedSql $a) THEN NULL ELSE $a.postgroep END)" }
 function Get-DroppedSql([long]$docId) {
@@ -4473,7 +4481,7 @@ function Get-PostBuitenTotaal($w) {
 # The Vermoeden question names each Vordering line that charges it: linked to its chain (Get-TopPost) or, unlinked,
 # of the same name. Save-RegelVermoedens links the row with the Vordering row of a linked line; the Vordering row stays (the money is
 # charged there). Expert cover: same page and amount, and a word of the Post (his own wording, t67-r3 plinten).
-$optieWoorden = '(?i)\b(opties?|optione(el|le)|alternatie(f|ven)|variant(e|en)?|var\.?|niet inbegrepen|pro memorie|p\.\s?m\.)(?![\p{L}\p{N}])'
+$optieWoorden = '(?i)\b(' + $optieKern + ')(?![\p{L}\p{N}])'
 function Get-PostAantal($p) {
     $m = [regex]::Match([string]$p.hoeveelheid, '^\s*(\d+(?:[.,]\d+)*)')
     if (-not $m.Success) { return $null }
@@ -5123,8 +5131,8 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
     Add-Rij $overzicht @((New-XlText "$left regels niet meegeteld, zie Posten"))
     if ($zonder -gt 0) { Add-Rij $overzicht @((New-XlText "$zonder regel(s) zonder post, zie Posten")) }
     $openVragen = @($expertVragen | Where-Object { $null -eq $_.antwoord })
-    if ($openVragen.Count -gt 0) {
-        Add-Rij $overzicht @((New-XlText "$($openVragen.Count) open vragen (geen Fout; het grootste bedrag eerst):" 'kop'))
+    if ($expertVragen.Count -gt 0) {
+        Add-Rij $overzicht @((New-XlText "Regelvragen van de Expert (geen Fout): $($expertVragen.Count), waarvan $($openVragen.Count) open (het grootste bedrag eerst):" 'kop'))
         foreach ($q in $openVragen) { Add-Rij $overzicht @((New-XlText "Open vraag: $($q.vraag)"), $(if ($null -ne $q.bedrag_cent) { New-XlCent ([long]$q.bedrag_cent) })) }
     }
     $niet = $null
@@ -5207,7 +5215,7 @@ SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT json_object('id', 
     }
     if ($asking.Count -gt 0) {
         $askingSum = [long]0; foreach ($f in $askingOpen) { if ($null -ne $f.bedrag_cent) { $askingSum += [long]$f.bedrag_cent } }
-        Add-Rij $overzicht @((New-XlText "Vragen aan de gebruiker (ja wordt een Zekere Fout, nee sluit): $($asking.Count), waarvan $($askingOpen.Count) open en $($asking.Count - $askingOpen.Count) beantwoord of gesloten (zie Fouten)" 'kop'), (New-XlCent $askingSum 'vetbedrag'))
+        Add-Rij $overzicht @((New-XlText "Vragen: $($asking.Count), waarvan $($askingOpen.Count) open (zie Fouten)" 'kop'), (New-XlCent $askingSum 'vetbedrag'))
         foreach ($f in @($askingOpen | Sort-Object { $null -eq $_.bedrag_cent }, { -[Math]::Abs([long]$_.bedrag_cent) }, { [long]$_.id })) {
             Add-Rij $overzicht @((New-XlText "Open vraag: $(([string]$f.vraag).Replace('<dit nummer>', [string]$f.id))"), $(if ($null -ne $f.bedrag_cent) { New-XlCent ([long]$f.bedrag_cent) }))
         }
@@ -7488,7 +7496,7 @@ COMMIT;
             $why = foreach ($p in $blocking) {
                 "- $($p.tekst)" + $(if (@($p.items).Count -gt 0) { ' (' + (@($p.items | Select-Object -First 5) -join '; ') + $(if (@($p.items).Count -gt 5) { "; en $(@($p.items).Count - 5) meer" } else { '' }) + ')' } else { '' })
             }
-            Stop-Assistent ("Niet gedaan: dit Document is niet af te sluiten, want:`n" + ($why -join "`n") + "`nDoe die controles eerst; zeg dan nagekeken opnieuw. Een regel zonder post: koppel de regel aan zijn post, of stel een vraag over deze regel. Een totaal dat niet klopt: bewaar het als Fout of Vermoeden, met zijn pagina en zijn verschil als bedrag.")
+            Stop-Assistent ("Niet gedaan: dit Document is niet af te sluiten, want:`n" + ($why -join "`n") + "`nDoe die stappen eerst; zeg dan nagekeken opnieuw. Een regel zonder post: koppel de regel aan zijn post, of stel een vraag over deze regel. Een totaal dat niet klopt: bewaar het als Fout of Vermoeden, met zijn pagina en zijn verschil als bedrag.")
         }
         # TASK-69: the check and the mark are not one database call, so a change that lands between them must not leave a false mark:
         # the mark is set, and the check runs once more. A change after the mark clears it by the triggers; one before it shows now.

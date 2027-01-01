@@ -185,7 +185,8 @@ $xlsx = Join-Path $w 'rapport.xlsx'
 $r = Invoke-Werkmap 'excel' @('-Project', 'PH7-TES', '-Bestand', $xlsx)
 $text = (Invoke-File $lees @($xlsx, '-MaxTekens', '200000')).out
 Test-That 'EXP-12 Excel: a line without its Post and with an open question shows "open vraag", not as a Fout' ($r.code -eq 0 -and $text -match '(?m)^.*Tegelwerk.*zonder post.*open vraag.*$' -and $text -notmatch '(?s)Blad 5: Fouten.*Tegelwerk') (Show $r)
-Test-That 'EXP-12 Excel: Overzicht names each open question' ($text -match '(?s)Blad 1: Overzicht.*2 open vragen.*Welk btw-tarief geldt.*Blad 2') (Show $r)
+Test-That 'EXP-12 Excel: Overzicht names each open question' ($text -match '(?s)Blad 1: Overzicht.*Welk btw-tarief geldt.*Blad 2') (Show $r)
+Test-That 'TASK-118 AC2 Overzicht row of the Expert line questions reads "Regelvragen van de Expert (geen Fout): n, waarvan k open"' ($text -match '(?s)Blad 1: Overzicht.*Regelvragen van de Expert \(geen Fout\): 2, waarvan 2 open.*Blad 2' -and $text -notmatch 'open vragen \(geen Fout') (Show $r)
 $r = Invoke-Werkmap 'beantwoord' @('-Vraag', $id, '-Antwoord', 'weet niet')
 $list = Read-Json (Invoke-Werkmap 'vragen' @('-Project', 'PH7-TES'))
 Test-That 'EXP-02 weet niet closes the question' ($r.code -eq 0 -and @($list | Where-Object { $_.soort -eq 'expert' }).Count -eq 1) (Show $r)
@@ -194,6 +195,13 @@ Test-That 'EXP-02 an answered question is never asked again: the script gives th
 [void](Invoke-Werkmap 'excel' @('-Project', 'PH7-TES', '-Bestand', $xlsx))
 $text = (Invoke-File $lees @($xlsx, '-MaxTekens', '200000')).out
 Test-That 'EXP-02 Excel: after weet niet the line shows "zonder post" with the answer' ($text -match '(?m)^.*Tegelwerk.*zonder post.*weet niet.*$' -and $text -notmatch '(?m)^.*Tegelwerk.*open vraag.*$') (Show @{ code = 0; out = $text; err = '' })
+Test-That 'TASK-118 AC2 after one answer the row reads "Regelvragen van de Expert (geen Fout): 2, waarvan 1 open"' ($text -match 'Regelvragen van de Expert \(geen Fout\): 2, waarvan 1 open') (Show @{ code = 0; out = $text; err = '' })
+$lastQ = @(@($list | Where-Object { $_.soort -eq 'expert' })[0].id)[0]
+[void](Invoke-Werkmap 'beantwoord' @('-Vraag', [string]$lastQ, '-Antwoord', 'weet niet'))
+[void](Invoke-Werkmap 'excel' @('-Project', 'PH7-TES', '-Bestand', $xlsx))
+$text = (Invoke-File $lees @($xlsx, '-MaxTekens', '200000')).out
+Test-That 'TASK-118 AC2 when every line question is answered the row stays, like the Zeker row: "waarvan 0 open"' ($text -match 'Regelvragen van de Expert \(geen Fout\): 2, waarvan 0 open') (Show @{ code = 0; out = $text; err = '' })
+[void](& $env:ASSISTENT_SQLITE3 (Join-Path $w 'assistent.db') "UPDATE vragen SET antwoord = NULL WHERE id = $lastQ;")
 $r = Invoke-Werkmap 'koppel' @('-Tabel', 'vorderingsregels', '-Rij', [string]@($regels | Where-Object { $_.tekst -eq 'Tegels badkamer' })[0].id, '-Post', [string]$postenO[0].id, '-Door', 'Claude')
 [void](Invoke-Werkmap 'excel' @('-Project', 'PH7-TES', '-Bestand', $xlsx))
 $text = (Invoke-File $lees @($xlsx, '-MaxTekens', '200000')).out

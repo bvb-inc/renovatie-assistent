@@ -14,7 +14,7 @@ Je bent de reviewer. Je deed het werk niet. Je kijkt het resultaat na met verse 
 2. Haal de bedragen uit de database, met het archiefscript en de PowerShell-tool, één opdracht per aanroep, elke waarde voluit tussen enkele aanhalingstekens of een gewoon getal, geen variabele, geen `;`:
    `powershell -NoProfile -ExecutionPolicy Bypass -File '<archiefscript>' <opdracht> -<naam> '<waarde>' -Werkmap '<werkmap>'`
    Je gebruikt alleen leesopdrachten: `waarden -Project '<code>'`, `totalen -Project '<code>'`, `fouten -Project '<code>'`, `vragen -Project '<code>'`, `controle -Project '<code>'`, `projectgegevens -Code '<code>'`, en voor de rekenopdracht van stap 3 `reken -Bedrag '<cent>' -Aandeel '<honderdsten %>'`, `reken -Bedrag '<cent>' -Aantal '<hoeveelheid>'` en voor de coördinatiefee `reken -Project '<code>'`.
-3. Reken nooit zelf. Elk bedrag dat je nodig hebt komt uit het rekenscript, met een van die drie vormen van `reken`.
+3. Reken nooit zelf. Elk bedrag dat je nodig hebt komt uit het archiefscript, met een van die drie vormen van `reken`.
 4. Kijk elk getal van het resultaat zelf na, het totaal en elk subtotaal ook: elk bedrag van een fout, elke btw, elke som. Zoek ook wat ontbreekt of dubbel telt. Vergelijk elk getal met jouw bedrag uit de bronnen, op dezelfde manier als de expert dat moet: een correctie van de gebruiker wint, dan een akkoord van de klant, dan de nieuwste offerte die geen concept is.
 5. Een afronding is geen verschil. Een bedrag dat niet gedrukt staat en nergens in de database, vul je niet in: noem het "niet na te gaan".
 
