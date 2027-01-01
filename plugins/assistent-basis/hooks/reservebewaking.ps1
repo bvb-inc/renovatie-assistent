@@ -1,7 +1,7 @@
 # Reserve guard (GRD-13). The install copies this file into the work folder (.claude\reservebewaking.ps1) and registers
-# it in the work folder's local settings file, next to its two allow rules (all PowerShell, edits in the work folder).
-# Those rules are safe only with the package guard. If the package is switched off or removed, its guard no longer
-# runs, but the rules stay; then this file asks before every PowerShell call and every file edit.
+# it in the work folder's local settings file. The install writes no allow rule (TASK-119), but an older install's
+# rules, a rule the user added or a permission mode can still let PowerShell or an edit run. If the package is
+# switched off or removed, its guard no longer runs; then this file asks before every PowerShell call and every edit.
 # It says nothing only when all of this holds, so the package guard alone decides and there is never a second question:
 # the package is installed for this work folder (or the user), switched on (exactly true, under its exact name, in the
 # settings that win: local over project over user), its guard is there, and the package's start hook left its mark

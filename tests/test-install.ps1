@@ -9,6 +9,8 @@ $real = @('settings.json', 'CLAUDE.md', 'plugins\installed_plugins.json') | ForE
 function Get-Prints { $real | ForEach-Object { if (Test-Path $_) { (Get-FileHash -LiteralPath $_).Hash } else { 'none' } } }
 $before = Get-Prints
 $env:CLAUDE_CONFIG_DIR = $config
+# Every install gives everything (INS-02, TASK-119), so also sqlite3.exe: from the official zip in the test data.
+$env:ASSISTENT_SQLITE3_ZIP = Join-Path $env:USERPROFILE 'renovatie-proef\testdata\tools\dl-sqlite\sqlite-tools-win-x64-3550000.zip'
 function Invoke-Script([string]$path, [string[]]$arguments) {
     $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $path @arguments 2>&1 | Out-String
     return @{ code = $LASTEXITCODE; out = $out }
@@ -67,17 +69,19 @@ try {
     Test-That 'package on for the work folder' ($s.enabledPlugins.'assistent-basis@renovatie-assistent' -eq $true)
     Test-That 'update switch on' ($s.extraKnownMarketplaces.'renovatie-assistent'.autoUpdate -eq $true)
     Test-That 'own memory off' ($s.autoMemoryEnabled -eq $false)
-    # INS-04 (Q1 and Q4, 17 Dec): two allow rules, all PowerShell and Claude's edit tool in the work folder, and no other
-    # permission. They sit in the local file: an allow rule in the project file waits for the folder's trust.
+    # INS-04 (TASK-119): the install writes no allow rule at all; the package guard allows what it judges safe. The
+    # user's own rules stay as they were.
     $localPath = Join-Path $werkmap '.claude\settings.local.json'
     $l = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
-    Test-That 'INS-04: two allow rules added, PowerShell and Edit(./**), in the local file' ((@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date),PowerShell,Edit(./**)' -and
+    Test-That 'INS-04: no allow rule added; the user''s own rules stay' ((@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date)' -and
         (@($l.permissions.deny) -join ',') -eq 'Read(./geheim.txt)' -and @($l.PSObject.Properties).Count -eq 2 -and -not $s.permissions)
-    # GRD-13: the allow rules never stand without a guard. Next to them the install registers the reserve guard, in the
-    # same file, for exactly the tools the rules open, and a guard that fails blocks the call (GRD-06).
+    Test-That 'INS-04: both modules on, no module choice (INS-02)' ($s.enabledPlugins.'assistent-expertise@renovatie-assistent' -eq $true -and
+        (Test-Path -LiteralPath (Join-Path $werkmap 'assistent.db')))
+    # GRD-13: the install registers the reserve guard in the local file, for PowerShell and the edit tools, and a guard
+    # that fails blocks the call (GRD-06).
     $reserve = @(Get-ReserveEntries $l)
     $h = $null; if ($reserve.Count) { $h = @($reserve[0].hooks)[0] }
-    Test-That 'GRD-13: reserve guard registered once, next to the allow rules' ($reserve.Count -eq 1 -and @($reserve[0].hooks).Count -eq 1 -and
+    Test-That 'GRD-13: reserve guard registered once' ($reserve.Count -eq 1 -and @($reserve[0].hooks).Count -eq 1 -and
         $reserve[0].matcher -eq 'PowerShell|Edit|Write|MultiEdit|NotebookEdit' -and $h.type -eq 'command' -and $h.command -eq 'powershell' -and
         (@($h.args) -join ' ') -eq "-NoProfile -ExecutionPolicy Bypass -File $reserveCopy" -and $h.onFailure -eq 'block')
     Test-That 'GRD-13: reserve guard copied into the work folder' ((Test-Path -LiteralPath $reserveCopy) -and
@@ -89,6 +93,11 @@ try {
     Push-Location -LiteralPath $werkmap
     try { & claude plugin disable 'assistent-basis@renovatie-assistent' --scope project 2>&1 | Out-Null } finally { Pop-Location }
     Test-That 'GRD-13: package switched off: the registered reserve guard asks' ((Invoke-Registered $reserve[0]) -eq 'ask')
+    # TASK-119 AC3: with the package off its guard does not run, and no settings file holds an allow rule that would let
+    # a PowerShell call or an edit run unasked: only the user's own rule is left.
+    $rules = @(foreach ($f in @($localPath, $settingsPath, (Join-Path $config 'settings.json'))) {
+        if (Test-Path -LiteralPath $f) { @(([IO.File]::ReadAllText($f) | ConvertFrom-Json).permissions.allow | Where-Object { $_ }) } })
+    Test-That 'TASK-119: package off: no allow rule in any settings file but the user''s own' (($rules -join ',') -ceq 'PowerShell(Get-Date)')
     Test-That 'no user settings written' (-not (Test-Path (Join-Path $config 'settings.json')))
     Test-That 'no global CLAUDE.md written' (-not (Test-Path (Join-Path $config 'CLAUDE.md')))
     Test-That 'CLAUDE.md made' (Test-Path (Join-Path $werkmap 'CLAUDE.md'))
@@ -109,6 +118,8 @@ try {
     # the user put a hook of his own into our group; another work folder's reserve entry sits in the file too.
     $l = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
     $l | Add-Member -NotePropertyName enabledPlugins -NotePropertyValue ([pscustomobject]@{ 'assistent-basis@renovatie-assistent' = $false; 'ander@elders' = $true }) -Force
+    # TASK-119: an install from before 1 Jan wrote two allow rules (all PowerShell, Edit(./**)) into this file.
+    $l.permissions.allow = @('PowerShell(Get-Date)', 'PowerShell', 'Edit(./**)')
     $group = @($l.hooks.PreToolUse)[0]
     $group.hooks = @(@($group.hooks) + [pscustomobject]@{ type = 'command'; command = 'mijn-check.cmd' })
     $otherCopy = Join-Path $root 'home\Andere\.claude\reservebewaking.ps1'
@@ -118,7 +129,8 @@ try {
     Test-That 'second run repairs' ($r.code -eq 0 -and $r.out -match 'Klaar')
     Test-That 'second run keeps CLAUDE.md' ((Get-FileHash -LiteralPath $memory).Hash -eq $memoryPrint)
     $l = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
-    Test-That 'second run adds no rule twice' ((@($l.permissions.allow) -join ',') -eq 'PowerShell(Get-Date),PowerShell,Edit(./**)')
+    Test-That 'TASK-119: second run removes the two allow rules of an older install, keeps the user''s own' (
+        (@($l.permissions.allow) -join ',') -ceq 'PowerShell(Get-Date)' -and $r.out -match 'Hersteld:.*oude toelatingsregels verwijderd')
     $reserve = @(Get-ReserveEntries $l)
     $pre = @($l.hooks.PreToolUse) | ConvertTo-Json -Compress -Depth 10
     Test-That 'INS-05: second run registers the reserve guard once' (@(Get-ReserveHooks $l).Count -eq 1)
@@ -199,13 +211,16 @@ try {
     [IO.File]::WriteAllText((Join-Path $stub 'claude.cmd'), "@powershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0stub.ps1`" %*`r`n")
     $stubScript = @'
 if ($args[1] -ne 'install') { exit 0 }
-$plugin = 'assistent-basis@renovatie-assistent'
+# Both modules at once (the install always installs both): a second install call writes the same.
+$plugins = @('assistent-basis', 'assistent-expertise')
 New-Item -ItemType Directory -Force -Path '.claude' | Out-Null
-$s = @{ extraKnownMarketplaces = @{ 'renovatie-assistent' = @{ source = @{ source = 'directory'; path = 'x' } } }; enabledPlugins = @{ $plugin = $true } }
+$on = @{}; foreach ($p in $plugins) { $on["$p@renovatie-assistent"] = $true }
+$s = @{ extraKnownMarketplaces = @{ 'renovatie-assistent' = @{ source = @{ source = 'directory'; path = 'x' } } }; enabledPlugins = $on }
 [IO.File]::WriteAllText((Join-Path (Get-Location).Path '.claude\settings.json'), ($s | ConvertTo-Json -Depth 10))
 if ($env:STUB_NONE) { exit 0 }
 New-Item -ItemType Directory -Force -Path (Join-Path $env:CLAUDE_CONFIG_DIR 'plugins') | Out-Null
-$i = @{ version = 2; plugins = @{ $plugin = @(@{ scope = 'project'; installPath = $env:STUB_PLUGIN; projectPath = $env:STUB_PROJECT }) } }
+$list = @{}; foreach ($p in $plugins) { $list["$p@renovatie-assistent"] = @(@{ scope = 'project'; installPath = (Join-Path $env:STUB_PLUGINS $p); projectPath = $env:STUB_PROJECT }) }
+$i = @{ version = 2; plugins = $list }
 [IO.File]::WriteAllText((Join-Path $env:CLAUDE_CONFIG_DIR 'plugins\installed_plugins.json'), ($i | ConvertTo-Json -Depth 10))
 '@
     [IO.File]::WriteAllText((Join-Path $stub 'stub.ps1'), $stubScript)
@@ -214,12 +229,25 @@ $i = @{ version = 2; plugins = @{ $plugin = @(@{ scope = 'project'; installPath 
     New-Item -ItemType Junction -Path $link -Target $realDir | Out-Null
     $savedPath = $env:Path
     $env:Path = $stub + ';' + $env:Path; $env:CLAUDE_CONFIG_DIR = $stubConfig
-    $env:STUB_PLUGIN = Join-Path $repo 'plugins\assistent-basis'; $env:STUB_PROJECT = $realDir
+    $env:STUB_PLUGINS = Join-Path $repo 'plugins'; $env:STUB_PROJECT = $realDir
     try {
         # The install is told the folder through a junction; Claude Code wrote down the real folder.
         $r = Invoke-Script (Join-Path $repo 'install.ps1') @('-Werkmap', $link, '-Catalogus', $repo, '-Bureaublad', $desk, '-IcoonNaam', 'Link')
-        Test-That 'install through a junction finds the package of the real folder' ($r.code -eq 0 -and $r.out -match 'Klaar' -and
-            (Test-Path -LiteralPath (Join-Path $realDir '.claude\reservebewaking.ps1')))
+        # TASK-119 fix round 1: every install makes the database too, and the store script refuses a work folder that
+        # runs through a link. So the install refuses such a folder at the very start, with one Dutch line, before
+        # anything is installed.
+        Test-That 'install through a junction stops at the start with one Dutch line, nothing installed' ($r.code -eq 1 -and
+            $r.out.Trim() -match '^De werkmap .* loopt via een koppeling' -and @($r.out.Trim() -split "`n").Count -eq 1 -and
+            -not (Test-Path -LiteralPath (Join-Path $realDir '.claude')) -and -not (Test-Path -LiteralPath (Join-Path $desk 'Link.url')))
+        # Fix round 2: the same junction given as a relative path, and with forward slashes, inside it.
+        Push-Location -LiteralPath (Join-Path $root 'home')
+        try {
+            foreach ($given in @('Link', '.\Link\sub', ($link.Replace('\', '/') + '/sub'))) {
+                $r = Invoke-Script (Join-Path $repo 'install.ps1') @('-Werkmap', $given, '-Catalogus', $repo, '-Bureaublad', $desk, '-IcoonNaam', 'Link')
+                Test-That "R2.3: install through a junction written as '$given' stops at the start" ($r.code -eq 1 -and
+                    $r.out.Trim() -match '^De werkmap .* loopt via een koppeling' -and -not (Test-Path -LiteralPath (Join-Path $realDir '.claude')))
+            }
+        } finally { Pop-Location }
         # LRN-02, LRN-06: an old flat CLAUDE.md (no headings) stays as it is, byte for byte; only Claude, after the user's yes, orders it.
         $flat = Join-Path $root 'home\Plat'
         New-Item -ItemType Directory -Force -Path $flat | Out-Null
@@ -237,14 +265,14 @@ $i = @{ version = 2; plugins = @{ $plugin = @(@{ scope = 'project'; installPath 
             -not ($r.out -match 'Exception|At line') -and -not (Test-Path -LiteralPath (Join-Path $none '.claude\settings.local.json')))
     } finally {
         $env:Path = $savedPath; $env:CLAUDE_CONFIG_DIR = $config
-        Remove-Item Env:STUB_NONE, Env:STUB_PLUGIN, Env:STUB_PROJECT -ErrorAction SilentlyContinue
+        Remove-Item Env:STUB_NONE, Env:STUB_PLUGINS, Env:STUB_PROJECT -ErrorAction SilentlyContinue
         if (Test-Path -LiteralPath $link) { [IO.Directory]::Delete($link) }
     }
 } catch {
     # An error stops the run: it must count as a failure, never as "0 failed".
     $fail++; "FAIL  error: $_"
 } finally {
-    Remove-Item Env:CLAUDE_CONFIG_DIR
+    Remove-Item Env:CLAUDE_CONFIG_DIR, Env:ASSISTENT_SQLITE3_ZIP -ErrorAction SilentlyContinue
     Test-That 'real user setup unchanged' ((Compare-Object $before (Get-Prints)) -eq $null)
     Remove-Item -Recurse -Force -LiteralPath $root
 }

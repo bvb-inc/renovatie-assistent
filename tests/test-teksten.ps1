@@ -1,6 +1,6 @@
 # Tests the texts of the expertise plugin (TASK-22): every call of the store script that the Expert skill and the
-# project rules show is written in the one-command form the guard knows (GRD-14), so a reading call goes on without a
-# question and a storing call asks. Each call is taken from the text as written, its <placeholders> filled with fixed
+# project rules show is written in the one-command form the guard knows (GRD-14), so it runs with no question (GRD-17,
+# TASK-119), except the verbs that keep asking. Each call is taken from the text as written, its <placeholders> filled with fixed
 # text, and fed to the real guard.ps1 with a made-up install of the expertise plugin (as in test-guard.ps1).
 # Windows PowerShell 5.1 compatible; ASCII only.
 param([string]$Hook = (Join-Path $PSScriptRoot '..\plugins\assistent-basis\hooks\guard.ps1'))
@@ -15,6 +15,8 @@ $keepConfig = $env:CLAUDE_CONFIG_DIR; $keepProject = $env:CLAUDE_PROJECT_DIR
 # GRD-14: the reading verbs of the store script; taken and vandaag read the Bord (TASK-22).
 $reading = @('zoek', 'zoeklijst', 'waarden', 'totalen', 'controle', 'fouten', 'vragen', 'reken', 'tel', 'nooitaangerekend',
     'lezing', 'projectgegevens', 'projectcode', 'gelijkend', 'documenten', 'taken', 'vandaag')
+# GRD-14, GRD-17: the verbs that keep asking ($storeAsks in guard.ps1), and kopieer from a source outside the Hoofdmap.
+$asking = @('hoofdmap', 'leegmaken', 'herstel', 'opruimen', 'start', 'kopieer')
 try {
     New-Item -ItemType Directory -Path (Join-Path $werk '.claude') -Force | Out-Null
     $install = Join-Path $config 'plugins\cache\renovatie-assistent\assistent-expertise\0.1.0'
@@ -50,12 +52,16 @@ try {
             $form = $call -cmatch "^[a-z]+( -[A-Z][A-Za-z]+ ('[^']*'|\d+))*$"
             $filled = [regex]::Replace($call, "'<[^']*>'", "'1'")
             $command = "powershell -NoProfile -ExecutionPolicy Bypass -File '$script' $filled -Werkmap '$werk'"
-            if ($reading -contains $verb) {
-                $got = Get-Decision $Hook $command
-                Test-That "$name, reading call $call passes without a question" ($form -and $got -eq 'none') "form=$form got=$got command=$command"
+            # GRD-17 (TASK-119, Q23 a): our own script with fixed text is on the guard's list, so a reading and a storing
+            # call both run with no question (allow; before: a reading call got no decision and a storing call asked).
+            # The verbs that delete, replace or add a read folder keep asking, and so does kopieer here: its source
+            # ('1' after filling) is no file of the Hoofdmap.
+            $got = Get-Decision $Hook $command
+            if ($asking -contains $verb) {
+                Test-That "$name, call $call asks (it deletes, replaces or copies from outside)" ($form -and $got -eq 'ask') "form=$form got=$got"
             } else {
-                $got = Get-Decision $Hook $command
-                Test-That "$name, storing call $call asks" ($form -and $got -eq 'ask') "form=$form got=$got"
+                $kind = if ($reading -contains $verb) { 'reading' } else { 'storing' }
+                Test-That "$name, $kind call $call runs without a question (GRD-17)" ($form -and $got -eq 'allow') "form=$form got=$got command=$command"
             }
         }
     }

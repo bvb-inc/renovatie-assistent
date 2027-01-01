@@ -23,8 +23,8 @@ function Test-That([string]$name, [bool]$ok, [string]$detail = '') {
     if ($ok) { "ok    $name" } else { $script:fail++; "FAIL  $name"; if ($detail) { "      $detail" } }
 }
 $install = Join-Path $repo 'install.ps1'
-function Get-InstallArgs([string]$werkmap, [string]$modules) {
-    return @('-Werkmap', $werkmap, '-Catalogus', $repo, '-Bureaublad', $desk, '-IcoonNaam', 'Proef', '-Modules', $modules)
+function Get-InstallArgs([string]$werkmap) {
+    return @('-Werkmap', $werkmap, '-Catalogus', $repo, '-Bureaublad', $desk, '-IcoonNaam', 'Proef')
 }
 $pin = [IO.File]::ReadAllText((Join-Path $repo 'plugins\assistent-expertise\sqlite3.json')) | ConvertFrom-Json
 # The scripts must find sqlite3.exe themselves, as on the user's PC.
@@ -58,34 +58,37 @@ function Test-Untouched([string]$werkmap) {
 try {
     if (-not [IO.File]::Exists($zip)) { throw "the official sqlite zip is missing: $zip" }
 
-    # INS-02: only utilities, or utilities + expertise; expertise alone is refused before any change.
+    # INS-02 (TASK-119): no module choice. The install takes no parameter for one, and asks nothing: it reads no input.
     $w = Join-Path $root 'home\Alleen'
-    $r = Invoke-Script $install (Get-InstallArgs $w 'expertise')
-    Test-That 'INS-02: expertise alone is refused with one line, before any change' ($r.code -eq 1 -and
-        @($r.out.Trim() -split "`n").Count -eq 1 -and $r.out -match 'utilities' -and (Test-Untouched $w)) $r.out
+    $installAst = [Management.Automation.Language.Parser]::ParseFile($install, [ref]$null, [ref]$null)
+    $params = @($installAst.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+    $asks = @($installAst.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] -and
+        @('read-host', 'out-gridview') -contains ([string]$n.GetCommandName()).ToLowerInvariant() }, $true))
+    Test-That 'INS-02: install.ps1 has no module parameter and asks nothing' (($params -join ',') -ceq 'Werkmap,Catalogus,Bureaublad,IcoonNaam' -and
+        $asks.Count -eq 0) ($params -join ',')
 
     # INS-09: below 1 GB free, or no internet, stops before any change with one plain line. The free space comes from
     # ASSISTENT_VRIJ (bytes) and the internet probe from ASSISTENT_INTERNETPROEF; port 9 on this PC (localhost) answers nobody.
     $env:ASSISTENT_VRIJ = [string](900MB)
-    $r = Invoke-Script $install (Get-InstallArgs $w 'utilities+expertise')
+    $r = Invoke-Script $install (Get-InstallArgs $w)
     Remove-Item Env:ASSISTENT_VRIJ
     Test-That 'INS-09: below 1 GB stops before any change, one line' ($r.code -eq 1 -and $r.out -match 'Te weinig ruimte' -and
         @($r.out.Trim() -split "`n").Count -eq 1 -and (Test-Untouched $w)) $r.out
     $env:ASSISTENT_INTERNETPROEF = 'http://localhost:9/'
     try {
-        $r = Invoke-Script $install @('-Werkmap', $w, '-Catalogus', 'voorbeeld/catalogus', '-Bureaublad', $desk, '-Modules', 'utilities')
+        $r = Invoke-Script $install @('-Werkmap', $w, '-Catalogus', 'voorbeeld/catalogus', '-Bureaublad', $desk)
         Test-That 'INS-09: no internet for the catalogue stops before any change, one line' ($r.code -eq 1 -and $r.out -match 'Geen internet' -and
             @($r.out.Trim() -split "`n").Count -eq 1 -and (Test-Untouched $w)) $r.out
         # Expertise downloads sqlite3.exe, so it needs internet also with a local catalogue.
         Remove-Item Env:ASSISTENT_SQLITE3_ZIP
-        $r = Invoke-Script $install (Get-InstallArgs $w 'utilities+expertise')
+        $r = Invoke-Script $install (Get-InstallArgs $w)
         Test-That 'INS-09: no internet for sqlite3.exe stops before any change, one line' ($r.code -eq 1 -and $r.out -match 'Geen internet' -and
             @($r.out.Trim() -split "`n").Count -eq 1 -and (Test-Untouched $w)) $r.out
     } finally { Remove-Item Env:ASSISTENT_INTERNETPROEF; $env:ASSISTENT_SQLITE3_ZIP = $zip }
 
     # INS-06: expertise adds the official sqlite3.exe, checked by its pinned fingerprint, and an empty database.
     $w = Join-Path $root 'home\Werkmap'
-    $r = Invoke-Script $install (Get-InstallArgs $w 'utilities+expertise')
+    $r = Invoke-Script $install (Get-InstallArgs $w)
     Test-That 'INS-06: install with expertise ends with Klaar' ($r.code -eq 0 -and $r.out -match 'Klaar') $r.out
     # INS-10: the self-test runs at the end and says nothing when all checks pass.
     Test-That 'INS-10: the self-test is silent on pass' (-not ($r.out -match 'Controle|mislukt')) $r.out
@@ -97,7 +100,7 @@ try {
     # INS-10 (TASK-64 c): a work folder given with a closing backslash must not break the self-test (the backslash
     # would escape the closing quote of the argument), so a correct install still ends with Klaar.
     $wb = (Join-Path $root 'home\Slash') + '\'
-    $r = Invoke-Script $install (Get-InstallArgs $wb 'utilities+expertise')
+    $r = Invoke-Script $install (Get-InstallArgs $wb)
     Test-That 'INS-10: -Werkmap ending in a backslash passes the self-test and ends with Klaar' ($r.code -eq 0 -and
         $r.out -match 'Klaar' -and -not ($r.out -match 'Controle|mislukt')) $r.out
     $wbTrim = $wb.TrimEnd('\')
@@ -133,7 +136,7 @@ try {
     $wv = Join-Path $root 'home\Vals'
     $savedTemp = $env:TEMP; $savedTmp = $env:TMP
     $env:ASSISTENT_SQLITE3_ZIP = $fakeZip; $env:TEMP = $tmp; $env:TMP = $tmp
-    try { $r = Invoke-Script $install (Get-InstallArgs $wv 'utilities+expertise') }
+    try { $r = Invoke-Script $install (Get-InstallArgs $wv) }
     finally { $env:ASSISTENT_SQLITE3_ZIP = $zip; $env:TEMP = $savedTemp; $env:TMP = $savedTmp }
     $sv = [IO.File]::ReadAllText((Join-Path $wv '.claude\settings.json')) | ConvertFrom-Json
     $listed = [IO.File]::ReadAllText((Join-Path $config 'plugins\installed_plugins.json')) | ConvertFrom-Json
@@ -147,7 +150,7 @@ try {
     # A download that fails stops with one line too, and leaves no expertise behind.
     $wg = Join-Path $root 'home\GeenDownload'
     $env:ASSISTENT_SQLITE3_ZIP = Join-Path $root 'bestaat-niet.zip'
-    try { $r = Invoke-Script $install (Get-InstallArgs $wg 'utilities+expertise') } finally { $env:ASSISTENT_SQLITE3_ZIP = $zip }
+    try { $r = Invoke-Script $install (Get-InstallArgs $wg) } finally { $env:ASSISTENT_SQLITE3_ZIP = $zip }
     $sg = [IO.File]::ReadAllText((Join-Path $wg '.claude\settings.json')) | ConvertFrom-Json
     Test-That 'INS-06: a failed download stops with one line and leaves no expertise' ($r.code -eq 1 -and $r.out -match 'niet downloaden' -and
         @($r.out.Trim() -split "`n").Count -eq 1 -and -not ($sg.enabledPlugins.PSObject.Properties.Name -contains 'assistent-expertise@renovatie-assistent') -and
@@ -158,7 +161,7 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $wp '.claude') | Out-Null
     [IO.File]::WriteAllText((Join-Path $wp '.claude\sqlite3.exe'), 'oud')
     $held = [IO.File]::Open((Join-Path $wp '.claude\sqlite3.exe'), 'Open', 'Read', 'None')
-    try { $r = Invoke-Script $install (Get-InstallArgs $wp 'utilities+expertise') } finally { $held.Close() }
+    try { $r = Invoke-Script $install (Get-InstallArgs $wp) } finally { $held.Close() }
     $sp = [IO.File]::ReadAllText((Join-Path $wp '.claude\settings.json')) | ConvertFrom-Json
     Test-That 'INS-06: an exe that cannot be placed names the reason, not the fingerprint' ($r.code -eq 1 -and $r.out -match 'niet plaatsen' -and
         -not ($r.out -match 'vingerafdruk') -and @($r.out.Trim() -split "`n").Count -eq 1 -and
@@ -168,18 +171,18 @@ try {
     # made) shows the Outlook steps at the rerun that ends with Klaar; the repair after that does not.
     $wo = Join-Path $root 'home\Outlook'
     $env:ASSISTENT_SQLITE3 = Join-Path $root 'vals\sqlite3.exe'
-    try { $r = Invoke-Script $install (Get-InstallArgs $wo 'utilities+expertise') } finally { Remove-Item Env:ASSISTENT_SQLITE3 }
+    try { $r = Invoke-Script $install (Get-InstallArgs $wo) } finally { Remove-Item Env:ASSISTENT_SQLITE3 }
     Test-That 'INS-07: a failed first expertise install shows no Outlook steps' ($r.code -eq 1 -and -not ($r.out -match 'Outlook|Klaar')) $r.out
-    $r = Invoke-Script $install (Get-InstallArgs $wo 'utilities+expertise')
+    $r = Invoke-Script $install (Get-InstallArgs $wo)
     Test-That 'INS-07: the rerun that ends with Klaar shows the Outlook steps' ($r.code -eq 0 -and $r.out -match '(?m)^Outlook koppelen: ' -and $r.out -match 'Klaar') $r.out
-    $r = Invoke-Script $install (Get-InstallArgs $wo 'utilities+expertise')
+    $r = Invoke-Script $install (Get-InstallArgs $wo)
     Test-That 'INS-07: the repair after that does not show them again' ($r.code -eq 0 -and -not ($r.out -match 'Outlook')) $r.out
 
     # Review fix 7: a run is a repair only when our module is in the settings; a settings file of the user's own is not.
     $wn = Join-Path $root 'home\EigenInstelling'
     New-Item -ItemType Directory -Force -Path (Join-Path $wn '.claude') | Out-Null
     [IO.File]::WriteAllText((Join-Path $wn '.claude\settings.json'), '{"enabledPlugins":{"ander@elders":true}}')
-    $r = Invoke-Script $install (Get-InstallArgs $wn 'utilities')
+    $r = Invoke-Script $install (Get-InstallArgs $wn)
     Test-That 'INS-05: a first install next to the user''s own settings is no repair' ($r.code -eq 0 -and -not ($r.out -match 'Hersteld|Niets hersteld')) $r.out
 
     # INS-05, LRN-02: a second run repairs what is missing and lists what it did. A module that is there stays, also
@@ -193,43 +196,50 @@ try {
     $dataBefore = Get-DataPrints $w
     Remove-Item -LiteralPath $exe
     [IO.File]::WriteAllText((Join-Path $w '.claude\reservebewaking.ps1'), '# changed')
-    $r = Invoke-Script $install (Get-InstallArgs $w 'utilities')
+    $r = Invoke-Script $install (Get-InstallArgs $w)
     Test-That 'INS-05: second run lists what it repaired' ($r.code -eq 0 -and $r.out -match 'Hersteld:.*sqlite3\.exe' -and $r.out -match 'Hersteld:.*reservebewaking' -and
         $r.out -match 'Klaar') $r.out
     Test-That 'INS-05: second run puts sqlite3.exe back' ((Test-Path -LiteralPath $exe) -and (Get-FileHash -LiteralPath $exe).Hash -eq $pin.exe_sha256)
     $s = [IO.File]::ReadAllText((Join-Path $w '.claude\settings.json')) | ConvertFrom-Json
-    Test-That 'INS-05: a run with utilities keeps expertise' ($s.enabledPlugins.'assistent-expertise@renovatie-assistent' -eq $true)
+    Test-That 'INS-05: a second run keeps expertise' ($s.enabledPlugins.'assistent-expertise@renovatie-assistent' -eq $true)
     Test-That 'INS-05, LRN-02: second run keeps CLAUDE.md, the database, the copies and the Excel file' ((Test-Same $dataBefore (Get-DataPrints $w)))
-    $r = Invoke-Script $install (Get-InstallArgs $w 'utilities+expertise')
+    $r = Invoke-Script $install (Get-InstallArgs $w)
     Test-That 'INS-05: a run with nothing to repair says so' ($r.code -eq 0 -and $r.out -match 'Niets hersteld') $r.out
     Test-That 'INS-07: a repair run does not show the Outlook steps again' (-not ($r.out -match 'Outlook')) $r.out
     # Review fix 7: a repair of an expertise folder whose sqlite3.exe matches the pin needs no internet.
     $env:ASSISTENT_INTERNETPROEF = 'http://localhost:9/'
     Remove-Item Env:ASSISTENT_SQLITE3_ZIP
-    try { $r = Invoke-Script $install (Get-InstallArgs $w 'utilities+expertise') }
+    try { $r = Invoke-Script $install (Get-InstallArgs $w) }
     finally { Remove-Item Env:ASSISTENT_INTERNETPROEF; $env:ASSISTENT_SQLITE3_ZIP = $zip }
     Test-That 'INS-09: a repair with a sound sqlite3.exe needs no internet' ($r.code -eq 0 -and $r.out -match 'Niets hersteld') $r.out
     # INS-10: a failing check gives one line to send on, and no Klaar: the install is not complete. Here the expertise
     # script is pointed at a sqlite3.exe that is not the pinned one, so the database check fails.
     $bad = Join-Path $root 'vals\sqlite3.exe'
     $env:ASSISTENT_SQLITE3 = $bad
-    try { $r = Invoke-Script $install (Get-InstallArgs $w 'utilities+expertise') } finally { Remove-Item Env:ASSISTENT_SQLITE3 }
+    try { $r = Invoke-Script $install (Get-InstallArgs $w) } finally { Remove-Item Env:ASSISTENT_SQLITE3 }
     $lines = @($r.out.Trim() -split "`r?`n" | Where-Object { $_ -match 'Controle' })
     Test-That 'INS-10: a failing self-test shows one line, and no Klaar' ($r.code -eq 1 -and $lines.Count -eq 1 -and
         $lines[0] -match '^Controle database mislukt\. Stuur deze regel' -and -not ($r.out -match 'Klaar')) $r.out
 
-    # INS-11: expertise added later to a utilities install keeps all data.
+    # INS-11 (TASK-119): a rerun on an older install with utilities only adds expertise and keeps all data. The older
+    # install is made from a full one: the expertise module, sqlite3.exe, the database and the Outlook mark taken away,
+    # as an install with -Modules utilities left it.
     $wl = Join-Path $root 'home\Later'
-    $r = Invoke-Script $install (Get-InstallArgs $wl 'utilities')
-    Test-That 'INS-11, INS-07: utilities alone installs without expertise and without the Outlook steps' ($r.code -eq 0 -and
-        -not ($r.out -match 'Outlook') -and -not (Test-Path -LiteralPath (Join-Path $wl 'assistent.db')) -and
-        -not (Test-Path -LiteralPath (Join-Path $wl '.claude\sqlite3.exe'))) $r.out
+    $r = Invoke-Script $install (Get-InstallArgs $wl)
+    Test-That 'INS-02: an install with no choice installs expertise and shows the Outlook steps' ($r.code -eq 0 -and
+        $r.out -match '(?m)^Outlook koppelen: ' -and (Test-Path -LiteralPath (Join-Path $wl 'assistent.db'))) $r.out
+    Push-Location -LiteralPath $wl
+    try { & claude plugin uninstall 'assistent-expertise@renovatie-assistent' --scope project 2>&1 | Out-Null } finally { Pop-Location }
+    $sl = [IO.File]::ReadAllText((Join-Path $wl '.claude\settings.json')) | ConvertFrom-Json
+    $sl.enabledPlugins.PSObject.Properties.Remove('assistent-expertise@renovatie-assistent')
+    [IO.File]::WriteAllText((Join-Path $wl '.claude\settings.json'), ($sl | ConvertTo-Json -Depth 20))
+    foreach ($f in @('assistent.db', '.claude\sqlite3.exe', '.claude\outlook-stappen-getoond')) { Remove-Item -LiteralPath (Join-Path $wl $f) -Force }
     $lcopy = Join-Path $wl 'klanten\Klant A\Project B\offerte.pdf'
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $lcopy) | Out-Null
     [IO.File]::WriteAllText($lcopy, 'kopie'); [IO.File]::WriteAllText((Join-Path $wl 'klanten\Klant A\Project B\overzicht.xlsx'), 'excel')
     Add-Content -LiteralPath (Join-Path $wl 'CLAUDE.md') -Value '- 20-12-2026: test-afspraak' -Encoding UTF8
     $laterBefore = Get-DataPrints $wl
-    $r = Invoke-Script $install (Get-InstallArgs $wl 'utilities+expertise')
+    $r = Invoke-Script $install (Get-InstallArgs $wl)
     $laterAfter = Get-DataPrints $wl
     Test-That 'INS-11: expertise added later: database made, listed' ($r.code -eq 0 -and $laterAfter[1] -ne 'none' -and $r.out -match 'Hersteld:.*expertise') $r.out
     Test-That 'INS-11, LRN-02: expertise added later keeps CLAUDE.md, copies and Excel files' ($laterBefore[0] -eq $laterAfter[0] -and
@@ -245,7 +255,7 @@ try {
     $saveConfig = $config; $config = $env:CLAUDE_CONFIG_DIR
     try {
         $wu = Join-Path $root 'home\Update'
-        $r = Invoke-Script $install @('-Werkmap', $wu, '-Catalogus', $cat, '-Bureaublad', $desk, '-IcoonNaam', 'Update', '-Modules', 'utilities+expertise')
+        $r = Invoke-Script $install @('-Werkmap', $wu, '-Catalogus', $cat, '-Bureaublad', $desk, '-IcoonNaam', 'Update')
         $oldPath = Get-Installed 'assistent-expertise' ''
         $r2 = Invoke-Script (Get-Installed 'assistent-expertise' 'scripts\assistent.ps1') @('klant', '-Naam', 'Voorbeeld Klant', '-Werkmap', $wu)
         New-Item -ItemType Directory -Force -Path (Join-Path $wu 'klanten\Klant A\Project B') | Out-Null
@@ -271,7 +281,7 @@ try {
         Test-That 'LRN-02: after the update the expertise script still finds sqlite3.exe and the database' ($r.code -eq 0 -and $r.out -match 'Klant 2 gemaakt') $r.out
     } finally { $env:CLAUDE_CONFIG_DIR = $saveConfig; $config = $saveConfig }
 
-    # UND-01, UND-02: undo without "ja" only offers the choices and lists what goes and what stays; it changes nothing.
+    # UND-01, UND-02 (TASK-119): undo offers no choice. Without "ja" it lists what goes and what stays; it changes nothing.
     $undo = Join-Path $repo 'plugins\assistent-basis\scripts\undo.ps1'
     function Get-StatePrints([string]$folder) {
         $files = @('.claude\settings.json', '.claude\settings.local.json', '.claude\sqlite3.exe', '.claude\reservebewaking.ps1') + $data
@@ -280,36 +290,16 @@ try {
     }
     $state = Get-StatePrints $w
     $r = Invoke-Script $undo @('-Werkmap', $w, '-Bureaublad', $desk)
-    Test-That 'UND-01: with expertise, undo offers expertise or alles' ($r.code -eq 0 -and $r.out -match 'expertise of alles') $r.out
-    Test-That 'UND-02: undo lists what goes and what stays for each choice' ($r.out -match '(?m)^Bij expertise gaat weg:.*sqlite3\.exe' -and
-        $r.out -match '(?m)^Bij expertise blijft:.*CLAUDE\.md.*database.*kopie.*Excel' -and $r.out -match '(?m)^Bij alles gaat weg:.*toelatingsregels' -and
-        $r.out -match '(?m)^Bij alles blijft:.*CLAUDE\.md.*database.*kopie.*Excel')
+    Test-That 'UND-01: undo offers no choice: no module named, the after-ja line says -Wat alles' ($r.code -eq 0 -and
+        -not ($r.out -match '(?i)kies|keuze|utilities|module') -and $r.out -match 'Na ja: .* -Wat alles -Ja') $r.out
+    Test-That 'UND-02: undo lists what goes and what stays' ($r.out -match '(?m)^Gaat weg:.*sqlite3\.exe' -and
+        $r.out -match '(?m)^Blijft:.*CLAUDE\.md.*database.*kopie.*Excel')
     Test-That 'UND-02: without ja undo changes nothing' ((Test-Same $state (Get-StatePrints $w)))
-    $wb = Join-Path $root 'home\Basis'
-    $null = Invoke-Script $install (Get-InstallArgs $wb 'utilities')
-    $r = Invoke-Script $undo @('-Werkmap', $wb, '-Bureaublad', $desk)
-    Test-That 'UND-01: with utilities only, undo offers only alles' ($r.code -eq 0 -and $r.out -match 'Bij alles gaat weg' -and -not ($r.out -match 'expertise')) $r.out
-    $state = Get-StatePrints $wb
-    $r = Invoke-Script $undo @('-Werkmap', $wb, '-Bureaublad', $desk, '-Wat', 'expertise', '-Ja')
-    Test-That 'UND-01: expertise cannot go where it is not installed, nothing changed' ($r.code -eq 1 -and @($r.out.Trim() -split "`n").Count -eq 1 -and
-        (Test-Same $state (Get-StatePrints $wb))) $r.out
-    $r = Invoke-Script $undo @('-Werkmap', $wb, '-Bureaublad', $desk, '-Ja')
-    Test-That 'UND-01: ja without a choice changes nothing' ($r.code -eq 1 -and $r.out -match 'Kies wat weg mag' -and (Test-Same $state (Get-StatePrints $wb))) $r.out
-
-    # UND-03: undo of expertise after ja: the module and sqlite3.exe go; utilities, its allow rules and its guard stay;
-    # CLAUDE.md, the database, the copies and the Excel files stay byte for byte.
-    $dataBefore = Get-DataPrints $w
     $r = Invoke-Script $undo @('-Werkmap', $w, '-Bureaublad', $desk, '-Wat', 'expertise', '-Ja')
-    $s = [IO.File]::ReadAllText((Join-Path $w '.claude\settings.json')) | ConvertFrom-Json
-    $l = [IO.File]::ReadAllText((Join-Path $w '.claude\settings.local.json')) | ConvertFrom-Json
-    $listed = [IO.File]::ReadAllText((Join-Path $config 'plugins\installed_plugins.json')) | ConvertFrom-Json
-    Test-That 'UND-03: undo of expertise ends with the two lists' ($r.code -eq 0 -and $r.out -match 'Verwijderd:' -and $r.out -match 'Bewaard:') $r.out
-    Test-That 'UND-03: undo of expertise removes the module and sqlite3.exe' (-not ($s.enabledPlugins.PSObject.Properties.Name -contains 'assistent-expertise@renovatie-assistent') -and
-        @(@($listed.plugins.'assistent-expertise@renovatie-assistent') | Where-Object { $_ -and $_.projectPath -eq $w }).Count -eq 0 -and
-        -not (Test-Path -LiteralPath (Join-Path $w '.claude\sqlite3.exe')) -and -not (Test-Path -LiteralPath (Join-Path $w '.claude\outlook-stappen-getoond')))
-    Test-That 'UND-03: undo of expertise keeps utilities, its allow rules and its guard' ($s.enabledPlugins.'assistent-basis@renovatie-assistent' -eq $true -and
-        (@($l.permissions.allow) -join ',') -eq 'PowerShell,Edit(./**)' -and (Test-Path -LiteralPath (Join-Path $w '.claude\reservebewaking.ps1')))
-    Test-That 'UND-03, LRN-02: undo of expertise keeps CLAUDE.md, the database, the copies and the Excel file' ((Test-Same $dataBefore (Get-DataPrints $w)))
+    Test-That 'UND-01: the old choice expertise is refused with one line, nothing changed' ($r.code -eq 1 -and @($r.out.Trim() -split "`n").Count -eq 1 -and
+        (Test-Same $state (Get-StatePrints $w))) $r.out
+    $r = Invoke-Script $undo @('-Werkmap', $w, '-Bureaublad', $desk, '-Ja')
+    Test-That 'UND-02: ja without -Wat alles changes nothing' ($r.code -eq 1 -and $r.out -match 'Wat alles' -and (Test-Same $state (Get-StatePrints $w))) $r.out
 
     # UND-03: undo of everything after ja, with expertise: allow rules, both modules, sqlite3.exe and our settings go;
     # the data stays byte for byte.
@@ -340,7 +330,7 @@ try {
     $savedPath = $env:Path
     $env:Path = $stub + ';' + $env:Path; $env:CLAUDE_CONFIG_DIR = $stubConfig
     try {
-        # UND-03: the allow rules go first, also when removing the expertise module fails later on; sqlite3.exe goes
+        # UND-03: the allow rules of an older install (TASK-119: AC2) go first, also when removing the expertise module fails later on; sqlite3.exe goes
         # only after the module is gone (review fix 5).
         $half = New-StubFolder 'Halfweg' @('assistent-basis', 'assistent-expertise')
         $r = Invoke-Script $undo @('-Werkmap', $half, '-Bureaublad', $desk, '-Wat', 'alles', '-Ja')

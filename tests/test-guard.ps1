@@ -1,5 +1,8 @@
 # Tests guard.ps1 (TRY-02, GRD-03, GRD-05, GRD-06, GRD-07, GRD-14): feeds tool calls as JSON, checks the decision.
 # 'none' = no output: the call goes on to the normal permission check. 'ask' = the user gets a prompt.
+# 'allow' = the call runs with no prompt (TASK-119): the install writes no allow rules, so the guard's allow is the only
+# way a PowerShell call or a file edit runs unasked; it is given only where the old rules (PowerShell, Edit(./**)) and
+# the guard both let the call pass.
 param([string]$Hook = (Join-Path $PSScriptRoot '..\plugins\assistent-basis\hooks\guard.ps1'), [string]$Only = '')
 $root = (Resolve-Path (Join-Path (Split-Path -Parent $Hook) '..')).Path
 # Every folder, link, drive letter and setting the test makes; the finally block at the end removes or restores them.
@@ -46,8 +49,17 @@ function Write-InstalledList([string]$config, [string]$installPath, [string]$pro
 }
 Write-InstalledList $xConfig $xInstall $werk
 $env:CLAUDE_CONFIG_DIR = $xConfig
+# GRD-17: the Hoofdmap is the extra folder the store script writes in the local settings (ARC-02); here $buiten.
+[IO.File]::WriteAllText((Join-Path $werk '.claude\settings.local.json'), (@{ permissions = @{ additionalDirectories = @($buiten) } } | ConvertTo-Json -Depth 4))
+# A long tool result Claude Code saved for session sessie-1 (it points Claude to that file).
+$toolResult = Join-Path $xConfig 'projects\C--proef-Werkmap\sessie-1\tool-results\b1.txt'
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $toolResult) | Out-Null
+[IO.File]::WriteAllText($toolResult, '{}')
 # A second name for the install folder (a junction), and config folders that list it in other ways.
 New-Item -ItemType Junction -Path $xLink -Value $xInstall | Out-Null
+# Fix round 1: a junction inside the work folder to a folder that is neither the work folder nor the Hoofdmap.
+$uitLink = Join-Path $werk 'uit'
+New-Item -ItemType Junction -Path $uitLink -Value $xConfig | Out-Null
 # The same work folder written in other forms in the list: a trailing \, other case, a junction to it.
 $cfgSlash = Join-Path $xConfig 'cfg-slash'; Write-InstalledList $cfgSlash $xInstall ($werk + '\')
 $cfgCase = Join-Path $xConfig 'cfg-case'; Write-InstalledList $cfgCase $xInstall $werk.ToUpperInvariant()
@@ -84,57 +96,57 @@ $cfgUserInWork = Join-Path $xConfig 'cfg-user-in-werk'; Write-UserList $cfgUserI
 $x = "powershell -NoProfile -ExecutionPolicy Bypass -File `"$xScript`""
 $w = "-Werkmap '$werk'"
 $fp = 'a' * 64
-# Every verb that stores, changes or deletes asks.
+# Every verb that stores, changes or copies (GRD-17: allowed). leegmaken, herstel and hoofdmap ask: cases below.
 $otherVerbs = @('aanmaken', 'klant', 'firma', 'categorie', 'alias', 'project', 'coordinatiefee',
     'document', 'opslaan', 'fase', 'correctie', 'koppel', 'vervangen', 'fout', 'afhandeling', 'beantwoord',
-    'verschillend', 'excel', 'start', 'leegmaken', 'herstel', 'factuur', 'rol', 'documentfirma', 'akkoord', 'nagekeken')
+    'verschillend', 'excel', 'factuur', 'rol', 'documentfirma', 'akkoord', 'nagekeken')
 $nul = [string][char]0
 $cases = $substCases + @(
     # Review 1 of TASK-27: lezing, projectgegevens, projectcode and gelijkend only read too
-    @{ n='expertise: lezing passes';          t='PowerShell'; i=@{ command="$x lezing -Vingerafdruk $fp $w" }; want='none' }
-    @{ n='expertise: projectgegevens passes'; t='PowerShell'; i=@{ command="$x projectgegevens -Code 'PROEF12-TES' $w" }; want='none' }
-    @{ n='expertise: projectcode passes';     t='PowerShell'; i=@{ command="$x projectcode -Adres 'Teststad' $w" }; want='none' }
-    @{ n='expertise: gelijkend passes';       t='PowerShell'; i=@{ command="$x gelijkend -Project 'PROEF12-TES' $w" }; want='none' }
+    @{ n='expertise: lezing passes';          t='PowerShell'; i=@{ command="$x lezing -Vingerafdruk $fp $w" }; want='allow' }
+    @{ n='expertise: projectgegevens passes'; t='PowerShell'; i=@{ command="$x projectgegevens -Code 'PROEF12-TES' $w" }; want='allow' }
+    @{ n='expertise: projectcode passes';     t='PowerShell'; i=@{ command="$x projectcode -Adres 'Teststad' $w" }; want='allow' }
+    @{ n='expertise: gelijkend passes';       t='PowerShell'; i=@{ command="$x gelijkend -Project 'PROEF12-TES' $w" }; want='allow' }
     # TASK-21: documenten (LZR-02) only reads
-    @{ n='expertise: documenten passes';      t='PowerShell'; i=@{ command="$x documenten -Project 'PROEF12-TES' $w" }; want='none' }
+    @{ n='expertise: documenten passes';      t='PowerShell'; i=@{ command="$x documenten -Project 'PROEF12-TES' $w" }; want='allow' }
     # TASK-22: taken (STA-04) and vandaag (TAK-02) only read the Taak files of the Bord
-    @{ n='expertise: taken passes';           t='PowerShell'; i=@{ command="$x taken -Project 'PROEF12-TES' $w" }; want='none' }
-    @{ n='expertise: vandaag passes';         t='PowerShell'; i=@{ command="$x vandaag $w" }; want='none' }
-    @{ n='expertise: vandaag -Project passes'; t='PowerShell'; i=@{ command="$x vandaag -Project 'PROEF12-TES' $w" }; want='none' }
-    @{ n='expertise: vragen-schrijven -Project passes (TASK-110.17)'; t='PowerShell'; i=@{ command="$x vragen-schrijven -Project 'PROEF12-TES' $w" }; want='none' }
-    @{ n='expertise: vragen-lezen keeps asking (it writes answers)'; t='PowerShell'; i=@{ command="$x vragen-lezen -Project 'PROEF12-TES' -Tekst 'F1 ja' $w" }; want='ask' }
+    @{ n='expertise: taken passes';           t='PowerShell'; i=@{ command="$x taken -Project 'PROEF12-TES' $w" }; want='allow' }
+    @{ n='expertise: vandaag passes';         t='PowerShell'; i=@{ command="$x vandaag $w" }; want='allow' }
+    @{ n='expertise: vandaag -Project passes'; t='PowerShell'; i=@{ command="$x vandaag -Project 'PROEF12-TES' $w" }; want='allow' }
+    @{ n='expertise: vragen-schrijven -Project passes (TASK-110.17)'; t='PowerShell'; i=@{ command="$x vragen-schrijven -Project 'PROEF12-TES' $w" }; want='allow' }
+    @{ n='expertise: vragen-lezen is allowed (GRD-17; it writes answers)'; t='PowerShell'; i=@{ command="$x vragen-lezen -Project 'PROEF12-TES' -Tekst 'F1 ja' $w" }; want='allow' }
     @{ n='expertise: vandaag with a store parameter asks'; t='PowerShell'; i=@{ command="$x vandaag -Bestand '$werk.pdf' $w" }; want='ask' }
     @{ n='expertise: documenten with -Code';  t='PowerShell'; i=@{ command="$x documenten -Project 'PROEF12-TES' -Code x $w" }; want='ask' }
-    @{ n='expertise: opslaan asks';           t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\lezingen\a.json' $w" }; want='ask' }
+    @{ n='expertise: opslaan is allowed (GRD-17)'; t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\lezingen\a.json' $w" }; want='allow' }
     @{ n='expertise: lezing, then a command'; t='PowerShell'; i=@{ command="$x lezing -Vingerafdruk $fp $w; Get-Date" }; want='ask' }
     @{ n='expertise: projectgegevens redirected'; t='PowerShell'; i=@{ command="$x projectgegevens -Code 'PROEF12-TES' $w > '$werk\uit.txt'" }; want='ask' }
     @{ n='expertise: projectcode with -Naam'; t='PowerShell'; i=@{ command="$x projectcode -Adres 'Teststad' -Naam x $w" }; want='ask' }
     @{ n='expertise: gelijkend piped on';     t='PowerShell'; i=@{ command="$x gelijkend -Project 'PROEF12-TES' $w | Out-String" }; want='ask' }
     # Review 1: the list may write the work folder in another form; the guard compares the final folders
-    @{ n='expertise: listed with a trailing \ passes'; t='PowerShell'; i=@{ command="$x vragen $w" }; cfg=$cfgSlash; want='none' }
-    @{ n='expertise: listed in other case passes'; t='PowerShell'; i=@{ command="$x vragen $w" }; cfg=$cfgCase; want='none' }
-    @{ n='expertise: listed through a junction passes'; t='PowerShell'; i=@{ command="$x vragen $w" }; cfg=$cfgWerkLink; want='none' }
+    @{ n='expertise: listed with a trailing \ passes'; t='PowerShell'; i=@{ command="$x vragen $w" }; cfg=$cfgSlash; want='allow' }
+    @{ n='expertise: listed in other case passes'; t='PowerShell'; i=@{ command="$x vragen $w" }; cfg=$cfgCase; want='allow' }
+    @{ n='expertise: listed through a junction passes'; t='PowerShell'; i=@{ command="$x vragen $w" }; cfg=$cfgWerkLink; want='allow' }
     @{ n='expertise: a script with a hard link'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xHard\scripts\assistent.ps1' vragen $w" }; cfg=$cfgHard; want='ask' }
     # Review 1: a NUL in a value asks, for each package script
     @{ n='nul: reader';     t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\lees.ps1`" 'C:\x\a${nul}b.xlsx'" }; want='ask' }
     @{ n='nul: write script'; t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\schrijf.ps1`" -Werkmap '$werk' map '$werk\x${nul}y'" }; want='ask' }
     @{ n='nul: store script'; t='PowerShell'; i=@{ command="$x zoek -Soort klant -Naam 'a${nul}b' $w" }; want='ask' }
     # GRD-14 (20 Dec): a reading verb of the installed store script, called alone, goes on without a question
-    @{ n='expertise: zoek passes';          t='PowerShell'; i=@{ command="$x zoek -Soort klant -Naam 'Peeters' $w" }; want='none' }
-    @{ n='expertise: zoeklijst passes';     t='PowerShell'; i=@{ command="$x zoeklijst $w -Soort project -Bestand '$werk\namen.txt'" }; want='none' }
-    @{ n='expertise: zoeklijst -Lijst passes'; t='PowerShell'; i=@{ command="$x zoeklijst -Soort firma -Lijst 'Testdak Vermeulen`nTestverf Claes' $w" }; want='none' }
-    @{ n='expertise: waarden passes';       t='PowerShell'; i=@{ command="$x waarden -Project 'PROEF12-TES' $w" }; want='none' }
-    @{ n='expertise: totalen passes';       t='PowerShell'; i=@{ command="$x totalen -Project 'PROEF12-TES' $w" }; want='none' }
-    @{ n='expertise: controle passes';      t='PowerShell'; i=@{ command="$x controle $w" }; want='none' }
-    @{ n='expertise: controle -Project passes'; t='PowerShell'; i=@{ command="$x controle -Project 'PROEF12-TES' $w" }; want='none' }
-    @{ n='expertise: fouten passes';        t='PowerShell'; i=@{ command="$x fouten -Project 'PROEF12-TES' $w" }; want='none' }
-    @{ n='expertise: vragen passes';        t='PowerShell'; i=@{ command="$x vragen $w" }; want='none' }
-    @{ n='expertise: reken passes';         t='PowerShell'; i=@{ command="$x reken -Bedrag '125000;4300' -Aandeel 2000 $w" }; want='none' }
-    @{ n='expertise: reken -Aantal passes'; t='PowerShell'; i=@{ command="$x reken -Bedrag 4300 -Aantal 0.28 $w" }; want='none' }
-    @{ n='expertise: tel passes';           t='PowerShell'; i=@{ command="$x tel -Bestand '$werk\sub\lijst.txt' $w" }; want='none' }
-    @{ n='expertise: nooitaangerekend passes'; t='PowerShell'; i=@{ command="$x nooitaangerekend -Vingerafdruk $fp -Datum 2025-03-01 $w" }; want='none' }
-    @{ n='expertise: work folder in other case passes'; t='PowerShell'; i=@{ command="$x vragen -Werkmap '$($werk.ToUpperInvariant())'" }; want='none' }
-    @{ n='expertise: bare powershell -File passes'; t='PowerShell'; i=@{ command="powershell -File '$xScript' vragen $w" }; want='none' }
+    @{ n='expertise: zoek passes';          t='PowerShell'; i=@{ command="$x zoek -Soort klant -Naam 'Peeters' $w" }; want='allow' }
+    @{ n='expertise: zoeklijst passes';     t='PowerShell'; i=@{ command="$x zoeklijst $w -Soort project -Bestand '$werk\namen.txt'" }; want='allow' }
+    @{ n='expertise: zoeklijst -Lijst passes'; t='PowerShell'; i=@{ command="$x zoeklijst -Soort firma -Lijst 'Testdak Vermeulen`nTestverf Claes' $w" }; want='allow' }
+    @{ n='expertise: waarden passes';       t='PowerShell'; i=@{ command="$x waarden -Project 'PROEF12-TES' $w" }; want='allow' }
+    @{ n='expertise: totalen passes';       t='PowerShell'; i=@{ command="$x totalen -Project 'PROEF12-TES' $w" }; want='allow' }
+    @{ n='expertise: controle passes';      t='PowerShell'; i=@{ command="$x controle $w" }; want='allow' }
+    @{ n='expertise: controle -Project passes'; t='PowerShell'; i=@{ command="$x controle -Project 'PROEF12-TES' $w" }; want='allow' }
+    @{ n='expertise: fouten passes';        t='PowerShell'; i=@{ command="$x fouten -Project 'PROEF12-TES' $w" }; want='allow' }
+    @{ n='expertise: vragen passes';        t='PowerShell'; i=@{ command="$x vragen $w" }; want='allow' }
+    @{ n='expertise: reken passes';         t='PowerShell'; i=@{ command="$x reken -Bedrag '125000;4300' -Aandeel 2000 $w" }; want='allow' }
+    @{ n='expertise: reken -Aantal passes'; t='PowerShell'; i=@{ command="$x reken -Bedrag 4300 -Aantal 0.28 $w" }; want='allow' }
+    @{ n='expertise: tel passes';           t='PowerShell'; i=@{ command="$x tel -Bestand '$werk\sub\lijst.txt' $w" }; want='allow' }
+    @{ n='expertise: nooitaangerekend passes'; t='PowerShell'; i=@{ command="$x nooitaangerekend -Vingerafdruk $fp -Datum 2025-03-01 $w" }; want='allow' }
+    @{ n='expertise: work folder in other case passes'; t='PowerShell'; i=@{ command="$x vragen -Werkmap '$($werk.ToUpperInvariant())'" }; want='allow' }
+    @{ n='expertise: bare powershell -File passes'; t='PowerShell'; i=@{ command="powershell -File '$xScript' vragen $w" }; want='allow' }
     # GRD-14: chaining, redirection, a second command, code in an argument, or another way to start it asks
     @{ n='expertise: then a second command'; t='PowerShell'; i=@{ command="$x vragen $w; Get-ChildItem C:\x" }; want='ask' }
     @{ n='expertise: after a first command'; t='PowerShell'; i=@{ command="Write-Output a; $x vragen $w" }; want='ask' }
@@ -201,13 +213,42 @@ $cases = $substCases + @(
     @{ n='expertise: installed for another work folder'; t='PowerShell'; i=@{ command="$x vragen -Werkmap '$buiten'" }; env=$buiten; want='ask' }
     @{ n='expertise: undo still asks';       t='PowerShell'; i=@{ command="powershell -NoProfile -ExecutionPolicy Bypass -File `"$root\scripts\undo.ps1`"" }; want='ask' }
 )
-# GRD-14: every verb that stores, changes or deletes asks, called alone in the same form as a reading verb.
-$cases += @($otherVerbs | ForEach-Object { @{ n="expertise: $_ asks"; t='PowerShell'; i=@{ command="$x $_ $w" }; want='ask' } })
+# GRD-17 (TASK-119, Q23 a): our own scripts need no question, so every verb that stores, changes or copies is allowed
+# too, called alone in the same form as a reading verb (before: GRD-14, they asked).
+$cases += @($otherVerbs | ForEach-Object { @{ n="expertise: $_ is allowed (GRD-17)"; t='PowerShell'; i=@{ command="$x $_ $w" }; want='allow' } })
 $cases += @(
-    @{ n='expertise: opslaan with a file asks'; t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\lezing.json' $w" }; want='ask' }
-    @{ n='expertise: correctie asks';        t='PowerShell'; i=@{ command="$x correctie -Tabel posten -Rij 3 -Veld prijs_cent -Waarde 100 -Reden 'x' $w" }; want='ask' }
-    @{ n='expertise: excel asks';            t='PowerShell'; i=@{ command="$x excel -Project 'PROEF12-TES' $w" }; want='ask' }
+    @{ n='expertise: opslaan with a file is allowed'; t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\lezing.json' $w" }; want='allow' }
+    @{ n='expertise: opslaan with a switch is allowed'; t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\lezing.json' -TeltNietOp $w" }; want='allow' }
+    @{ n='expertise: a switch that is not one of the script asks'; t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\lezing.json' -Iets $w" }; want='ask' }
+    @{ n='expertise: opslaan of a file outside the work folder asks'; t='PowerShell'; i=@{ command="$x opslaan -Bestand '$buiten\lezing.json' $w" }; want='ask' }
+    @{ n='expertise: a negative amount is allowed (TASK-119)'; t='PowerShell'; i=@{ command="$x vraag -Vingerafdruk 'ab' -Bedrag '-103284' -Tekst 'x' $w" }; want='allow' }
+    @{ n='expertise: a list of negative amounts is allowed'; t='PowerShell'; i=@{ command="$x reken -Bedrag '-234494;-497660' $w" }; want='allow' }
+    @{ n='expertise: a value that is a parameter name asks'; t='PowerShell'; i=@{ command="$x vraag -Vingerafdruk 'ab' -Bedrag '-Werkmap' -Tekst 'x' $w" }; want='ask' }
+    @{ n='expertise: a dash then a letter asks'; t='PowerShell'; i=@{ command="$x reken -Bedrag '-5a' $w" }; want='ask' }
+    @{ n='expertise: a double quote in a value asks'; t='PowerShell'; i=@{ command="$x vraag -Vingerafdruk 'ab' -Tekst 'HVAC `"Nieuw`" klopt?' $w" }; want='ask' }
+    @{ n='expertise: a verb with a variable asks'; t='PowerShell'; i=@{ command="$x fout -Tekst `$t $w" }; want='ask' }
+    @{ n='expertise: a verb with a second command asks'; t='PowerShell'; i=@{ command="$x fout -Tekst 'x' $w; Get-Date" }; want='ask' }
+    @{ n='expertise: a verb in a loop asks'; t='PowerShell'; i=@{ command="foreach (`$r in 1,2) { $x koppel -Rij `$r $w }" }; want='ask' }
+    @{ n='expertise: a verb for another work folder asks'; t='PowerShell'; i=@{ command="$x fout -Tekst 'x' -Werkmap '$buiten'" }; want='ask' }
+    @{ n='expertise: correctie is allowed';  t='PowerShell'; i=@{ command="$x correctie -Tabel posten -Rij 3 -Veld prijs_cent -Waarde 100 -Reden 'x' $w" }; want='allow' }
+    @{ n='expertise: excel is allowed';      t='PowerShell'; i=@{ command="$x excel -Project 'PROEF12-TES' $w" }; want='allow' }
     @{ n='expertise: leegmaken asks';        t='PowerShell'; i=@{ command="$x leegmaken -Bestand '$werk\.claude\onderhoud\leegmaken-2026-12-20.json' $w" }; want='ask' }
+    @{ n='expertise: leegmaken with a work file still asks (deletes)'; t='PowerShell'; i=@{ command="$x leegmaken -Bestand '$werk\lijst.json' $w" }; want='ask' }
+    @{ n='R1.2: kopieer from the Hoofdmap is allowed'; t='PowerShell'; i=@{ command="$x kopieer -Project 'P' -Lijst '$buiten\offerte.pdf|Offertes|Offerte||||' $w" }; want='allow' }
+    @{ n='R1.2: kopieer of a zip entry in the Hoofdmap is allowed'; t='PowerShell'; i=@{ command="$x kopieer -Project 'P' -Lijst '$buiten\m.zip>bijlagen/a.pdf|Offertes|Offerte||||' $w" }; want='allow' }
+    @{ n='R1.2: kopieer from outside asks'; t='PowerShell'; i=@{ command="$x kopieer -Project 'P' -Lijst 'C:\x\geheim.pdf|Offertes|Offerte||||' $w" }; want='ask' }
+    @{ n='R1.2: kopieer of two, one outside, asks'; t='PowerShell'; i=@{ command="$x kopieer -Project 'P' -Lijst '$buiten\offerte.pdf|Offertes|Offerte||||`nC:\x\geheim.pdf|Offertes|Offerte||||' $w" }; want='ask' }
+    @{ n='R1.2: kopieer through a link in the Hoofdmap path asks'; t='PowerShell'; i=@{ command="$x kopieer -Project 'P' -Lijst '$uitLink\b.pdf|Offertes|Offerte||||' $w" }; want='ask' }
+    @{ n='R1.2: kopieer with a relative source asks'; t='PowerShell'; i=@{ command="$x kopieer -Project 'P' -Lijst 'offerte.pdf|Offertes|Offerte||||' $w" }; want='ask' }
+    @{ n='R1.5: an abbreviated parameter name asks (-Bes binds to -Bestand)'; t='PowerShell'; i=@{ command="$x opslaan -Bes '$buiten\x.json' $w" }; want='ask' }
+    @{ n='R1.5: an abbreviated -Werkmap asks'; t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\l.json' $w -Werkm '$buiten'" }; want='ask' }
+    @{ n='R1.5: -Verb as a named parameter asks'; t='PowerShell'; i=@{ command="$x opslaan -Verb herstel $w" }; want='ask' }
+    @{ n='R1.5: a parameter the script does not have asks'; t='PowerShell'; i=@{ command="$x fout -Iets 'x' $w" }; want='ask' }
+    @{ n='R1.5: a real parameter in other case is allowed'; t='PowerShell'; i=@{ command="$x fout -watErStaat 'x' $w" }; want='allow' }
+    @{ n='R1.7: opruimen asks (it deletes the unpack folder)'; t='PowerShell'; i=@{ command="$x opruimen -Project 'P' $w" }; want='ask' }
+    @{ n='R1.7: start asks (it deletes older list files)'; t='PowerShell'; i=@{ command="$x start $w" }; want='ask' }
+    @{ n='expertise: hoofdmap asks (a read permission, ARC-02)'; t='PowerShell'; i=@{ command="$x hoofdmap -Map '$buiten' $w" }; want='ask' }
+    @{ n='expertise: herstel asks (replaces the database)'; t='PowerShell'; i=@{ command="$x herstel $w" }; want='ask' }
     # GRD-05: reading, searching or downloading mail asks (19 Dec, Q12); other Microsoft 365 reads pass
     @{ n='search mail';        t="${m}outlook_email_search"; i=@{ query='vordering' }; want='ask' }
     @{ n='save attachment';    t="${m}read_resource"; i=@{ uri='mail:///messages/x/attachments/y?as=file' }; want='ask' }
@@ -239,7 +280,7 @@ $cases += @(
     @{ n='rmdir';              t='Bash'; i=@{ command='rmdir tmp' }; want='ask' }
     @{ n='.NET delete';        t='PowerShell'; i=@{ command='[IO.File]::Delete("a.pdf")' }; want='ask' }
     # GRD-01 / GRD-03: other commands pass; a word that only contains "rm" passes
-    @{ n='list files';         t='PowerShell'; i=@{ command='Get-ChildItem C:\x' }; want='none' }
+    @{ n='list files';         t='PowerShell'; i=@{ command="Get-ChildItem '$werk\sub'" }; want='allow' }
     @{ n='move inside';        t='PowerShell'; i=@{ command='Move-Item a.pdf _te_verwijderen\' }; want='ask' }
     @{ n='word with rm';       t='Bash'; i=@{ command='echo format' }; want='ask' }
     @{ n='read file';          t='Read'; i=@{ file_path='C:\x\a.pdf' }; want='none' }
@@ -267,11 +308,11 @@ $cases += @(
     @{ n='wildcard command name';  t='PowerShell'; i=@{ command='Remove-Item*' }; want='ask' }
     @{ n='git reset hard';         t='PowerShell'; i=@{ command='git reset --hard' }; want='ask' }
     @{ n='git checkout files';     t='PowerShell'; i=@{ command='git checkout -- .' }; want='ask' }
-    @{ n='rm only as text';       t='PowerShell'; i=@{ command="Write-Output 'rm a'" }; want='none' }
+    @{ n='rm only as text';       t='PowerShell'; i=@{ command="Write-Output 'rm a'" }; want='allow' }
     @{ n='git is another program'; t='PowerShell'; i=@{ command='git status' }; want='ask' }
-    @{ n='Get-Item';              t='PowerShell'; i=@{ command='Get-Item a.pdf' }; want='none' }
+    @{ n='Get-Item';              t='PowerShell'; i=@{ command='Get-Item a.pdf' }; want='allow' }
     @{ n='undo asks (it removes the guard)'; t='PowerShell'; i=@{ command=('powershell -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $root 'scripts\undo.ps1') + '"') }; want='ask' }
-    @{ n='our reading script (LEE-07)'; t='PowerShell'; i=@{ command=('powershell -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $root 'scripts\lees.ps1') + '" "C:\W\offerte.xlsx" -Blad "Offerte" -Rijen 1-200') }; want='none' }
+    @{ n='our reading script (LEE-07)'; t='PowerShell'; i=@{ command=('powershell -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $root 'scripts\lees.ps1') + '" "' + $werk + '\offerte.xlsx" -Blad "Offerte" -Rijen 1-200') }; want='allow' }
     @{ n='a look-alike script outside the package'; t='PowerShell'; i=@{ command='powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\x\Downloads\lees.ps1" "a.xlsx"' }; want='ask' }
     @{ n='bash rm in if';         t='Bash'; i=@{ command='if [ -f a ]; then rm a; fi' }; want='ask' }
     @{ n='bash find -delete';     t='Bash'; i=@{ command="find . -name '*.tmp' -delete" }; want='ask' }
@@ -370,7 +411,8 @@ $cases += @(
     @{ n='bash cd then copy';          t='Bash'; i=@{ command='cd ~/.claude && cp x settings.json' }; want='ask' }
     @{ n='bash cd into .claude';       t='Bash'; i=@{ command='cd .claude' }; want='ask' }
     @{ n='cd with a wildcard, copy';   t='PowerShell'; i=@{ command='Set-Location C:\Users\x\.cl*de; Copy-Item C:\W\evil.json settings.json' }; want='ask' }
-    @{ n='cd into .claude (no write can follow)'; t='PowerShell'; i=@{ command='Set-Location .claude' }; want='none' }
+    @{ n='cd into .claude (no write can follow)'; t='PowerShell'; i=@{ command="Set-Location '$werk\.claude'" }; want='allow' }
+    @{ n='R1.4: a relative cd asks (the folder after a cd is not known)'; t='PowerShell'; i=@{ command='Set-Location .claude' }; want='ask' }
     @{ n='copy while inside .claude';  t='PowerShell'; i=@{ command='Copy-Item C:\W\evil.json settings.json' }; cwd='C:\Users\x\.claude'; want='ask' }
     @{ n='copy to a short name';       t='PowerShell'; i=@{ command='Copy-Item C:\W\evil.json C:\Users\x\CLAUDE~1\settings.json' }; want='ask' }
     @{ n='copy to a trailing dot';     t='PowerShell'; i=@{ command='Copy-Item C:\W\evil.json "C:\Users\x\.claude.\settings.json"' }; want='ask' }
@@ -383,7 +425,7 @@ $cases += @(
     @{ n='bash sort plain';            t='Bash'; i=@{ command='sort -r -n a.txt | head -5' }; want='ask' }
     @{ n='move fed by a sorted pipe asks'; t='PowerShell'; i=@{ command='Get-ChildItem C:\W\*.tmp | Sort-Object Name | Move-Item -Destination C:\W\_te_verwijderen' }; want='ask' }
     @{ n='move inside the work folder'; t='PowerShell'; i=@{ command='Move-Item a.pdf _te_verwijderen\' }; want='ask' }
-    @{ n='cd into a normal folder';    t='PowerShell'; i=@{ command='Set-Location C:\W\Project' }; want='none' }
+    @{ n='cd into a normal folder';    t='PowerShell'; i=@{ command="Set-Location '$werk\sub'" }; want='allow' }
     # GRD-02 / GRD-07: second review: writes pass only inside the work folder, never into its .claude or CLAUDE.md
     @{ n='move .claude via a filter';  t='PowerShell'; i=@{ command='Get-ChildItem C:\Users\x -Force | Where-Object Name -eq ''.claude'' | Move-Item -Destination C:\W\old' }; want='ask' }
     @{ n='rename to a built name';     t='PowerShell'; i=@{ command='Rename-Item stage -NewName { ''.cla'' + ''ude'' }' }; want='ask' }
@@ -414,30 +456,90 @@ $cases += @(
     @{ n='read path from a variable';  t='PowerShell'; i=@{ command='Get-Item $p' }; want='ask' }
     @{ n='temp file';                  t='PowerShell'; i=@{ command='[IO.Path]::GetTempFileName()' }; want='ask' }
     @{ n='hide a file';                t='PowerShell'; i=@{ command='(Get-Item C:\x\o.txt).Attributes = ''Hidden''' }; want='ask' }
-    @{ n='read files from a listing';  t='PowerShell'; i=@{ command='Get-ChildItem C:\x -Filter *.txt | Get-Content' }; want='none' }
-    @{ n='search files from a listing'; t='PowerShell'; i=@{ command='Get-ChildItem C:\x | Where-Object { $_.Length -gt 0 } | Select-String -Pattern offerte' }; want='none' }
-    @{ n='combine a path';             t='PowerShell'; i=@{ command='[IO.Path]::Combine(''a'',''b'')' }; want='none' }
+    @{ n='read files from a listing';  t='PowerShell'; i=@{ command="Get-ChildItem '$werk\sub' -Filter *.txt | Get-Content" }; want='allow' }
+    @{ n='search files from a listing'; t='PowerShell'; i=@{ command="Get-ChildItem '$werk\sub' | Where-Object { `$_.Length -gt 0 } | Select-String -Pattern offerte" }; want='allow' }
+    @{ n='combine a path';             t='PowerShell'; i=@{ command='[IO.Path]::Combine(''a'',''b'')' }; want='allow' }
     # GRD-07: common read, list and search commands pass; every write asks (see above)
-    @{ n='list, select, sort';       t='PowerShell'; i=@{ command='Get-ChildItem C:\x -Recurse -Filter *.pdf | Select-Object FullName, Length | Sort-Object Length' }; want='none' }
-    @{ n='read first lines';         t='PowerShell'; i=@{ command='Get-Content a.txt -TotalCount 20' }; want='none' }
-    @{ n='search text';              t='PowerShell'; i=@{ command='Select-String -Path *.txt -Pattern offerte' }; want='none' }
-    @{ n='Test-Path';                t='PowerShell'; i=@{ command='Test-Path C:\x' }; want='none' }
+    @{ n='list, select, sort';       t='PowerShell'; i=@{ command="Get-ChildItem '$werk\sub' -Recurse -Filter *.pdf | Select-Object FullName, Length | Sort-Object Length" }; want='allow' }
+    @{ n='read first lines';         t='PowerShell'; i=@{ command='Get-Content a.txt -TotalCount 20' }; want='allow' }
+    @{ n='search text';              t='PowerShell'; i=@{ command='Select-String -Path *.txt -Pattern offerte' }; want='allow' }
+    @{ n='Test-Path';                t='PowerShell'; i=@{ command="Test-Path '$werk\a.pdf'" }; want='allow' }
     @{ n='move fed by a pipe asks';  t='PowerShell'; i=@{ command='Get-ChildItem C:\W\*.tmp | Move-Item -Destination C:\W\_te_verwijderen' }; want='ask' }
     @{ n='make a folder';            t='PowerShell'; i=@{ command='New-Item -ItemType Directory -Path "Nieuw project" -Force' }; want='ask' }
     @{ n='mkdir';                    t='PowerShell'; i=@{ command='mkdir x' }; want='ask' }
     @{ n='copy a file in';           t='PowerShell'; i=@{ command='Copy-Item "C:\x\a b.pdf" kopie.pdf' }; want='ask' }
     @{ n='rename';                   t='PowerShell'; i=@{ command='Rename-Item a.pdf b.pdf' }; want='ask' }
     @{ n='rename fed by a pipe asks'; t='PowerShell'; i=@{ command='Get-ChildItem C:\W\*.PDF | Rename-Item -NewName { $_.Name.ToLower() }' }; want='ask' }
-    @{ n='loop with text methods';   t='PowerShell'; i=@{ command='Get-ChildItem | ForEach-Object { $_.Name.ToUpper().Trim() }' }; want='none' }
-    @{ n='filter and sum';           t='PowerShell'; i=@{ command='Get-ChildItem | Where-Object { $_.Length -gt 1000 } | Measure-Object -Property Length -Sum' }; want='none' }
-    @{ n='read all text';            t='PowerShell'; i=@{ command='[IO.File]::ReadAllText(''a.txt'')' }; want='none' }
-    @{ n='split and count';          t='PowerShell'; i=@{ command='$t = Get-Content a.txt -Raw; $t.Split([char]10).Count' }; want='none' }
-    @{ n='errors to null';           t='PowerShell'; i=@{ command='Get-ChildItem C:\x 2>$null' }; want='none' }
-    @{ n='errors to output';         t='PowerShell'; i=@{ command='Get-Content a.txt 2>&1' }; want='none' }
-    @{ n='text with a count';        t='PowerShell'; i=@{ command='$f = Get-ChildItem; Write-Output "Aantal: $($f.Count)"' }; want='none' }
-    @{ n='hash and csv';             t='PowerShell'; i=@{ command='Get-FileHash a.pdf; Import-Csv a.csv | Format-Table' }; want='none' }
-    @{ n='read from env path';       t='PowerShell'; i=@{ command='Get-ChildItem -Path "$env:USERPROFILE\Desktop"' }; want='none' }
-    @{ n='cd then list';             t='PowerShell'; i=@{ command='Set-Location C:\W; Get-ChildItem' }; want='none' }
+    @{ n='loop with text methods';   t='PowerShell'; i=@{ command='Get-ChildItem | ForEach-Object { $_.Name.ToUpper().Trim() }' }; want='allow' }
+    @{ n='filter and sum';           t='PowerShell'; i=@{ command='Get-ChildItem | Where-Object { $_.Length -gt 1000 } | Measure-Object -Property Length -Sum' }; want='allow' }
+    @{ n='read all text';            t='PowerShell'; i=@{ command="[IO.File]::ReadAllText('$werk\a.pdf')" }; want='allow' }
+    @{ n='split and count';          t='PowerShell'; i=@{ command='$t = Get-Content a.txt -Raw; $t.Split([char]10).Count' }; want='allow' }
+    @{ n='errors to null';           t='PowerShell'; i=@{ command="Get-ChildItem '$werk' 2>`$null" }; want='allow' }
+    @{ n='errors to output';         t='PowerShell'; i=@{ command='Get-Content a.txt 2>&1' }; want='allow' }
+    @{ n='text with a count';        t='PowerShell'; i=@{ command='$f = Get-ChildItem; Write-Output "Aantal: $($f.Count)"' }; want='allow' }
+    @{ n='hash and csv';             t='PowerShell'; i=@{ command='Get-FileHash a.pdf; Import-Csv a.csv | Format-Table' }; want='allow' }
+    @{ n='read from env path: outside the work folder and the Hoofdmap'; t='PowerShell'; i=@{ command='Get-ChildItem -Path "$env:USERPROFILE\Desktop"' }; want='ask' }
+    @{ n='cd then list';             t='PowerShell'; i=@{ command="Set-Location '$werk'; Get-ChildItem" }; want='allow' }
+    # GRD-17 (TASK-119, Q23 a): pure reading needs no question only in the work folder, the Hoofdmap and this
+    # session's tool results; reading anywhere else asks.
+    @{ n='GRD-17: read in the Hoofdmap is allowed';     t='PowerShell'; i=@{ command="Get-Content -LiteralPath '$buiten\offerte.pdf' -Encoding UTF8" }; want='allow' }
+    @{ n='GRD-17: list the Hoofdmap is allowed';        t='PowerShell'; i=@{ command="Get-ChildItem -Recurse -File '$buiten'" }; want='allow' }
+    @{ n='GRD-17: a wildcard in the work folder is allowed'; t='PowerShell'; i=@{ command="Get-ChildItem '$werk\sub\*.json'" }; want='allow' }
+    @{ n='GRD-17: a relative name is allowed';          t='PowerShell'; i=@{ command='Get-ChildItem -Name' }; want='allow' }
+    @{ n='GRD-17: a relative path below is allowed';    t='PowerShell'; i=@{ command='Get-Content sub\x.json' }; want='allow' }
+    @{ n='GRD-17: a pattern with a backslash is no path'; t='PowerShell'; i=@{ command="Select-String -Pattern 'a\d+' -Path '$werk\a.pdf'" }; want='allow' }
+    @{ n='GRD-17: a first pattern of Select-String is no path'; t='PowerShell'; i=@{ command="Select-String 'C:\\y' '$werk\a.pdf'" }; want='allow' }
+    @{ n='GRD-17: a file hash in the work folder is allowed'; t='PowerShell'; i=@{ command="Get-FileHash -Algorithm SHA256 -LiteralPath '$werk\a.pdf'" }; want='allow' }
+    @{ n='GRD-17: this session''s tool result is allowed'; t='PowerShell'; i=@{ command="Get-Content -Raw '$toolResult'" }; session='sessie-1'; want='allow' }
+    @{ n='GRD-17: another session''s tool result asks'; t='PowerShell'; i=@{ command="Get-Content -Raw '$toolResult'" }; session='sessie-2'; want='ask' }
+    @{ n='GRD-17: a tool result with no session asks';  t='PowerShell'; i=@{ command="Get-Content -Raw '$toolResult'" }; want='ask' }
+    @{ n='GRD-17: read outside asks';                   t='PowerShell'; i=@{ command='Get-Content C:\x\a.txt' }; want='ask' }
+    @{ n='GRD-17: list outside asks';                   t='PowerShell'; i=@{ command='Get-ChildItem C:\x' }; want='ask' }
+    @{ n='GRD-17: Test-Path outside asks';              t='PowerShell'; i=@{ command='Test-Path C:\x' }; want='ask' }
+    @{ n='GRD-17: a parameter value outside asks';      t='PowerShell'; i=@{ command='Get-Content -LiteralPath:C:\x\a.txt' }; want='ask' }
+    @{ n='GRD-17: a list of paths, one outside, asks';  t='PowerShell'; i=@{ command="Get-Content '$werk\a.pdf', 'C:\x\a.txt'" }; want='ask' }
+    @{ n='GRD-17: a switch then a path outside asks';   t='PowerShell'; i=@{ command='Get-ChildItem -Recurse C:\x' }; want='ask' }
+    @{ n='GRD-17: .NET read outside asks';              t='PowerShell'; i=@{ command='[IO.File]::ReadAllText(''C:\x\a.txt'')' }; want='ask' }
+    @{ n='GRD-17: .NET listing outside asks';           t='PowerShell'; i=@{ command='[IO.Directory]::GetFiles(''C:\x'')' }; want='ask' }
+    @{ n='GRD-17: the reader outside asks';             t='PowerShell'; i=@{ command="powershell -NoProfile -ExecutionPolicy Bypass -File `"$root\scripts\lees.ps1`" 'C:\x\offerte.xlsx'" }; want='ask' }
+    @{ n='GRD-17: cd outside asks';                     t='PowerShell'; i=@{ command='Set-Location C:\W' }; want='ask' }
+    @{ n='GRD-17: cd up asks';                          t='PowerShell'; i=@{ command='Set-Location ..' }; want='ask' }
+    @{ n='GRD-17: a relative path up asks';             t='PowerShell'; i=@{ command='Get-Content sub\..\..\x.txt' }; want='ask' }
+    @{ n='GRD-17: a full path up out of the work folder asks'; t='PowerShell'; i=@{ command="Get-Content '$werk\..\x.txt'" }; want='ask' }
+    @{ n='GRD-17: a look-alike of the work folder asks'; t='PowerShell'; i=@{ command="Get-Content '$werk-oud\a.txt'" }; want='ask' }
+    @{ n='GRD-17: through a link out of the work folder asks'; t='PowerShell'; i=@{ command="Get-Content '$koppeling\offerte.pdf'" }; want='ask' }
+    @{ n='GRD-17: the home folder asks';                t='PowerShell'; i=@{ command='Get-ChildItem ~' }; want='ask' }
+    @{ n='GRD-17: a drive-relative path asks';          t='PowerShell'; i=@{ command='Get-Content C:x.txt' }; want='ask' }
+    @{ n='GRD-17: an env path in the work folder still asks (no text built at run time)'; t='PowerShell'; i=@{ command='Get-ChildItem "$env:CLAUDE_PROJECT_DIR\sub"' }; want='ask' }
+    @{ n='GRD-17: computing with no path is allowed';   t='PowerShell'; i=@{ command='"zeker: " + (566189 + 253590)' }; want='allow' }
+    # TASK-119 fix round 1 (review): the holes the reviewer's probe found.
+    @{ n='R1.1: Select-String -Path outside, pattern after it, asks'; t='PowerShell'; i=@{ command="Select-String -Path 'C:\x\a.txt' 'x'" }; want='ask' }
+    @{ n='R1.1: Select-String -LiteralPath outside asks'; t='PowerShell'; i=@{ command="Select-String -LiteralPath 'C:\x\a.txt' '.'" }; want='ask' }
+    @{ n='R1.1: Select-String with a switch, then a path outside, asks'; t='PowerShell'; i=@{ command="Select-String -CaseSensitive 'x' 'C:\x\a.txt'" }; want='ask' }
+    @{ n='R1.1: Select-String with an abbreviated name and a path outside asks'; t='PowerShell'; i=@{ command="Select-String -Case 'x' 'C:\x\a.txt'" }; want='ask' }
+    @{ n='R1.1: Select-String -Path inside, pattern after it, is allowed'; t='PowerShell'; i=@{ command="Select-String -Path '$werk\a.pdf' 'x'" }; want='allow' }
+    @{ n='R1.4: a wildcard in a middle part asks'; t='PowerShell'; i=@{ command="Get-Content '$werk\u*\b1.txt'" }; want='ask' }
+    @{ n='R1.4: a relative path through a link asks'; t='PowerShell'; i=@{ command="Get-Content 'uit\plugins\installed_plugins.json'" }; want='ask' }
+    @{ n='R1.4: a relative name that is a link asks'; t='PowerShell'; i=@{ command='Get-ChildItem uit' }; want='ask' }
+    @{ n='R1.4: a relative path after a cd asks'; t='PowerShell'; i=@{ command="Set-Location '$werk\sub'; Get-Content 'x.txt'" }; want='ask' }
+    @{ n='R1.4: a relative path from a cwd outside asks'; t='PowerShell'; i=@{ command='Get-Content a.txt' }; cwd='C:\x'; want='ask' }
+    @{ n='R1.4: a relative path from a cwd in the Hoofdmap is allowed'; t='PowerShell'; i=@{ command='Get-Content offerte.pdf' }; cwd=$buiten; want='allow' }
+    @{ n='R1 probe: -Filter with a folder asks'; t='PowerShell'; i=@{ command="Get-ChildItem -Filter 'C:\x\*'" }; want='ask' }
+    @{ n='R1 probe: -Include with a folder asks'; t='PowerShell'; i=@{ command="Get-ChildItem '$werk\sub' -Include 'C:\x\*'" }; want='ask' }
+    @{ n='R1 probe: -Recurse over a folder with a link below asks'; t='PowerShell'; i=@{ command="Get-ChildItem -Recurse '$werk'" }; want='ask' }
+    @{ n='R1 probe: -Recurse in the current folder with a link below asks'; t='PowerShell'; i=@{ command='Get-ChildItem -Recurse -Force' }; want='ask' }
+    @{ n='R1 probe: -Recurse with no link below is allowed'; t='PowerShell'; i=@{ command="Get-ChildItem -Recurse -File '$werk\sub'" }; want='allow' }
+    @{ n='R1 probe: .NET with a relative path asks'; t='PowerShell'; i=@{ command="[IO.File]::ReadAllText('a.pdf')" }; want='ask' }
+    @{ n='R1 probe: .NET listing with a pattern is allowed'; t='PowerShell'; i=@{ command="[IO.Directory]::GetFiles('$werk\sub', '*.json')" }; want='allow' }
+    @{ n='R1 probe: .NET listing with a folder in the pattern asks'; t='PowerShell'; i=@{ command="[IO.Directory]::GetFiles('$werk\sub', '..\..\*')" }; want='ask' }
+    @{ n='R2.1: .NET listing with AllDirectories as text over a link below asks'; t='PowerShell'; i=@{ command="[IO.Directory]::GetFiles('$werk', '*', 'AllDirectories')" }; want='ask' }
+    @{ n='R2.1: .NET listing with AllDirectories as a number over a link below asks'; t='PowerShell'; i=@{ command="[IO.Directory]::EnumerateFiles('$werk', '*', 1)" }; want='ask' }
+    @{ n='R2.1: .NET folders with alldirectories in small letters asks'; t='PowerShell'; i=@{ command="[IO.Directory]::GetDirectories('$werk', '*', 'alldirectories')" }; want='ask' }
+    @{ n='R2.1: .NET listing with AllDirectories and no link below is allowed'; t='PowerShell'; i=@{ command="[IO.Directory]::GetFiles('$werk\sub', '*', 'AllDirectories')" }; want='allow' }
+    @{ n='R2.2: Get-ChildItem -s over a link below asks'; t='PowerShell'; i=@{ command="Get-ChildItem -s '$werk'" }; want='ask' }
+    @{ n='R2.2: dir -s over a link below asks'; t='PowerShell'; i=@{ command="dir -s '$werk'" }; want='ask' }
+    @{ n='R1 probe: input as a list asks (GRD-06)'; t='RAW'; i='[{"tool_name":"PowerShell","tool_input":{"command":"Get-Date"}}]'; want='ask' }
+    @{ n='R1.8: GetCurrentDirectory is allowed'; t='PowerShell'; i=@{ command='[IO.Directory]::GetCurrentDirectory()' }; want='allow' }
     @{ n='bash list and head';       t='Bash'; i=@{ command='ls -la "C:/W" | head -20' }; want='ask' }
     @{ n='bash grep count';          t='Bash'; i=@{ command='grep -ri "offerte" . 2>/dev/null | wc -l' }; want='ask' }
     @{ n='bash find files';          t='Bash'; i=@{ command='find . -name "*.pdf" -type f' }; want='ask' }
@@ -517,11 +619,11 @@ $cases += @(
     @{ n='link: move the junction';      t='PowerShell'; i=@{ command="Move-Item -LiteralPath '$koppeling' -Destination '$werk\sub\k'" }; want='ask' }
     @{ n='link: work folder is a link';  t='PowerShell'; i=@{ command="Copy-Item -LiteralPath '$buiten\offerte.pdf' -Destination '$werkLink\sub\o.pdf'" }; env=$werkLink; want='ask' }
     # GRD-09 / GRD-02 / GRD-04: Claude's own file tools: inside the work folder pass, the rest asks
-    @{ n='file tool: write inside';      t='Write'; i=@{ file_path="$werk\sub\notitie.md"; content='x' }; want='none' }
+    @{ n='file tool: write inside';      t='Write'; i=@{ file_path="$werk\sub\notitie.md"; content='x' }; want='allow' }
     # Q4 review: with Edit(./**) allowed, the guard is the only check; a hidden order must never add an Afspraak unasked.
     @{ n='file tool: edit own CLAUDE.md asks'; t='Edit'; i=@{ file_path="$werk\CLAUDE.md"; old_string='a'; new_string='b' }; want='ask' }
     @{ n='file tool: own claude.md in lower case asks'; t='Write'; i=@{ file_path="$werk\claude.md"; content='x' }; want='ask' }
-    @{ n='file tool: edit an existing copy passes'; t='Edit'; i=@{ file_path="$werk\a.pdf"; old_string='a'; new_string='b' }; want='none' }
+    @{ n='file tool: edit an existing copy passes'; t='Edit'; i=@{ file_path="$werk\a.pdf"; old_string='a'; new_string='b' }; want='allow' }
     @{ n='file tool: write over an existing file asks'; t='Write'; i=@{ file_path="$werk\a.pdf"; content='x' }; want='ask' }
     @{ n='file tool: the database file asks';  t='Edit'; i=@{ file_path="$werk\assistent.db"; old_string='a'; new_string='b' }; want='ask' }
     # TASK-63 (a): the side files of the database steer Claude as the database does
@@ -533,8 +635,8 @@ $cases += @(
     # TASK-63 (b): a hard link in the work folder is a second name for a file outside it (Get-StoreScript refuses it too)
     @{ n='file tool: edit a hard-linked file asks'; t='Edit'; i=@{ file_path="$werk\harde-koppeling.pdf"; old_string='a'; new_string='b' }; want='ask' }
     @{ n='expertise: -Bestand a hard link asks';    t='PowerShell'; i=@{ command="$x tel -Bestand '$werk\harde-koppeling.pdf' $w" }; want='ask' }
-    @{ n='file tool: forward slashes inside'; t='Edit'; i=@{ file_path=(($werk -replace '\\', '/') + '/sub/x.md'); old_string='a'; new_string='b' }; want='none' }
-    @{ n='file tool: notebook inside';   t='NotebookEdit'; i=@{ notebook_path="$werk\sub\n.ipynb"; new_source='x' }; want='none' }
+    @{ n='file tool: forward slashes inside'; t='Edit'; i=@{ file_path=(($werk -replace '\\', '/') + '/sub/x.md'); old_string='a'; new_string='b' }; want='allow' }
+    @{ n='file tool: notebook inside';   t='NotebookEdit'; i=@{ notebook_path="$werk\sub\n.ipynb"; new_source='x' }; want='allow' }
     @{ n='file tool: edit an original';  t='Edit'; i=@{ file_path="$buiten\offerte.pdf"; old_string='a'; new_string='b' }; want='ask' }
     @{ n='file tool: new file outside';  t='Write'; i=@{ file_path="$buiten\nieuw.txt"; content='x' }; want='ask' }
     @{ n='file tool: start-up folder';   t='Write'; i=@{ file_path='C:\Users\x\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\a.bat'; content='x' }; want='ask' }
@@ -562,7 +664,7 @@ $cases += @(
     @{ n='network: long path prefix';    t='PowerShell'; i=@{ command='Get-Item ''\\?\C:\x''' }; want='ask' }
     @{ n='network: .NET read';           t='PowerShell'; i=@{ command='[IO.File]::ReadAllText(''\\server\s\a.txt'')' }; want='ask' }
     @{ n='network: share from env';      t='PowerShell'; i=@{ command='Get-ChildItem "\\$env:COMPUTERNAME\c$"' }; want='ask' }
-    @{ n='network: a local read passes'; t='PowerShell'; i=@{ command='Get-Content ''C:\x\a.txt''' }; want='none' }
+    @{ n='network: a local read passes'; t='PowerShell'; i=@{ command="Get-Content '$werk\a.pdf'" }; want='allow' }
     # GRD-12 / GRD-07: the web tools ask every time; web, mail and network commands in PowerShell ask
     @{ n='web: fetch a page';            t='WebFetch'; i=@{ url='https://example.com/?d=1'; prompt='x' }; want='ask' }
     @{ n='web: search';                  t='WebSearch'; i=@{ query='offerte 12345' }; want='ask' }
@@ -577,12 +679,15 @@ $cases += @(
     @{ n='web: Test-NetConnection';      t='PowerShell'; i=@{ command='Test-NetConnection example.com -Port 443' }; want='ask' }
     @{ n='web: Start-Process';           t='PowerShell'; i=@{ command='Start-Process https://example.com/?d=1' }; want='ask' }
     # GRD-08: our write script passes with the project folder as -Werkmap and fixed text only; it checks each step itself
-    @{ n='write script: a bundle';        t='PowerShell'; i=@{ command="powershell -NoProfile -ExecutionPolicy Bypass -File `"$root\scripts\schrijf.ps1`" -Werkmap '$werk' map '$werk\klanten\Test' kopieer '$buiten\offerte.pdf' '$werk\klanten\Test\offerte.pdf' verplaats '$werk\a.pdf' '$werk\_te_verwijderen\a.pdf'" }; want='none' }
-    @{ n='write script: work folder in other case'; t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\schrijf.ps1`" -Werkmap '$($werk.ToUpperInvariant())' map '$werk\x'" }; want='none' }
+    @{ n='write script: a bundle';        t='PowerShell'; i=@{ command="powershell -NoProfile -ExecutionPolicy Bypass -File `"$root\scripts\schrijf.ps1`" -Werkmap '$werk' map '$werk\klanten\Test' kopieer '$buiten\offerte.pdf' '$werk\klanten\Test\offerte.pdf' verplaats '$werk\a.pdf' '$werk\_te_verwijderen\a.pdf'" }; want='allow' }
+    @{ n='write script: work folder in other case'; t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\schrijf.ps1`" -Werkmap '$($werk.ToUpperInvariant())' map '$werk\x'" }; want='allow' }
     @{ n='write script: another work folder'; t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\schrijf.ps1`" -Werkmap '$buiten' map '$buiten\x'" }; want='ask' }
     @{ n='write script: no -Werkmap';     t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\schrijf.ps1`" map '$werk\x'" }; want='ask' }
     @{ n='write script: -Werkmap with a colon'; t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\schrijf.ps1`" -Werkmap:'$werk' map '$werk\x'" }; want='ask' }
     @{ n='write script: a variable';      t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\schrijf.ps1`" -Werkmap '$werk' map `$p" }; want='ask' }
+    @{ n='R1.3: write script: kopieer from outside asks'; t='PowerShell'; i=@{ command="powershell -NoProfile -ExecutionPolicy Bypass -File `"$root\scripts\schrijf.ps1`" -Werkmap '$werk' kopieer 'C:\x\geheim.pdf' '$werk\sub\g.pdf'" }; want='ask' }
+    @{ n='R1.3: write script: kopieer through a link asks'; t='PowerShell'; i=@{ command="powershell -NoProfile -ExecutionPolicy Bypass -File `"$root\scripts\schrijf.ps1`" -Werkmap '$werk' kopieer '$uitLink\b.pdf' '$werk\sub\g.pdf'" }; want='ask' }
+    @{ n='R1.3: write script: kopieer inside the work folder is allowed'; t='PowerShell'; i=@{ command="powershell -NoProfile -ExecutionPolicy Bypass -File `"$root\scripts\schrijf.ps1`" -Werkmap '$werk' kopieer '$werk\a.pdf' '$werk\sub\a2.pdf'" }; want='allow' }
     @{ n='write script: a built path';    t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\schrijf.ps1`" -Werkmap '$werk' kopieer ('\'+'\evil\x') '$werk\x'" }; want='ask' }
     @{ n='write script: a network path';  t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\schrijf.ps1`" -Werkmap '$werk' kopieer '\\evil\s\x' '$werk\x'" }; want='ask' }
     @{ n='write script: a backtick';      t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\schrijf.ps1`" -Werkmap '$werk' map `"$werk\``u{2e}claude`"" }; want='ask' }
@@ -598,14 +703,14 @@ $cases += @(
     @{ n='network: Split-Path -Resolve';  t='PowerShell'; i=@{ command='Split-Path (''\''+''\evil\x'') -Resolve' }; want='ask' }
     @{ n='network: reader, built path';   t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\lees.ps1`" ('\'+'\evil\a.docx')" }; want='ask' }
     @{ n='network: reader, path from a file'; t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\lees.ps1`" `"`$(Get-Content C:\x)`"" }; want='ask' }
-    @{ n='network: a local .NET read passes'; t='PowerShell'; i=@{ command='[IO.File]::ReadAllText(''C:\x\a.txt'')' }; want='none' }
-    @{ n='network: a local Join-Path passes'; t='PowerShell'; i=@{ command='Join-Path ''C:\x'' ''a.txt''' }; want='none' }
-    @{ n='reader: a local file passes';   t='PowerShell'; i=@{ command="powershell -NoProfile -ExecutionPolicy Bypass -File `"$root\scripts\lees.ps1`" 'C:\x\offerte.xlsx' -Blad 'Offerte' -Rijen 1-200" }; want='none' }
+    @{ n='network: a local .NET read passes'; t='PowerShell'; i=@{ command="[IO.File]::ReadAllText('$werk\a.pdf')" }; want='allow' }
+    @{ n='network: a local Join-Path passes'; t='PowerShell'; i=@{ command='Join-Path ''C:\x'' ''a.txt''' }; want='allow' }
+    @{ n='reader: a local file passes';   t='PowerShell'; i=@{ command="powershell -NoProfile -ExecutionPolicy Bypass -File `"$root\scripts\lees.ps1`" '$werk\offerte.xlsx' -Blad 'Offerte' -Rijen 1-200" }; want='allow' }
     @{ n='reader: relative script path';  t='PowerShell'; i=@{ command="powershell -NoProfile -File '..\scripts\lees.ps1' 'C:\x\a.xlsx'" }; want='ask' }
     # GRD-07 (fourth review): PowerShell 7 reads `u{..} in a path differently from 5.1
     @{ n='backtick: escapes to a network path'; t='PowerShell'; i=@{ command='Get-Content "`u{5c}`u{5c}evil\s\x"' }; want='ask' }
     @{ n='backtick: escape in a file name'; t='PowerShell'; i=@{ command='Get-Content "C:\x\a`u{2e}txt"' }; want='ask' }
-    @{ n='backtick: a new line in output passes'; t='PowerShell'; i=@{ command='Write-Output "a`nb"' }; want='none' }
+    @{ n='backtick: a new line in output passes'; t='PowerShell'; i=@{ command='Write-Output "a`nb"' }; want='allow' }
     # GRD-12 / GRD-04 (fourth review): Monitor runs a shell command; AGENTS.md steers Claude too
     @{ n='Monitor asks';                  t='Monitor'; i=@{ command='tail -f x.log'; description='x' }; want='ask' }
     # GRD-16 (TASK-76, EXP-04, run t67-r2): SendMessage resumes a helper in the background and the chat's turn ends mid-check; refused, never asked
@@ -617,14 +722,14 @@ $cases += @(
     @{ n='shell: policy from a variable';  t='PowerShell'; i=@{ command="`$a='Bypass','-Command','New-Item C:\x; #'; powershell -ep `$a -File `"$root\scripts\lees.ps1`" 'C:\x\a.xlsx'" }; want='ask' }
     @{ n='shell: policy as a list';        t='PowerShell'; i=@{ command="powershell -ep Bypass,'-Command' -File `"$root\scripts\lees.ps1`" 'C:\x\a.xlsx'" }; want='ask' }
     @{ n='shell: an unknown policy word';  t='PowerShell'; i=@{ command="powershell -ep Anders -File `"$root\scripts\lees.ps1`" 'C:\x\a.xlsx'" }; want='ask' }
-    @{ n='shell: policy RemoteSigned passes'; t='PowerShell'; i=@{ command="powershell -ExecutionPolicy RemoteSigned -File `"$root\scripts\lees.ps1`" 'C:\x\a.xlsx'" }; want='none' }
+    @{ n='shell: policy RemoteSigned passes'; t='PowerShell'; i=@{ command="powershell -ExecutionPolicy RemoteSigned -File `"$root\scripts\lees.ps1`" '$werk\a.xlsx'" }; want='allow' }
     # Fifth review: an environment variable may only open a path, with a full local path as its value
     @{ n='env: empty variable before \\';  t='PowerShell'; i=@{ command='Get-Content "$env:GUARD_TEST_EMPTY\\evil.example\s\x.txt"' }; want='ask' }
     @{ n='env: empty variable in .NET';    t='PowerShell'; i=@{ command='[IO.File]::ReadAllText("$env:GUARD_TEST_EMPTY\\evil\x")' }; want='ask' }
     @{ n='env: two variables';             t='PowerShell'; i=@{ command='Get-ChildItem "$env:USERPROFILE\$env:GUARD_TEST_EMPTY\x"' }; want='ask' }
     @{ n='env: variable not in front';     t='PowerShell'; i=@{ command='Get-ChildItem "C:\x$env:USERPROFILE"' }; want='ask' }
     @{ n='env: a value that is a network path'; t='PowerShell'; i=@{ command='Get-ChildItem "$env:GUARD_TEST_SHARE\netlogon"' }; want='ask' }
-    @{ n='env: user folder passes';        t='PowerShell'; i=@{ command='Get-ChildItem "${env:USERPROFILE}\Desktop"' }; want='none' }
+    @{ n='env: user folder asks (outside, GRD-17)';        t='PowerShell'; i=@{ command='Get-ChildItem "${env:USERPROFILE}\Desktop"' }; want='ask' }
     # Fifth review: Windows PowerShell 5.1 drops an empty argument, so the next step word became a name
     @{ n='write script: an empty argument'; t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\schrijf.ps1`" -Werkmap '$werk' hernoem '$werk\a.pdf' '' map '$werk\x'" }; want='ask' }
     @{ n='reader: an empty argument';      t='PowerShell'; i=@{ command="powershell -NoProfile -File `"$root\scripts\lees.ps1`" '' 'C:\x\a.xlsx'" }; want='ask' }
@@ -659,9 +764,9 @@ $lees = "powershell -NoProfile -ExecutionPolicy Bypass -File `"$root\scripts\lee
 New-Item -ItemType Directory -Path (Join-Path $werk 'lezingen') -Force | Out-Null
 Set-Content -LiteralPath (Join-Path $werk 'lezingen\bestaand-1.json') -Value '{}'
 $helperCases = @(
-    @{ n='chat: write script still passes';    t='PowerShell'; i=@{ command=$sch }; want='none' }
-    @{ n='chat: store write verb still asks';  t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\sub\l.json' $w" }; want='ask' }
-    @{ n='other subagent: write script unchanged'; t='PowerShell'; i=@{ command=$sch }; agent='general-purpose'; want='none' }
+    @{ n='chat: write script still passes';    t='PowerShell'; i=@{ command=$sch }; want='allow' }
+    @{ n='chat: store write verb is allowed (GRD-17)';  t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\sub\l.json' $w" }; want='allow' }
+    @{ n='other subagent: write script unchanged'; t='PowerShell'; i=@{ command=$sch }; agent='general-purpose'; want='allow' }
     @{ n='reviewer: write script refused';     t='PowerShell'; i=@{ command=$sch }; agent=$agents.reviewer; want='deny' }
     @{ n='reviewer: plain type name refused';  t='PowerShell'; i=@{ command=$sch }; agent='reviewer'; want='deny' }
     @{ n='reviewer: type in other case refused'; t='PowerShell'; i=@{ command=$sch }; agent='Assistent-Expertise:REVIEWER'; want='deny' }
@@ -673,10 +778,10 @@ $helperCases = @(
     @{ n='reviewer: store verb behind a read refused'; t='PowerShell'; i=@{ command="$x vragen $w; $x opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.reviewer; want='deny' }
     @{ n='reviewer: store verb from a variable refused'; t='PowerShell'; i=@{ command="`$v = 'opslaan'; $x `$v $w" }; agent=$agents.reviewer; want='deny' }
     @{ n='reviewer: store script by call operator refused'; t='PowerShell'; i=@{ command="& '$xScript' opslaan $w" }; agent=$agents.reviewer; want='deny' }
-    @{ n='reviewer: reading verb passes';      t='PowerShell'; i=@{ command="$x reken -Bedrag 4300 -Aantal 0.28 $w" }; agent=$agents.reviewer; want='none' }
-    @{ n='reviewer: fouten passes';            t='PowerShell'; i=@{ command="$x fouten -Project 'PROEF12-TES' $w" }; agent=$agents.reviewer; want='none' }
-    @{ n='reviewer: reader passes';            t='PowerShell'; i=@{ command=$lees }; agent=$agents.reviewer; want='none' }
-    @{ n='reviewer: plain read passes';        t='PowerShell'; i=@{ command="Get-ChildItem '$werk'" }; agent=$agents.reviewer; want='none' }
+    @{ n='reviewer: reading verb passes';      t='PowerShell'; i=@{ command="$x reken -Bedrag 4300 -Aantal 0.28 $w" }; agent=$agents.reviewer; want='allow' }
+    @{ n='reviewer: fouten passes';            t='PowerShell'; i=@{ command="$x fouten -Project 'PROEF12-TES' $w" }; agent=$agents.reviewer; want='allow' }
+    @{ n='reviewer: reader passes';            t='PowerShell'; i=@{ command=$lees }; agent=$agents.reviewer; want='allow' }
+    @{ n='reviewer: plain read passes';        t='PowerShell'; i=@{ command="Get-ChildItem '$werk'" }; agent=$agents.reviewer; want='allow' }
     # GRD-15: a question becomes a refusal inside a helper; the chat and other subagents still get the question
     @{ n='reviewer: other write is refused';   t='PowerShell'; i=@{ command="Copy-Item C:\a C:\b" }; agent=$agents.reviewer; want='deny' }
     @{ n='chat: other write still asks';       t='PowerShell'; i=@{ command="Copy-Item C:\a C:\b" }; want='ask' }
@@ -690,8 +795,8 @@ $helperCases = @(
     @{ n='archivaris: calendar search passes'; t="${m}outlook_calendar_search"; i=@{ query='a' }; agent=$agents.archivaris; want='none' }
     @{ n='lezer: opslaan then a delete is refused'; t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\sub\l.json' $w; Remove-Item '$werk\a.pdf'" }; agent=$agents.lezer; want='deny' }
     # TAK-03: the Lezer's Write tool reaches only the lezingen folder of the work folder (lezer.md), not the Bord
-    @{ n='lezer: Write in lezingen passes';    t='Write'; i=@{ file_path="$werk\lezingen\abc-1.json"; content='{}' }; agent=$agents.lezer; want='none' }
-    @{ n='lezer: Write in lezingen, slashes';  t='Write'; i=@{ file_path=($werk.Replace('\', '/') + '/lezingen/abc-2.json'); content='{}' }; agent=$agents.lezer; want='none' }
+    @{ n='lezer: Write in lezingen passes';    t='Write'; i=@{ file_path="$werk\lezingen\abc-1.json"; content='{}' }; agent=$agents.lezer; want='allow' }
+    @{ n='lezer: Write in lezingen, slashes';  t='Write'; i=@{ file_path=($werk.Replace('\', '/') + '/lezingen/abc-2.json'); content='{}' }; agent=$agents.lezer; want='allow' }
     @{ n='GRD-15 EXP-04 lezer: Write over a lezing is refused with the cause'; t='Write'; i=@{ file_path="$werk\lezingen\bestaand-1.json"; content='{}' }; agent=$agents.lezer; want='deny'; like='*bestaat al*volgende vrije nummer*' }
     @{ n='lezer: Write in the Bord is refused'; t='Write'; i=@{ file_path="$werk\backlog\completed\task-1.md"; content='x' }; agent=$agents.lezer; want='deny' }
     @{ n='lezer: Write in the Bord tasks is refused'; t='Write'; i=@{ file_path="$werk\backlog\tasks\task-1 - x.md"; content='x' }; agent=$agents.lezer; want='deny' }
@@ -704,19 +809,19 @@ $helperCases = @(
     @{ n='lezer: Write in lezingen without a work folder'; t='Write'; i=@{ file_path="$werk\lezingen\abc-3.json"; content='{}' }; env=''; agent=$agents.lezer; want='deny' }
     @{ n='reviewer: Write in lezingen is refused'; t='Write'; i=@{ file_path="$werk\lezingen\abc-1.json"; content='{}' }; agent=$agents.reviewer; want='deny' }
     @{ n='archivaris: Write in lezingen is refused'; t='Write'; i=@{ file_path="$werk\lezingen\abc-1.json"; content='{}' }; agent=$agents.archivaris; want='deny' }
-    @{ n='chat: Write in the Bord is unchanged'; t='Write'; i=@{ file_path="$werk\backlog\completed\task-1.md"; content='x' }; want='none' }
-    @{ n='other subagent: Write is unchanged'; t='Write'; i=@{ file_path="$werk\notitie.txt"; content='x' }; agent='general-purpose'; want='none' }
+    @{ n='chat: Write in the Bord is unchanged'; t='Write'; i=@{ file_path="$werk\backlog\completed\task-1.md"; content='x' }; want='allow' }
+    @{ n='other subagent: Write is unchanged'; t='Write'; i=@{ file_path="$werk\notitie.txt"; content='x' }; agent='general-purpose'; want='allow' }
     @{ n='lezer: plain type name refused';    t='PowerShell'; i=@{ command=$sch }; agent='lezer'; want='deny' }
     @{ n='archivaris: plain type name refused'; t='PowerShell'; i=@{ command=$sch }; agent='archivaris'; want='deny' }
-    @{ n='reviewer: reken -Project passes';   t='PowerShell'; i=@{ command="$x reken -Project 'PROEF12-TES' $w" }; agent=$agents.reviewer; want='none' }
+    @{ n='reviewer: reken -Project passes';   t='PowerShell'; i=@{ command="$x reken -Project 'PROEF12-TES' $w" }; agent=$agents.reviewer; want='allow' }
     @{ n='lezer: write script refused';        t='PowerShell'; i=@{ command=$sch }; agent=$agents.lezer; want='deny' }
     @{ n='lezer: kopieer refused';             t='PowerShell'; i=@{ command="$x kopieer -Project 'P' -Lijst 'a' $w" }; agent=$agents.lezer; want='deny' }
     @{ n='lezer: a reading verb it does not use refused'; t='PowerShell'; i=@{ command="$x vragen $w" }; agent=$agents.lezer; want='deny' }
-    @{ n='lezer: opslaan keeps asking';        t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='ask' }
+    @{ n='lezer: opslaan is allowed (GRD-17)';        t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='allow' }
     # TASK-62, GRD-15: only the real installed store script counts as the helper's own call. A lookalike assistent.ps1
     # (the Lezer can write one in lezingen) is refused, not asked, in every form.
-    @{ n='lezer: real store script by pwsh keeps asking'; t='PowerShell'; i=@{ command="pwsh -NoProfile -File '$xScript' opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='ask' }
-    @{ n='lezer: real store script in other case keeps asking'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$($xScript.ToUpperInvariant())' opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='ask' }
+    @{ n='lezer: real store script by pwsh is allowed (GRD-17)'; t='PowerShell'; i=@{ command="pwsh -NoProfile -File '$xScript' opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='allow' }
+    @{ n='lezer: real store script in other case is allowed (GRD-17)'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$($xScript.ToUpperInvariant())' opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='allow' }
     @{ n='lezer: lookalike in lezingen is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$werk\lezingen\assistent.ps1' opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='deny' }
     @{ n='lezer: lookalike, relative path is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File 'lezingen\assistent.ps1' opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='deny' }
     @{ n='lezer: lookalike, bare name is refused'; t='PowerShell'; i=@{ command="powershell -NoProfile -File assistent.ps1 opslaan $w" }; agent=$agents.lezer; want='deny' }
@@ -771,11 +876,11 @@ $helperCases = @(
     @{ n='GRD-15 lezer: a computed argument is refused'; t='PowerShell'; i=@{ command="powershell -File '$xScript' opslaan (Get-Content '$werk\lezingen\evil.txt')" }; agent=$agents.lezer; want='deny' }
     @{ n='GRD-15 reviewer: -Command before a reading call is refused'; t='PowerShell'; i=@{ command="powershell -Command & '$werk\lezingen\evil.ps1' -File '$xScript' vragen $w" }; agent=$agents.reviewer; want='deny' }
     @{ n='GRD-15 archivaris: -EncodedCommand before kopieer is refused'; t='PowerShell'; i=@{ command="powershell -EncodedCommand JgAgACcAeAAnAA== -File '$xScript' kopieer -Project 'P' -Lijst 'a' $w" }; agent=$agents.archivaris; want='deny' }
-    @{ n='GRD-15 lezer: -ExecutionPolicy Bypass -NonInteractive -NoLogo keeps asking'; t='PowerShell'; i=@{ command="powershell -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File '$xScript' opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='ask' }
-    @{ n='GRD-15 lezer: -f abbreviation keeps asking'; t='PowerShell'; i=@{ command="powershell -NoProfile -f '$xScript' opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='ask' }
-    @{ n='GRD-15 lezer: pwsh with a quoted store path keeps asking'; t='PowerShell'; i=@{ command="pwsh -ExecutionPolicy RemoteSigned -File `"$xScript`" opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='ask' }
+    @{ n='GRD-15 lezer: -ExecutionPolicy Bypass -NonInteractive -NoLogo is allowed (GRD-17)'; t='PowerShell'; i=@{ command="powershell -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File '$xScript' opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='allow' }
+    @{ n='GRD-15 lezer: -f abbreviation is allowed (GRD-17)'; t='PowerShell'; i=@{ command="powershell -NoProfile -f '$xScript' opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='allow' }
+    @{ n='GRD-15 lezer: pwsh with a quoted store path is allowed (GRD-17)'; t='PowerShell'; i=@{ command="pwsh -ExecutionPolicy RemoteSigned -File `"$xScript`" opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.lezer; want='allow' }
     # The file name inside an argument is data for the script, not a second call: the own call still asks.
-    @{ n='GRD-15 lezer: file name assistent.ps1 inside an argument keeps asking'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xScript' opslaan -Bestand '$werk\sub\assistent.ps1.json' $w" }; agent=$agents.lezer; want='ask' }
+    @{ n='GRD-15 lezer: file name assistent.ps1 inside an argument is allowed (GRD-17)'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xScript' opslaan -Bestand '$werk\sub\assistent.ps1.json' $w" }; agent=$agents.lezer; want='allow' }
     @{ n='GRD-15 lezer: file name in an argument, with -Command before, is refused'; t='PowerShell'; i=@{ command="powershell -Command & '$werk\lezingen\evil.ps1' -File '$xScript' opslaan -Bestand '$werk\sub\assistent.ps1.json' $w" }; agent=$agents.lezer; want='deny' }
     # No installed store script: refused with a clear text (not the general refusal), the real path included.
     @{ n='GRD-15 lezer: real store path, no install, is refused with the clear text'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xScript' opslaan -Bestand '$werk\sub\l.json' $w" }; cfg=$cfgNone; agent=$agents.lezer; want='deny'; like='*archiefscript*niet gevonden*' }
@@ -798,13 +903,14 @@ $helperCases = @(
     # With no install, a wrong verb or a lookalike gets the general refusal; only the right verb on a real-looking path says "not found".
     @{ n='GRD-15 lezer: wrong verb, no install, gets the general refusal'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$xScript' vragen $w" }; cfg=$cfgNone; agent=$agents.lezer; want='deny'; like='*mag dit niet doen*' }
     @{ n='GRD-15 lezer: lookalike in the work folder, no install, gets the general refusal'; t='PowerShell'; i=@{ command="powershell -NoProfile -File '$werk\lezingen\assistent.ps1' opslaan $w" }; cfg=$cfgNone; agent=$agents.lezer; want='deny'; like='*mag dit niet doen*' }
-    @{ n='lezer: reader passes';              t='PowerShell'; i=@{ command=$lees }; agent=$agents.lezer; want='none' }
+    @{ n='lezer: reader passes';              t='PowerShell'; i=@{ command=$lees }; agent=$agents.lezer; want='allow' }
     @{ n='archivaris: write script refused';  t='PowerShell'; i=@{ command=$sch }; agent=$agents.archivaris; want='deny' }
     @{ n='archivaris: opslaan refused';        t='PowerShell'; i=@{ command="$x opslaan -Bestand '$werk\sub\l.json' $w" }; agent=$agents.archivaris; want='deny' }
     @{ n='archivaris: vraag refused';          t='PowerShell'; i=@{ command="$x vraag -Project 'P' $w" }; agent=$agents.archivaris; want='deny' }
-    @{ n='archivaris: projectgegevens passes'; t='PowerShell'; i=@{ command="$x projectgegevens -Code 'PROEF12-TES' $w" }; agent=$agents.archivaris; want='none' }
-    @{ n='archivaris: kopieer keeps asking';   t='PowerShell'; i=@{ command="$x kopieer -Project 'P' -Lijst 'a' $w" }; agent=$agents.archivaris; want='ask' }
-    @{ n='archivaris: reader passes';          t='PowerShell'; i=@{ command=$lees }; agent=$agents.archivaris; want='none' }
+    @{ n='archivaris: projectgegevens passes'; t='PowerShell'; i=@{ command="$x projectgegevens -Code 'PROEF12-TES' $w" }; agent=$agents.archivaris; want='allow' }
+    @{ n='archivaris: kopieer from the Hoofdmap is allowed (GRD-17)'; t='PowerShell'; i=@{ command="$x kopieer -Project 'P' -Lijst '$buiten\offerte.pdf|Offertes|Offerte||||' $w" }; agent=$agents.archivaris; want='allow' }
+    @{ n='archivaris: kopieer from outside still asks (R1.2)'; t='PowerShell'; i=@{ command="$x kopieer -Project 'P' -Lijst 'C:\x\a.pdf|Offertes|Offerte||||' $w" }; agent=$agents.archivaris; want='ask' }
+    @{ n='archivaris: reader passes';          t='PowerShell'; i=@{ command=$lees }; agent=$agents.archivaris; want='allow' }
 )
 # One test per helper: the verbs its text names are not refused; every other verb of the script is refused.
 # Every verb of the store script, read from its own switch (and the verbs it handles before the switch), not copied.
@@ -865,6 +971,7 @@ foreach ($c in $cases) {
         $payload = @{ tool_name=$c.t; tool_input=$c.i; hook_event_name='PreToolUse'; cwd=$cwd }
         # TASK-28: inside a helper Claude Code adds agent_id and agent_type to the common input fields (hooks docs).
         if ($c.agent) { $payload.agent_id = 'agent-test'; $payload.agent_type = $c.agent }
+        if ($c.session) { $payload.session_id = $c.session }
         $json = $payload | ConvertTo-Json -Compress
         # The pipe below sends ASCII only: a letter like an en dash or a soft hyphen travels as a JSON \u escape.
         $json = [regex]::Replace($json, '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
@@ -915,14 +1022,23 @@ foreach ($c in $bytesCases) {
     $reason = Get-HookReason $c.json
     if ($reason -notlike $c.want) { $fail++; "FAIL  $($c.n): $reason" } else { "ok    $($c.n)" }
 }
-$total = $cases.Count + $bytesCases.Count + $routed.Count + 1
+# Fix round 1 (R1.5): the guard's list of store parameters is the param block of assistent.ps1, without Verb.
+$storeText = Join-Path (Split-Path -Parent $root) 'assistent-expertise\scripts\assistent.ps1'
+$storeAst = [Management.Automation.Language.Parser]::ParseFile($storeText, [ref]$null, [ref]$null)
+$scriptParams = @($storeAst.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath.ToLowerInvariant() } | Where-Object { $_ -ne 'verb' })
+$guardAst = [Management.Automation.Language.Parser]::ParseFile($Hook, [ref]$null, [ref]$null)
+$assign = $guardAst.Find({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$storeParams' }, $true)
+$guardParams = @($assign.Right.FindAll({ param($n) $n -is [Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value })
+if (($scriptParams -join ',') -cne ($guardParams -join ',')) { $fail++; "FAIL  R1.5 the guard's store parameters differ from assistent.ps1: $(@(Compare-Object $scriptParams $guardParams | ForEach-Object { $_.InputObject }) -join ', ')" }
+else { "ok    R1.5 the guard's store parameters are those of assistent.ps1" }
+$total = $cases.Count + $bytesCases.Count + $routed.Count + 2
 "$($total - $fail)/$total passed"
 } catch {
     $fail++; "FAIL  test setup or run: $($_.Exception.Message)"
 } finally {
     # The subst drive and the junctions go first, as links: a recursive delete in Windows PowerShell 5.1 could follow them.
     if ($substDrive -and (Test-Path -LiteralPath "${substDrive}:\")) { & subst.exe "${substDrive}:" /D }
-    foreach ($link in @($koppeling, $werkLink, $xLink)) { if ([IO.Directory]::Exists($link)) { [IO.Directory]::Delete($link) } }
+    foreach ($link in @($koppeling, $werkLink, $xLink, $uitLink)) { if ([IO.Directory]::Exists($link)) { [IO.Directory]::Delete($link) } }
     foreach ($dir in @($werk, $buiten, $xConfig)) { if ([IO.Directory]::Exists($dir)) { Remove-Item -LiteralPath $dir -Recurse -Force } }
     $env:CLAUDE_CONFIG_DIR = $keepConfig
 }

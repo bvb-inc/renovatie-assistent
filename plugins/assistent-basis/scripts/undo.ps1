@@ -1,7 +1,8 @@
-# Undo of the renovation assistant (UND-01 to UND-03). Without -Ja it only offers the choices and lists what goes and
-# what stays; it changes nothing. With -Wat expertise -Ja the expertise module and sqlite3.exe go; with -Wat alles -Ja
-# our modules, our catalogue, our settings lines, sqlite3.exe and the icon go. It always keeps CLAUDE.md, the database,
-# the copies and the Excel files. Claude runs it with -Ja only after the user's "ja" (rules, line 14).
+# Undo of the renovation assistant (UND-01 to UND-03). There is no choice (TASK-119): undo removes everything of ours.
+# Without -Ja it only lists what goes and what stays; it changes nothing. With -Wat alles -Ja our modules, our
+# catalogue, our settings lines (also the allow rules an older install wrote), sqlite3.exe and the icon go. It always
+# keeps CLAUDE.md, the database, the copies and the Excel files. Claude runs it with -Ja only after the user's "ja"
+# (rules, line 14).
 # Windows PowerShell 5.1 compatible; ASCII only. Messages to the user are Dutch.
 param(
     [string]$Werkmap = (Get-Location).Path,
@@ -37,26 +38,19 @@ function ConvertTo-Quoted([string]$text) {
     return '(' + ($parts -join ' + ') + ')'
 }
 
-# UND-01, UND-02: the choices and, for each, what goes and what stays. Nothing changes without -Ja.
+# UND-01, UND-02: what goes and what stays. Nothing changes without -Ja.
 $keep = 'CLAUDE.md met je afspraken, de database, de kopieen, de Excel-bestanden en al je andere mappen en bestanden'
-$goAll = 'de modules, hun catalogus, de toelatingsregels, de reservebewaking, de instellingen van de assistent, het icoon'
+$goAll = 'de assistent, zijn catalogus, de reservebewaking, zijn instellingen, het icoon'
 if ($hasExpertise) { $goAll += ' en sqlite3.exe' }
 if (-not $Ja) {
-    if ($hasExpertise) {
-        Write-Output 'Kies wat weg mag: expertise of alles.'
-        Write-Output 'Bij expertise gaat weg: de module expertise en sqlite3.exe.'
-        Write-Output "Bij expertise blijft: de module utilities, $keep."
-    } else {
-        Write-Output 'Kies: alles.'
-    }
-    Write-Output "Bij alles gaat weg: $goAll."
-    Write-Output "Bij alles blijft: $keep."
+    Write-Output "Gaat weg: $goAll."
+    Write-Output "Blijft: $keep."
     Write-Output ("Er is niets veranderd. Na ja: powershell -NoProfile -ExecutionPolicy Bypass -File " + (ConvertTo-Quoted $PSCommandPath) +
-        " -Werkmap " + (ConvertTo-Quoted $Werkmap) + " -Wat <keuze> -Ja")
+        " -Werkmap " + (ConvertTo-Quoted $Werkmap) + " -Wat alles -Ja")
     exit 0
 }
-if (@('expertise', 'alles') -notcontains $Wat) { Stop-Undo 'Kies wat weg mag met -Wat expertise of -Wat alles. Er is niets veranderd.' }
-if ($Wat -eq 'expertise' -and -not $hasExpertise) { Stop-Undo 'De module expertise staat niet in deze werkmap. Er is niets veranderd.' }
+# -Wat alles stays on the line as a second word of consent: -Ja alone changes nothing.
+if ($Wat -ne 'alles') { Stop-Undo 'Geef -Wat alles mee. Er is niets veranderd.' }
 
 function Save-Settings($object, [string]$path) {
     if (@($object.PSObject.Properties).Count -eq 0) { Remove-Item -LiteralPath $path }
@@ -76,16 +70,17 @@ function Test-OurReserve([string]$path) {
     } catch { return $false } finally { if ([IO.File]::Exists($probe)) { [IO.File]::Delete($probe) } }
 }
 $localPath = Join-Path $Werkmap '.claude\settings.local.json'
-if ($Wat -eq 'alles' -and (Test-Path -LiteralPath $localPath)) {
-    # First the install's allow rules go, before the packages and their guard: if a later step fails, PowerShell and
-    # edits are never allowed without the guard (Q4 review). Rules the user added himself (also "don't ask again") stay.
+if (Test-Path -LiteralPath $localPath) {
+    # First the allow rules of an older install go (installs since TASK-119 write none), before the packages and their
+    # guard: if a later step fails, PowerShell and edits are never allowed without the guard (Q4 review). Rules the user
+    # added himself (also "don't ask again") stay.
     $local = [IO.File]::ReadAllText($localPath) | ConvertFrom-Json
     if ($local.permissions) {
         $allow = @($local.permissions.allow | Where-Object { $_ -and $_ -cne 'PowerShell' -and $_ -cne 'Edit(./**)' })
         if ($allow.Count) { $local.permissions.allow = $allow } else { $local.permissions.PSObject.Properties.Remove('allow') }
         if (@($local.permissions.PSObject.Properties).Count -eq 0) { $local.PSObject.Properties.Remove('permissions') }
     }
-    # The reserve guard (GRD-13) goes in the same write: with the allow rules gone, nothing needs it any more. Only our
+    # The reserve guard (GRD-13) goes in the same write: with the package going, nothing needs it any more. Only our
     # own hook object goes: its path is this work folder's copy (also when written through a link or a short name).
     # The user's hooks stay, also in the same group, and so does another work folder's entry.
     if ($local.hooks -and $local.hooks.PreToolUse) {
@@ -101,13 +96,11 @@ if ($Wat -eq 'alles' -and (Test-Path -LiteralPath $localPath)) {
     }
     Save-Settings $local $localPath
 }
-if ($Wat -eq 'alles') {
-    # Then the copy and the start hook's session marks.
-    $reserve = Join-Path $Werkmap '.claude\reservebewaking.ps1'
-    if (Test-Path -LiteralPath $reserve) { Remove-Item -LiteralPath $reserve }
-    $marks = Join-Path $Werkmap '.claude\bewaking-sessies'
-    if (Test-Path -LiteralPath $marks) { Remove-Item -LiteralPath $marks -Recurse }
-}
+# Then the copy and the start hook's session marks.
+$reserve = Join-Path $Werkmap '.claude\reservebewaking.ps1'
+if (Test-Path -LiteralPath $reserve) { Remove-Item -LiteralPath $reserve }
+$marks = Join-Path $Werkmap '.claude\bewaking-sessies'
+if (Test-Path -LiteralPath $marks) { Remove-Item -LiteralPath $marks -Recurse }
 # Right after the install the app still has the old PATH: then use the official install folder.
 $claude = (Get-Command claude -ErrorAction SilentlyContinue).Source
 if (-not $claude) {
@@ -161,19 +154,14 @@ try {
             if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
         }
     }
-    if ($Wat -eq 'alles') {
-        Remove-Module $plugin
-        Invoke-Claude @('plugin', 'marketplace', 'remove', 'renovatie-assistent', '--scope', 'project')
-    }
+    Remove-Module $plugin
+    Invoke-Claude @('plugin', 'marketplace', 'remove', 'renovatie-assistent', '--scope', 'project')
 } finally { Pop-Location }
 
 # Our settings lines go; a settings file with nothing left goes too, so .claude\ is as before the install.
 $settings = [IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json
-$names = @($pluginX)
-if ($Wat -eq 'alles') {
-    $names += @($plugin, 'renovatie-assistent')
-    $settings.PSObject.Properties.Remove('autoMemoryEnabled')
-}
+$names = @($pluginX, $plugin, 'renovatie-assistent')
+$settings.PSObject.Properties.Remove('autoMemoryEnabled')
 foreach ($group in @('extraKnownMarketplaces', 'enabledPlugins')) {
     $value = $settings.$group
     if ($value) {
@@ -190,11 +178,6 @@ if (Test-Path -LiteralPath $localPath) {
         if (@($local.enabledPlugins.PSObject.Properties).Count -eq 0) { $local.PSObject.Properties.Remove('enabledPlugins') }
         Save-Settings $local $localPath
     }
-}
-if ($Wat -eq 'expertise') {
-    Write-Output 'Verwijderd: de module expertise en sqlite3.exe.'
-    Write-Output "Bewaard: de module utilities, $keep."
-    exit 0
 }
 $folder = Split-Path -Parent $settingsPath
 if (-not (Get-ChildItem -LiteralPath $folder -Force)) { Remove-Item -LiteralPath $folder }
